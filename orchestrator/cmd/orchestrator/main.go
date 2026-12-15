@@ -40,6 +40,13 @@ const (
 	defaultHumanReviewer  = "fraq"
 	defaultMaxReviewLoops = 3
 
+	// Pipeline roles and their fallbacks. A fallback is tried once when the
+	// primary agent run fails, for example because its model or server is down.
+	defaultArchitectAgent         = "architect"
+	defaultArchitectFallbackAgent = "architect-fallback"
+	defaultReviewerAgent          = "reviewer"
+	defaultReviewerFallbackAgent  = "reviewer-fallback"
+
 	// mainBranchRef is the only push ref that triggers a background re-index.
 	mainBranchRef = "refs/heads/main"
 
@@ -107,16 +114,20 @@ const (
 
 // config holds the daemon configuration, read from the environment.
 type config struct {
-	ListenAddr         string
-	GiteaURL           string
-	GiteaToken         string
-	GiteaWebhookSecret string
-	HumanReviewer      string
-	IndexerBin         string
-	OpenCodeBin        string
-	WorkspacesDir      string
-	MaxReviewLoops     int
-	MaxConcurrentTasks int
+	ListenAddr             string
+	GiteaURL               string
+	GiteaToken             string
+	GiteaWebhookSecret     string
+	HumanReviewer          string
+	IndexerBin             string
+	OpenCodeBin            string
+	ArchitectAgent         string
+	ArchitectFallbackAgent string
+	ReviewerAgent          string
+	ReviewerFallbackAgent  string
+	WorkspacesDir          string
+	MaxReviewLoops         int
+	MaxConcurrentTasks     int
 }
 
 func loadConfig() config {
@@ -129,16 +140,20 @@ func loadConfig() config {
 		maxTasks = defaultMaxConcurrentTasks
 	}
 	return config{
-		ListenAddr:         getEnv("LISTEN_ADDR", defaultListenAddr),
-		GiteaURL:           getEnv("GITEA_URL", ""),
-		GiteaToken:         getEnv("GITEA_TOKEN", ""),
-		GiteaWebhookSecret: getEnv("GITEA_WEBHOOK_SECRET", ""),
-		HumanReviewer:      getEnv("HUMAN_REVIEWER", defaultHumanReviewer),
-		IndexerBin:         getEnv("INDEXER_BIN", defaultIndexerBin),
-		OpenCodeBin:        getEnv("OPENCODE_BIN", defaultOpenCodeBin),
-		WorkspacesDir:      getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
-		MaxReviewLoops:     maxLoops,
-		MaxConcurrentTasks: maxTasks,
+		ListenAddr:             getEnv("LISTEN_ADDR", defaultListenAddr),
+		GiteaURL:               getEnv("GITEA_URL", ""),
+		GiteaToken:             getEnv("GITEA_TOKEN", ""),
+		GiteaWebhookSecret:     getEnv("GITEA_WEBHOOK_SECRET", ""),
+		HumanReviewer:          getEnv("HUMAN_REVIEWER", defaultHumanReviewer),
+		IndexerBin:             getEnv("INDEXER_BIN", defaultIndexerBin),
+		OpenCodeBin:            getEnv("OPENCODE_BIN", defaultOpenCodeBin),
+		ArchitectAgent:         getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
+		ArchitectFallbackAgent: getEnv("ARCHITECT_FALLBACK_AGENT", defaultArchitectFallbackAgent),
+		ReviewerAgent:          getEnv("REVIEWER_AGENT", defaultReviewerAgent),
+		ReviewerFallbackAgent:  getEnv("REVIEWER_FALLBACK_AGENT", defaultReviewerFallbackAgent),
+		WorkspacesDir:          getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
+		MaxReviewLoops:         maxLoops,
+		MaxConcurrentTasks:     maxTasks,
 	}
 }
 
@@ -891,7 +906,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 				brief := buildArchitectBrief(index, title, body, repo)
 				start := time.Now()
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
-					return runOpencode(ctx, o.cfg.OpenCodeBin, ws, "architect", brief)
+					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief)
 				})
 				stageDuration.WithLabelValues("architect").Observe(time.Since(start).Seconds())
 				if err != nil {
@@ -1009,7 +1024,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		revBrief := buildReviewerBrief(index)
 		start = time.Now()
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
-			return runOpencode(ctx, o.cfg.OpenCodeBin, ws, "reviewer", revBrief)
+			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.ReviewerFallbackAgent, revBrief)
 		})
 		stageDuration.WithLabelValues("reviewer").Observe(time.Since(start).Seconds())
 		if revErr != nil {
@@ -1698,6 +1713,34 @@ func runIndexer(ctx context.Context, bin, repo, dir string) error {
 		return fmt.Errorf("indexer: %w: %s", err, strings.TrimSpace(out.String()))
 	}
 	return nil
+}
+
+// runAgent runs a pipeline role, retrying once with the configured fallback
+// role when the primary run fails. A canceled or expired parent context is
+// never retried because it means a human paused the task or the task ran out
+// of time. If both attempts fail, the primary output is returned together with
+// both errors.
+func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string) (string, error) {
+	return runAgentWithFallback(ctx, primary, fallback, func(agent string) (string, error) {
+		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief)
+	})
+}
+
+func runAgentWithFallback(ctx context.Context, primary, fallback string, run func(agent string) (string, error)) (string, error) {
+	out, err := run(primary)
+	if err == nil || fallback == "" || fallback == primary || ctx.Err() != nil {
+		return out, err
+	}
+	slog.Warn("agent failed, trying fallback", "agent", primary, "fallback", fallback, "error", err)
+	fallbackOut, fallbackErr := run(fallback)
+	if fallbackErr != nil {
+		return out, errors.Join(
+			fmt.Errorf("agent %s: %w", primary, err),
+			fmt.Errorf("fallback agent %s: %w", fallback, fallbackErr),
+		)
+	}
+	slog.Info("fallback agent succeeded", "agent", primary, "fallback", fallback)
+	return fallbackOut, nil
 }
 
 func runOpencode(ctx context.Context, bin, dir, agent, brief string) (string, error) {
