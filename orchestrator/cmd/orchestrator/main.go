@@ -99,6 +99,10 @@ const (
 	labelAINoChanges = "ai-no-changes"
 	colorAINoChanges = "#0969da"
 	descAINoChanges  = "Coder produced no changes; the task may already be done and needs human review."
+
+	labelAIPaused = "ai-paused"
+	colorAIPaused = "#d4c5f9"
+	descAIPaused  = "Task paused by human; workspace and branch are preserved."
 )
 
 // config holds the daemon configuration, read from the environment.
@@ -370,6 +374,47 @@ type orchestrator struct {
 	reindexCtx context.Context
 	// reindexCancel cancels reindexCtx.
 	reindexCancel context.CancelFunc
+
+	// cancelsMu guards cancels; cancels maps a running task's key
+	// ("owner/repo#N") to its context cancel function so the webhook can abort
+	// the in-flight pipeline when a human adds the ai-paused label (see
+	// abortTask, runTask and pauseIssue).
+	cancelsMu sync.Mutex
+	cancels   map[string]context.CancelFunc
+}
+
+// setCancel records the cancel function of a running task under its key so the
+// webhook can abort it when a human adds the ai-paused label. The map is
+// lazily initialized because the orchestrator is constructed without one.
+func (o *orchestrator) setCancel(key string, fn context.CancelFunc) {
+	o.cancelsMu.Lock()
+	defer o.cancelsMu.Unlock()
+	if o.cancels == nil {
+		o.cancels = make(map[string]context.CancelFunc)
+	}
+	o.cancels[key] = fn
+}
+
+// delCancel removes a task's cancel function once the task finished.
+func (o *orchestrator) delCancel(key string) {
+	o.cancelsMu.Lock()
+	defer o.cancelsMu.Unlock()
+	delete(o.cancels, key)
+}
+
+// abortTask cancels the running task registered under key and reports whether
+// a task was found. Called from handleWebhook when ai-paused lands on an issue
+// without ai-ready; the cancelled pipeline unwinds with context.Canceled and
+// runTask turns that into a pause instead of a failure.
+func (o *orchestrator) abortTask(key string) bool {
+	o.cancelsMu.Lock()
+	fn := o.cancels[key]
+	o.cancelsMu.Unlock()
+	if fn == nil {
+		return false
+	}
+	fn()
+	return true
 }
 
 // task is a single pipeline unit dequeued by a worker. key is the dedup key
@@ -439,7 +484,13 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
-	hasReady, hasInProgress, hasSimple := false, false, false
+
+	owner := repositoryOwner(payload)
+	repo := payload.Repository.Name
+	index := int64(payload.Issue.Number)
+	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
+
+	hasReady, hasInProgress, hasSimple, hasPaused := false, false, false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -448,8 +499,24 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasInProgress = true
 		case labelAISimple:
 			hasSimple = true
+		case labelAIPaused:
+			hasPaused = true
 		}
 	}
+
+	// Manual pause: ai-paused without ai-ready aborts the in-flight task (its
+	// context is cancelled; runTask then marks the issue paused instead of
+	// failed). Ack and return so the task is not re-queued while ai-paused sits
+	// on it. ai-paused together with ai-ready is a resume: it falls through to
+	// the normal queueing path, and processIssue takes ai-paused off at start.
+	if hasPaused && !hasReady {
+		if o.abortTask(key) {
+			slog.Info("task paused via webhook", "key", key)
+		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
 	if !hasReady && !hasSimple {
 		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple) on issue", "issue", payload.Issue.Number)
 		w.WriteHeader(http.StatusOK)
@@ -461,15 +528,11 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	owner := repositoryOwner(payload)
-	repo := payload.Repository.Name
 	if owner == "" || repo == "" {
 		slog.Warn("webhook missing repository/owner", "owner", owner, "repo", repo)
 		http.Error(w, "missing repository", http.StatusBadRequest)
 		return
 	}
-	index := int64(payload.Issue.Number)
-	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
 
 	// Once shutdown has started, reject new issue tasks with 503 before marking
 	// dedup so a rejected task never leaves a stale inFlight entry (and a
@@ -568,7 +631,24 @@ func (o *orchestrator) runTask(t task) {
 		}
 	}()
 
-	if err := o.processIssue(context.Background(), t.owner, t.repo, t.index, t.title, t.body, t.skipArchitect); err != nil {
+	// A cancellable context lets the webhook abort this task when a human adds
+	// the ai-paused label (see abortTask): cancellation unwinds processIssue
+	// with context.Canceled instead of running the pipeline to completion.
+	taskCtx, cancel := context.WithCancel(context.Background())
+	o.setCancel(key, cancel)
+	defer o.delCancel(key)
+	defer cancel()
+
+	if err := o.processIssue(taskCtx, t.owner, t.repo, t.index, t.title, t.body, t.skipArchitect); err != nil {
+		if errors.Is(err, context.Canceled) {
+			// Human pause: keep the workspace and branch on disk and mark the
+			// issue paused; a later ai-ready resumes it. Not a failure.
+			slog.Info("task paused, preserving workspace", "key", key)
+			if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
+				pauseIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index)
+			}
+			return
+		}
 		slog.Error("pipeline failed", "key", key, "error", err)
 		// Best-effort cleanup so a regular error (clone/push/Gitea failure)
 		// does not leave the issue stuck in ai-in-progress forever.
@@ -705,7 +785,9 @@ func stripSignaturePrefix(s string) string {
 func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, index int64, title, body string, skipArchitect bool) (err error) {
 	outcomeRecorded := false
 	defer func() {
-		if !outcomeRecorded {
+		// A cancelled context means a human paused the task via ai-paused: it is
+		// not a failure and must not be counted as one.
+		if !outcomeRecorded && ctx.Err() == nil {
 			tasksTotal.WithLabelValues(repo, "failed").Inc()
 		}
 	}()
@@ -716,7 +798,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	}
 
 	// 1. Ensure labels exist and transition the issue state.
-	labelIDs := make(map[string]int64, 6)
+	labelIDs := make(map[string]int64, 7)
 	for _, l := range []struct{ name, color, desc string }{
 		{labelAIReady, colorAIReady, descAIReady},
 		{labelAIInProgress, colorAIInProgress, descAIInProgress},
@@ -724,6 +806,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		{labelAIFailed, colorAIFailed, descAIFailed},
 		{labelAISimple, colorAISimple, descAISimple},
 		{labelAINoChanges, colorAINoChanges, descAINoChanges},
+		{labelAIPaused, colorAIPaused, descAIPaused},
 	} {
 		id, err := ensureLabel(ctx, client, owner, repo, l.name, l.color, l.desc)
 		if err != nil {
@@ -754,6 +837,13 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	if simpleID := labelIDs[labelAISimple]; simpleID > 0 {
 		if err := removeIssueLabel(ctx, client, owner, repo, index, simpleID); err != nil {
 			slog.Warn("remove ai-simple label", "error", err)
+		}
+	}
+	// Remove ai-paused too: resuming means the user put ai-ready back (possibly
+	// without taking ai-paused off by hand), so the pipeline must not stay paused.
+	if pausedID := labelIDs[labelAIPaused]; pausedID > 0 {
+		if err := removeIssueLabel(ctx, client, owner, repo, index, pausedID); err != nil {
+			slog.Warn("remove ai-paused label", "error", err)
 		}
 	}
 	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
@@ -1385,17 +1475,51 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 			return "", fmt.Errorf("clone: %w", err)
 		}
 	} else {
-		// Full fetch so remote-tracking refs match the remote before a forced push.
+		// Resume (e.g. after a human pause): fetch only — never reset --hard,
+		// which would wipe the commits accumulated on the task branch.
 		if _, err := runGit(ctx, cfg.GiteaToken, ws, "fetch", "--prune", "origin"); err != nil {
 			return "", fmt.Errorf("fetch: %w", err)
 		}
-		if _, err := runGit(ctx, cfg.GiteaToken, ws, "reset", "--hard", "origin/main"); err != nil {
-			return "", fmt.Errorf("reset: %w", err)
+	}
+
+	// Check out the task branch without losing its accumulated commits: prefer
+	// the remote state (origin/<branch>), fall back to a local-only branch, and
+	// create it fresh from origin/main when neither exists.
+	hasRemoteBranch := true
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "rev-parse", "--verify", "origin/"+branch); err != nil {
+		hasRemoteBranch = false
+	}
+	hasLocalBranch := true
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "rev-parse", "--verify", branch); err != nil {
+		hasLocalBranch = false
+	}
+
+	switch {
+	case hasRemoteBranch:
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, "origin/"+branch); err != nil {
+			return "", fmt.Errorf("checkout task branch from origin: %w", err)
+		}
+	case hasLocalBranch:
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", branch); err != nil {
+			return "", fmt.Errorf("checkout task branch: %w", err)
+		}
+	default:
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, "origin/main"); err != nil {
+			return "", fmt.Errorf("create task branch from origin/main: %w", err)
 		}
 	}
 
-	if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch); err != nil {
-		return "", fmt.Errorf("checkout: %w", err)
+	// Merge the freshly fetched main into the task branch so resumed work builds
+	// on the latest main. On a merge conflict, abort and recreate the branch
+	// cleanly from origin/main (accumulated branch progress is lost — warn).
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "merge", "--no-edit", "origin/main"); err != nil {
+		slog.Warn("merge origin/main into task branch failed; recreating branch from origin/main", "branch", branch, "error", err)
+		if _, aerr := runGit(ctx, cfg.GiteaToken, ws, "merge", "--abort"); aerr != nil {
+			slog.Warn("git merge --abort failed", "error", aerr)
+		}
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, "origin/main"); err != nil {
+			return "", fmt.Errorf("recreate task branch from origin/main: %w", err)
+		}
 	}
 	if _, err := runGit(ctx, cfg.GiteaToken, ws, "config", "user.name", identityName); err != nil {
 		return "", fmt.Errorf("git config user.name: %w", err)
@@ -1484,6 +1608,13 @@ func runGit(ctx context.Context, token, dir string, args ...string) (string, err
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
 	if err := cmd.Run(); err != nil {
+		// exec reports a context-cancelled kill as "signal: killed"; when the
+		// kill came from cancellation (a human paused the task via ai-paused),
+		// surface context.Canceled so callers can tell a pause apart from a
+		// genuine git failure.
+		if cerr := ctx.Err(); errors.Is(cerr, context.Canceled) {
+			err = cerr
+		}
 		return strings.TrimSpace(out.String()), fmt.Errorf("git %s: %w: %s",
 			maskSecret(strings.Join(args, " "), token), err, maskSecret(strings.TrimSpace(errOut.String()), token))
 	}
@@ -1580,6 +1711,11 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string) (string, er
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
 	if err := cmd.Run(); err != nil {
+		// Surface context.Canceled when the kill came from cancellation (a human
+		// paused the task via ai-paused) instead of exec's "signal: killed".
+		if cerr := ctx.Err(); errors.Is(cerr, context.Canceled) {
+			err = cerr
+		}
 		return strings.TrimSpace(out.String()), fmt.Errorf("opencode %s: %w: %s", agent, err, strings.TrimSpace(errOut.String()))
 	}
 	return strings.TrimSpace(out.String()), nil
@@ -1784,6 +1920,24 @@ func failIssue(ctx context.Context, client *codegitea.Client, cfg config, owner,
 		return fmt.Errorf("fail comment: %w", err)
 	}
 	return nil
+}
+
+// pauseIssue records a human pause (ai-paused): it takes ai-in-progress off the
+// issue, puts ai-paused on and comments. The workspace and task branch are
+// deliberately preserved on disk so a later ai-ready resumes where the pipeline
+// stopped. cfg is part of the failIssue/markFailed signature family; pauseIssue
+// needs no config because it never removes the workspace.
+func pauseIssue(ctx context.Context, client *codegitea.Client, cfg config, owner, repo string, index int64) {
+	removeInProgressLabel(ctx, client, owner, repo, index)
+
+	pausedID, err := ensureLabel(ctx, client, owner, repo, labelAIPaused, colorAIPaused, descAIPaused)
+	if err != nil {
+		slog.Warn("ensure ai-paused label", "error", err)
+	} else if err := addIssueLabel(ctx, client, owner, repo, index, pausedID); err != nil {
+		slog.Warn("add ai-paused label", "error", err)
+	}
+
+	commentIssue(client, owner, repo, index, "⏸️ Задача поставлена на паузу. Воркспейс и ветка сохранены; поставьте ai-ready для продолжения.")
 }
 
 // ---- briefs / bodies ----
