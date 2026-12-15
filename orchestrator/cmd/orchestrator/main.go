@@ -1,0 +1,1885 @@
+// Command orchestrator is a daemon that consumes Gitea "issues labeled" webhooks
+// and runs an autonomous software-engineering pipeline for the flagged issue:
+//
+//	gitea webhook (ai-ready) -> labels + workspace -> indexer
+//	  -> architect -> coder -> git push + CI -> reviewer (loops up to MAX_REVIEW_LOOPS)
+//	  -> pull request + human review request.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	codegitea "code.gitea.io/sdk/gitea"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+)
+
+const (
+	defaultListenAddr     = ":8090"
+	defaultIndexerBin     = "/home/fraq/projects/ai-factory/bin/indexer"
+	defaultOpenCodeBin    = "/home/fraq/.opencode/bin/opencode"
+	defaultWorkspacesDir  = "/home/fraq/projects/ai-factory/workspaces"
+	defaultHumanReviewer  = "fraq"
+	defaultMaxReviewLoops = 3
+
+	// mainBranchRef is the only push ref that triggers a background re-index.
+	mainBranchRef = "refs/heads/main"
+
+	// defaultMaxConcurrentTasks is the number of pipeline workers the global task
+	// queue runs. It defaults to 1 so issues are processed strictly sequentially,
+	// which is the whole point of PLAN-7 (avoid overloading the 8 GB / GPU box).
+	defaultMaxConcurrentTasks = 1
+
+	// taskQueueBuffer is the capacity of the in-memory FIFO task queue. When it
+	// fills, the webhook returns 503 until a worker drains a slot.
+	taskQueueBuffer = 100
+
+	webhookMaxBytes = 10 << 20 // 10 MiB
+
+	opencodeTimeout       = 30 * time.Minute
+	heartbeatInterval     = 5 * time.Minute
+	gitTimeout            = 10 * time.Minute
+	ciPollInterval        = 10 * time.Second
+	ciTimeout             = 10 * time.Minute
+	ciGracePeriod         = 90 * time.Second
+	reindexTimeout        = 30 * time.Minute
+	shutdownNotifyTimeout = 10 * time.Second
+
+	// architectWarnChars is the design length above which a warning is logged.
+	// The architect output is never truncated; the budget is enforced by the brief.
+	architectWarnChars = 8000
+
+	// maxReportCommentChars caps the coder report posted as an issue comment.
+	maxReportCommentChars = 8000
+
+	identityName  = "AI Orchestrator"
+	identityEmail = "orchestrator@ai-factory.local"
+)
+
+// Label names and colours used across the pipeline.
+const (
+	labelAIReady = "ai-ready"
+	colorAIReady = "#0e8a16"
+	descAIReady  = "Task is ready for the AI engineering pipeline."
+
+	labelAIInProgress = "ai-in-progress"
+	colorAIInProgress = "#fbca04"
+	descAIInProgress  = "The AI pipeline is currently working on this task."
+
+	labelReadyHuman = "ready-for-human"
+	colorReadyHuman = "#5319e7"
+	descReadyHuman  = "A pull request is ready for human review."
+
+	labelAIFailed = "ai-failed"
+	colorAIFailed = "#d93f0b"
+	descAIFailed  = "The AI pipeline failed to complete the task."
+
+	labelAISimple = "ai-simple"
+	colorAISimple = "#1d76db"
+	descAISimple  = "Trigger the pipeline straight to the coder, skipping the architect step."
+
+	labelAINoChanges = "ai-no-changes"
+	colorAINoChanges = "#0969da"
+	descAINoChanges  = "Coder produced no changes; the task may already be done and needs human review."
+)
+
+// config holds the daemon configuration, read from the environment.
+type config struct {
+	ListenAddr         string
+	GiteaURL           string
+	GiteaToken         string
+	GiteaWebhookSecret string
+	HumanReviewer      string
+	IndexerBin         string
+	OpenCodeBin        string
+	WorkspacesDir      string
+	MaxReviewLoops     int
+	MaxConcurrentTasks int
+}
+
+func loadConfig() config {
+	maxLoops := getEnvInt("MAX_REVIEW_LOOPS", defaultMaxReviewLoops)
+	if maxLoops < 1 {
+		maxLoops = defaultMaxReviewLoops
+	}
+	maxTasks := getEnvInt("MAX_CONCURRENT_TASKS", defaultMaxConcurrentTasks)
+	if maxTasks < 1 {
+		maxTasks = defaultMaxConcurrentTasks
+	}
+	return config{
+		ListenAddr:         getEnv("LISTEN_ADDR", defaultListenAddr),
+		GiteaURL:           getEnv("GITEA_URL", ""),
+		GiteaToken:         getEnv("GITEA_TOKEN", ""),
+		GiteaWebhookSecret: getEnv("GITEA_WEBHOOK_SECRET", ""),
+		HumanReviewer:      getEnv("HUMAN_REVIEWER", defaultHumanReviewer),
+		IndexerBin:         getEnv("INDEXER_BIN", defaultIndexerBin),
+		OpenCodeBin:        getEnv("OPENCODE_BIN", defaultOpenCodeBin),
+		WorkspacesDir:      getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
+		MaxReviewLoops:     maxLoops,
+		MaxConcurrentTasks: maxTasks,
+	}
+}
+
+func getEnv(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func getEnvInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+// webhookPayload is the subset of the Gitea "issues" (labeled) event we care about.
+type webhookPayload struct {
+	Action string `json:"action"`
+	Issue  struct {
+		Number int        `json:"number"`
+		Title  string     `json:"title"`
+		Body   string     `json:"body"`
+		Labels []labelRef `json:"labels"`
+	} `json:"issue"`
+	Repository struct {
+		Name  string `json:"name"`
+		Owner struct {
+			Username string `json:"username"`
+			Name     string `json:"name"`
+		} `json:"owner"`
+	} `json:"repository"`
+}
+
+// pullRequestPayload is the subset of the Gitea "pull_request" event we care
+// about. Gitea's native webhook carries no typed payload, so the fields we need
+// are declared here. The repository owner may arrive as "login" (repository
+// object) or "username"/"name", so all three are captured.
+type pullRequestPayload struct {
+	Action      string `json:"action"`
+	PullRequest struct {
+		Merged bool `json:"merged"`
+		Head   struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+	} `json:"pull_request"`
+	Repository struct {
+		Name  string `json:"name"`
+		Owner struct {
+			Login    string `json:"login"`
+			Username string `json:"username"`
+			Name     string `json:"name"`
+		} `json:"owner"`
+	} `json:"repository"`
+}
+
+type labelRef struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+// store holds the in-flight dedup map.
+type store struct {
+	mu       sync.Mutex
+	inFlight map[string]bool
+}
+
+func (s *store) try(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inFlight == nil {
+		s.inFlight = make(map[string]bool)
+	}
+	if s.inFlight[key] {
+		return false
+	}
+	s.inFlight[key] = true
+	return true
+}
+
+func (s *store) release(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inFlight, key)
+}
+
+func main() {
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+
+	cfg := loadConfig()
+
+	if cfg.GiteaWebhookSecret == "" {
+		slog.Error("GITEA_WEBHOOK_SECRET is required to prevent webhook forgery; aborting")
+		os.Exit(1)
+	}
+
+	if err := os.MkdirAll(cfg.WorkspacesDir, 0o755); err != nil {
+		slog.Error("create workspaces directory", "dir", cfg.WorkspacesDir, "error", err)
+	}
+
+	if cfg.GiteaToken == "" || strings.Contains(cfg.GiteaToken, "<GITEA_API_TOKEN>") {
+		slog.Warn("GITEA_TOKEN is unset or a placeholder — webhook processing will fail, but the health endpoint is available",
+			"has_token", cfg.GiteaToken != "" && !strings.Contains(cfg.GiteaToken, "<GITEA_API_TOKEN>"))
+	}
+
+	srv := &orchestrator{cfg: cfg, botUser: resolveBotUser(cfg)}
+	if srv.botUser != "" {
+		slog.Info("authenticated as Gitea user", "user", srv.botUser)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", srv.handleHealth)
+	mux.HandleFunc("POST /webhook/gitea", srv.handleWebhook)
+	mux.Handle("/metrics", promhttp.Handler())
+
+	httpSrv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 30 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       5 * time.Minute,
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Wire the global task queue: a buffered FIFO channel plus one worker
+	// goroutine per configured slot. Workers pick tasks until shutdown; the
+	// channel is never closed (send-on-closed panic risk), so workers exit via
+	// ctx.Done() and leftovers are dropped after Wait().
+	srv.taskQueue = make(chan task, taskQueueBuffer)
+	srv.processTask = srv.runTask
+	srv.reindexFn = srv.reindexMain
+	// reindexCtx drives the background re-index goroutines (push-triggered and
+	// merge-cleanup-triggered). It is cancelled on shutdown so the git/indexer
+	// child processes they spawn (exec.CommandContext) are terminated promptly
+	// instead of being orphaned when the process exits.
+	srv.reindexCtx, srv.reindexCancel = context.WithCancel(context.Background())
+	defer srv.reindexCancel()
+	for range cfg.MaxConcurrentTasks {
+		srv.workersWg.Go(func() { srv.runWorker(ctx) })
+	}
+
+	go func() {
+		slog.Info("orchestrator listening", "addr", cfg.ListenAddr, "gitea_url", cfg.GiteaURL)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("http server error", "error", err)
+			os.Exit(1)
+		}
+	}()
+
+	<-ctx.Done()
+	slog.Info("shutdown signal received")
+	srv.draining.Store(true)
+	// Cancel in-flight re-indexes so their git/indexer child processes are
+	// terminated promptly instead of orphaned once the process exits.
+	srv.reindexCancel()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		slog.Error("graceful shutdown failed", "error", err)
+	}
+	// Let the in-flight task finish, then drop any tasks still queued and release
+	// their dedup keys.
+	srv.workersWg.Wait()
+
+	// Wait for in-flight re-index goroutines to unwind after cancellation,
+	// bounded by a deadline so a stuck child can never hang shutdown.
+	reindexDone := make(chan struct{})
+	go func() { srv.reindexWg.Wait(); close(reindexDone) }()
+	select {
+	case <-reindexDone:
+	case <-time.After(shutdownNotifyTimeout):
+		slog.Warn("re-index shutdown deadline exceeded; proceeding")
+	}
+
+	// Drop any tasks still queued, posting a comment per task. Notifications run
+	// in tracked goroutines bounded by a deadline so a blackholed Gitea can never
+	// hang shutdown.
+	var notifyWg sync.WaitGroup
+	srv.dropQueuedTasks(&notifyWg)
+	notifyDone := make(chan struct{})
+	go func() { notifyWg.Wait(); close(notifyDone) }()
+	select {
+	case <-notifyDone:
+	case <-time.After(shutdownNotifyTimeout):
+		slog.Warn("drop-notification deadline exceeded; proceeding")
+	}
+	slog.Info("orchestrator stopped")
+}
+
+type orchestrator struct {
+	cfg config
+	store
+
+	// botUser is the username owning GiteaToken, resolved at startup. It is
+	// used to skip review requests that would target the PR author (Gitea
+	// rejects "poster of pr can't be reviewer").
+	botUser string
+
+	// taskQueue is the global FIFO queue of issue tasks waiting for a free
+	// worker. It is never closed; on shutdown the workers exit via ctx.Done()
+	// and any remaining tasks are dropped (see dropQueuedTasks).
+	taskQueue chan task
+	// workersWg tracks the pipeline worker goroutines so shutdown can wait for
+	// the in-flight task to finish.
+	workersWg sync.WaitGroup
+	// reindexWg tracks background re-index goroutines (push-triggered and
+	// merge-cleanup-triggered). On shutdown their context is cancelled, so the
+	// git/indexer child processes they spawn are killed and the goroutines
+	// return; shutdown waits on this group so it never orphans them.
+	reindexWg sync.WaitGroup
+	// activeWorkers is the number of workers currently running a task.
+	activeWorkers atomic.Int64
+	// draining is set when shutdown has started; the webhook returns 503 for
+	// new issue tasks and push re-indexes while it is true.
+	draining atomic.Bool
+	// processTask is the function each worker calls for a dequeued task. It is
+	// set to o.runTask at startup; tests override it to observe queue behavior
+	// without a live Gitea.
+	processTask func(t task)
+	// reindexFn re-indexes a repo's main branch on push. It is set to
+	// o.reindexMain at startup; tests override it to observe push handling
+	// without a live clone.
+	reindexFn func(ctx context.Context, owner, repo string)
+	// reindexCtx drives background re-index goroutines (push-triggered and
+	// merge-cleanup-triggered). It is cancelled on shutdown so the git/indexer
+	// child processes they spawn are killed rather than orphaned. Set at
+	// startup and cancelled in main's shutdown sequence.
+	reindexCtx context.Context
+	// reindexCancel cancels reindexCtx.
+	reindexCancel context.CancelFunc
+}
+
+// task is a single pipeline unit dequeued by a worker. key is the dedup key
+// "owner/repo#N"; skipArchitect is set for ai-simple issues.
+type task struct {
+	key           string
+	owner, repo   string
+	index         int64
+	title, body   string
+	skipArchitect bool
+}
+
+func (o *orchestrator) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("ok"))
+}
+
+func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, webhookMaxBytes))
+	if err != nil {
+		slog.Warn("read webhook body", "error", err)
+		http.Error(w, "read failed", http.StatusBadRequest)
+		return
+	}
+
+	ok, err := codegitea.VerifyWebhookSignature(o.cfg.GiteaWebhookSecret, stripSignaturePrefix(r.Header.Get("X-Gitea-Signature")), body)
+	if err != nil || !ok {
+		slog.Warn("webhook signature verification failed")
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
+
+	// Accept both the "issues" (labeled) event that drives the pipeline and the
+	// "pull_request" event used to clean up after an ai task branch is closed.
+	// Both are HMAC-verified above; anything else is ignored.
+	event := r.Header.Get("X-Gitea-Event")
+	if event == "pull_request" {
+		o.handlePullRequest(w, body)
+		return
+	}
+	if event == "push" {
+		o.handlePush(w, body)
+		return
+	}
+	if event != "issues" {
+		slog.Info("webhook ignored: unknown event", "event", event)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	var payload webhookPayload
+	if err := json.UnmarshalRead(bytes.NewReader(body), &payload); err != nil {
+		slog.Warn("decode webhook payload", "error", err)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+
+	// Gitea's native label event uses action "label_updated" (GitHub-style
+	// "labeled" never arrives) and carries no top-level label field: the issue
+	// object holds the resulting label set. Trigger when ai-ready OR ai-simple is
+	// present and ai-in-progress is not; the orchestrator adds ai-in-progress
+	// first and then best-effort removes BOTH trigger labels at pipeline start,
+	// so its own label transitions stay guarded and never re-trigger processing.
+	if payload.Action != "label_updated" {
+		slog.Info("webhook ignored: not a label update", "action", payload.Action)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	hasReady, hasInProgress, hasSimple := false, false, false
+	for _, l := range payload.Issue.Labels {
+		switch l.Name {
+		case labelAIReady:
+			hasReady = true
+		case labelAIInProgress:
+			hasInProgress = true
+		case labelAISimple:
+			hasSimple = true
+		}
+	}
+	if !hasReady && !hasSimple {
+		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple) on issue", "issue", payload.Issue.Number)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if hasInProgress {
+		slog.Info("webhook ignored: issue already in progress", "issue", payload.Issue.Number)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	owner := repositoryOwner(payload)
+	repo := payload.Repository.Name
+	if owner == "" || repo == "" {
+		slog.Warn("webhook missing repository/owner", "owner", owner, "repo", repo)
+		http.Error(w, "missing repository", http.StatusBadRequest)
+		return
+	}
+	index := int64(payload.Issue.Number)
+	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
+
+	// Once shutdown has started, reject new issue tasks with 503 before marking
+	// dedup so a rejected task never leaves a stale inFlight entry (and a
+	// concurrent duplicate webhook is not handed a misleading 202).
+	if o.draining.Load() {
+		slog.Info("rejecting issue task: orchestrator shutting down", "key", key)
+		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
+		return
+	}
+
+	if !o.store.try(key) {
+		slog.Info("issue already being processed", "key", key)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	slog.Info("queuing issue", "owner", owner, "repo", repo, "number", index, "title", payload.Issue.Title)
+	busy := o.activeWorkers.Load() >= int64(o.cfg.MaxConcurrentTasks) || len(o.taskQueue) > 0
+	t := task{
+		key:           key,
+		owner:         owner,
+		repo:          repo,
+		index:         index,
+		title:         payload.Issue.Title,
+		body:          payload.Issue.Body,
+		skipArchitect: hasSimple,
+	}
+	select {
+	case o.taskQueue <- t:
+	default:
+		// Queue is full: release dedup so the task can be retried later and
+		// signal backpressure with 503.
+		o.store.release(key)
+		http.Error(w, "queue full", http.StatusServiceUnavailable)
+		return
+	}
+	if busy {
+		go o.notifyQueued(owner, repo, index) // best-effort; recover-guarded
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// runWorker pulls tasks from the queue until shutdown. A task that is already
+// running when shutdown lands runs to completion (no context cancellation);
+// once ctx is done the worker stops taking new tasks. The channel is never
+// closed, so the worker exits via ctx.Done(). The worker owns its slot
+// accounting (activeWorkers) so that overriding processTask never desynchronizes
+// the busy signal used by the webhook.
+func (o *orchestrator) runWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		select {
+		case t := <-o.taskQueue:
+			// ctx may have been cancelled between the outer guard and this
+			// receive; drop the task instead of starting it post-signal.
+			// Release its dedup key so a later webhook can pick it up, and let
+			// the ctx.Done() branch below exit the worker on the next iteration.
+			if ctx.Err() != nil {
+				o.store.release(t.key)
+				slog.Info("dropped task after shutdown signal", "key", t.key)
+				continue
+			}
+			o.activeWorkers.Add(1)
+			func() {
+				defer o.activeWorkers.Add(-1)
+				o.processTask(t)
+			}()
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// runTask processes a single dequeued task: it accounts for the task in the
+// active-tasks gauge, releases its dedup key on completion, recovers from
+// panics, and runs the issue pipeline. The worker slot accounting
+// (activeWorkers) lives in runWorker, which wraps this call. runTask runs to
+// completion even if shutdown arrives mid-task.
+func (o *orchestrator) runTask(t task) {
+	key := t.key
+	slog.Info("processing issue", "owner", t.owner, "repo", t.repo, "number", t.index, "title", t.title)
+	activeTasks.Inc()
+	defer activeTasks.Dec()
+	defer o.store.release(key)
+	defer func() {
+		if rec := recover(); rec != nil {
+			err := fmt.Errorf("panic: %v", rec)
+			slog.Error("recovered panic in pipeline", "key", key, "error", err)
+			if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
+				failIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index, err)
+			}
+		}
+	}()
+
+	if err := o.processIssue(context.Background(), t.owner, t.repo, t.index, t.title, t.body, t.skipArchitect); err != nil {
+		slog.Error("pipeline failed", "key", key, "error", err)
+		// Best-effort cleanup so a regular error (clone/push/Gitea failure)
+		// does not leave the issue stuck in ai-in-progress forever.
+		if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
+			failIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index, err)
+		}
+	}
+}
+
+// notifyQueued posts a best-effort comment telling the issue author the task is
+// queued and will start after the current one finishes. It runs in its own
+// goroutine and recovers from panics so it can never fail the webhook ack.
+// giteaNotifyClient returns a Gitea client with a bounded HTTP client. The SDK's
+// default client has no timeout and probes /api/v1/version before every call, so
+// on the shutdown notification path a blackholed Gitea would otherwise block
+// indefinitely.
+func giteaNotifyClient(o *orchestrator) (*codegitea.Client, error) {
+	return codegitea.NewClient(o.cfg.GiteaURL,
+		codegitea.SetToken(o.cfg.GiteaToken),
+		codegitea.SetHTTPClient(&http.Client{Timeout: 5 * time.Second}))
+}
+
+func (o *orchestrator) notifyQueued(owner, repo string, index int64) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("recovered panic in notifyQueued", "owner", owner, "repo", repo, "issue", index, "error", fmt.Errorf("panic: %v", rec))
+		}
+	}()
+	client, err := giteaNotifyClient(o)
+	if err != nil {
+		slog.Warn("notifyQueued: create gitea client", "error", err)
+		return
+	}
+	commentIssue(client, owner, repo, index, "📋 Задача добавлена в очередь AI-фабрики и начнётся автоматически после завершения текущей.")
+}
+
+// dropQueuedTasks releases the dedup keys for any tasks still waiting in the
+// queue at shutdown and posts a best-effort comment on each so the author knows
+// the task was dropped. It drains the queue non-blockingly and posts each
+// comment in its own goroutine tracked by wg, so the whole set of notifications
+// is bounded by the caller's deadline rather than by Gitea's latency.
+func (o *orchestrator) dropQueuedTasks(wg *sync.WaitGroup) {
+	for {
+		select {
+		case t := <-o.taskQueue:
+			o.store.release(t.key)
+			slog.Info("dropped queued task at shutdown", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
+			wg.Go(func() { o.notifyDropped(t.owner, t.repo, t.index) })
+		default:
+			return
+		}
+	}
+}
+
+// notifyDropped posts a best-effort comment telling the issue author the task
+// was dropped because the orchestrator shut down before it started.
+func (o *orchestrator) notifyDropped(owner, repo string, index int64) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("recovered panic in notifyDropped", "owner", owner, "repo", repo, "issue", index, "error", fmt.Errorf("panic: %v", rec))
+		}
+	}()
+	client, err := giteaNotifyClient(o)
+	if err != nil {
+		slog.Warn("notifyDropped: create gitea client", "error", err)
+		return
+	}
+	commentIssue(client, owner, repo, index, "⏹️ Оркестратор остановлен до начала задачи; задача снята с очереди. Снимите и заново поставьте лейбл ai-ready или ai-simple для перезапуска.")
+}
+
+func repositoryOwner(p webhookPayload) string {
+	return resolveOwner("", p.Repository.Owner.Username, p.Repository.Owner.Name)
+}
+
+// resolveOwner resolves a repository owner username, tolerating the different
+// shapes Gitea uses across webhook events: pull_request payloads carry
+// "owner.login", issue payloads carry "owner.username"/"owner.name". The
+// arguments are ordered (login, username, name) to match the payload fields and
+// the priority: login wins, then username, then name.
+func resolveOwner(login, username, name string) string {
+	if login != "" {
+		return login
+	}
+	if username != "" {
+		return username
+	}
+	return name
+}
+
+// resolveBotUser returns the username owning the configured token, or "" if it
+// cannot be determined (missing token, unreachable Gitea). Best-effort: a failed
+// lookup only means review requests are attempted and may warn.
+func resolveBotUser(cfg config) string {
+	if cfg.GiteaToken == "" || strings.Contains(cfg.GiteaToken, "<GITEA_API_TOKEN>") {
+		return ""
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(cfg.GiteaURL, "/")+"/api/v1/user", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Authorization", "token "+cfg.GiteaToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		slog.Warn("resolve bot user: gitea unreachable", "error", err)
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		slog.Warn("resolve bot user: unexpected status", "status", resp.StatusCode)
+		return ""
+	}
+	var u struct {
+		Username string `json:"username"`
+	}
+	if err := json.UnmarshalRead(io.LimitReader(resp.Body, 1<<20), &u); err != nil {
+		slog.Warn("resolve bot user: decode response", "error", err)
+		return ""
+	}
+	return u.Username
+}
+
+// stripSignaturePrefix removes the "sha256=" (or "sha1=") algorithm prefix that
+// Gitea attaches to X-Gitea-Signature; the SDK decodes the bare hex value.
+func stripSignaturePrefix(s string) string {
+	if i := strings.IndexByte(s, '='); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}
+
+// processIssue runs the full pipeline for a single issue. Terminal, expected
+// outcomes (no coder changes, loops exhausted) are handled in-band with comments
+// and labels and return nil; only unexpected errors are returned.
+func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, index int64, title, body string, skipArchitect bool) (err error) {
+	outcomeRecorded := false
+	defer func() {
+		if !outcomeRecorded {
+			tasksTotal.WithLabelValues(repo, "failed").Inc()
+		}
+	}()
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
+	if err != nil {
+		return fmt.Errorf("create gitea client: %w", err)
+	}
+
+	// 1. Ensure labels exist and transition the issue state.
+	labelIDs := make(map[string]int64, 6)
+	for _, l := range []struct{ name, color, desc string }{
+		{labelAIReady, colorAIReady, descAIReady},
+		{labelAIInProgress, colorAIInProgress, descAIInProgress},
+		{labelReadyHuman, colorReadyHuman, descReadyHuman},
+		{labelAIFailed, colorAIFailed, descAIFailed},
+		{labelAISimple, colorAISimple, descAISimple},
+		{labelAINoChanges, colorAINoChanges, descAINoChanges},
+	} {
+		id, err := ensureLabel(ctx, client, owner, repo, l.name, l.color, l.desc)
+		if err != nil {
+			slog.Warn("ensure label", "label", l.name, "error", err)
+			continue
+		}
+		labelIDs[l.name] = id
+	}
+
+	// Add ai-in-progress first so that every orchestrator-originated label
+	// transition during processing is covered by the handleWebhook in-progress
+	// guard. This shrinks the window where a failed best-effort trigger-label
+	// removal below could otherwise re-queue the task.
+	if inProgressID := labelIDs[labelAIInProgress]; inProgressID > 0 {
+		if err := addIssueLabel(ctx, client, owner, repo, index, inProgressID); err != nil {
+			slog.Warn("add ai-in-progress label", "error", err)
+		}
+	}
+	if readyID := labelIDs[labelAIReady]; readyID > 0 {
+		if err := removeIssueLabel(ctx, client, owner, repo, index, readyID); err != nil {
+			slog.Warn("remove ai-ready label", "error", err)
+		}
+	}
+	// Remove ai-simple too: it is a trigger label, so like ai-ready it must be
+	// cleared at pipeline start. Otherwise finalize() removing ai-in-progress at
+	// completion would leave ai-simple on the issue (with no ai-in-progress) and
+	// re-trigger the pipeline forever.
+	if simpleID := labelIDs[labelAISimple]; simpleID > 0 {
+		if err := removeIssueLabel(ctx, client, owner, repo, index, simpleID); err != nil {
+			slog.Warn("remove ai-simple label", "error", err)
+		}
+	}
+	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
+		Body: fmt.Sprintf("🤖 Оркестратор начал работу над задачей #%d", index),
+	}); err != nil {
+		slog.Warn("start comment failed", "error", err)
+	}
+
+	// 2. Prepare the workspace.
+	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, index)
+	if err != nil {
+		return fmt.Errorf("prepare workspace: %w", err)
+	}
+	slog.Info("workspace ready", "dir", ws)
+
+	// 3. Re-index the repository.
+	start := time.Now()
+	if err := runIndexer(ctx, o.cfg.IndexerBin, repo, ws); err != nil {
+		slog.Warn("indexing failed, continuing", "error", err)
+	}
+	stageDuration.WithLabelValues("indexer").Observe(time.Since(start).Seconds())
+
+	branch := fmt.Sprintf("ai/issue-%d", index)
+	var designPlan, coderReport, reviewerOutput, feedback string
+
+	// Capture the tree the task branch starts from (origin/main as of
+	// prepareWorkspace) so a later no-diff iteration can tell "the task has no
+	// changes at all" from "this iteration made no progress on a branch that
+	// already carries changes from earlier iterations".
+	initialTree, err := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		return fmt.Errorf("git rev-parse HEAD^{tree} (task start): %w", err)
+	}
+
+	// 4. + 5. Architect, then the coder/reviewer loop.
+	for iteration := 1; iteration <= o.cfg.MaxReviewLoops; iteration++ {
+		if iteration == 1 {
+			if skipArchitect {
+				slog.Info("architect skipped", "issue", index)
+				commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple: шаг архитектора пропущен.")
+				designPlan = ""
+			} else {
+				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
+				brief := buildArchitectBrief(index, title, body, repo)
+				start := time.Now()
+				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
+					return runOpencode(ctx, o.cfg.OpenCodeBin, ws, "architect", brief)
+				})
+				stageDuration.WithLabelValues("architect").Observe(time.Since(start).Seconds())
+				if err != nil {
+					slog.Warn("architect step failed", "error", err)
+				}
+				designPlan = out
+				if len(designPlan) > architectWarnChars {
+					slog.Warn("architect design exceeds budget", "chars", len(designPlan), "budget", architectWarnChars)
+				}
+				slog.Info("architect done", "iteration", iteration, "chars", len(out))
+				commentIssue(client, owner, repo, index, fmt.Sprintf("🏗️ Архитектор закончил. Запускаю кодера (итерация %d).", iteration))
+			}
+		}
+
+		coderBrief := buildCoderBrief(index, title, body, designPlan, feedback)
+
+		// Capture the base tree before the coder run so changes are decided by
+		// comparing repository tree content, not just whether HEAD moved. A coder
+		// can move HEAD (empty commit, or commit-then-revert) while leaving the tree
+		// identical to the base. Per-iteration so a review-loop iteration compares
+		// against the previous iteration's commit.
+		baseTree, err := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "HEAD^{tree}")
+		if err != nil {
+			return fmt.Errorf("git rev-parse HEAD^{tree} (before coder): %w", err)
+		}
+
+		start := time.Now()
+		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
+			return runOpencode(ctx, o.cfg.OpenCodeBin, ws, "coder", coderBrief)
+		})
+		stageDuration.WithLabelValues("coder").Observe(time.Since(start).Seconds())
+		coderErr := err
+		if coderErr != nil {
+			slog.Warn("coder step failed", "iteration", iteration, "error", coderErr)
+		}
+		coderReport = out
+		slog.Info("coder done", "iteration", iteration, "chars", len(out))
+
+		// Decide whether the coder changed the repository by comparing the final
+		// HEAD tree against the base tree. Any uncommitted changes are committed
+		// first, so a dirty tree restored to the base and committed is still detected
+		// as no change. This avoids pushing (and starting CI for) an empty commit or a
+		// commit that reverts the tree back to the base.
+		changed, headSHA, err := resolveCoderResult(ctx, o.cfg, ws, index, baseTree)
+		if err != nil {
+			return fmt.Errorf("resolve coder result: %w", err)
+		}
+		if !changed {
+			slog.Warn("coder produced no changes", "iteration", iteration)
+			stalled := stalledOnEarlierChanges(initialTree, baseTree)
+			if noChangesNeedsReview(coderErr, coderReport) && !stalled {
+				declared := noChangesRequired(coderReport)
+				if declared {
+					slog.Info("coder reported no changes required", "iteration", iteration)
+				} else {
+					slog.Info("coder finished without changes, requesting human review", "iteration", iteration)
+				}
+				if nerr := markNoChanges(ctx, client, o.cfg, owner, repo, index, coderReport, declared); nerr != nil {
+					return nerr
+				}
+				outcomeRecorded = true
+				tasksTotal.WithLabelValues(repo, "no_changes").Inc()
+				return nil
+			}
+			if strings.TrimSpace(coderReport) != "" {
+				commentIssue(client, owner, repo, index, formatCoderReportComment(coderReport))
+			}
+			reason := "кодер не внёс изменений в репозиторий"
+			if stalled {
+				reason = fmt.Sprintf("кодер не внёс новых изменений на итерации %d, хотя ветка %s уже содержит изменения — обратная связь CI/ревью не обработана", iteration, branch)
+			}
+			if coderErr != nil {
+				reason = fmt.Sprintf("кодер завершился с ошибкой: %v", coderErr)
+			}
+			return markFailed(ctx, client, o.cfg, owner, repo, index, reason)
+		}
+
+		slog.Info("coder produced changes", "iteration", iteration, "sha", headSHA)
+
+		if _, err := runGit(ctx, o.cfg.GiteaToken, ws, "push", "--force-with-lease", "-u", "origin", branch); err != nil {
+			return fmt.Errorf("git push: %w", err)
+		}
+
+		// 6. Wait for CI.
+		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Кодер закончил (итерация %d). Запускаю CI.", iteration))
+		start = time.Now()
+		ciFeedback, outcome, cerr := pollCI(ctx, client, owner, repo, headSHA)
+		stageDuration.WithLabelValues("ci").Observe(time.Since(start).Seconds())
+		if cerr != nil {
+			slog.Warn("CI polling failed, skipping CI", "error", cerr)
+			ciRuns.WithLabelValues(repo, "skipped").Inc()
+		}
+		switch outcome {
+		case "failure":
+			slog.Warn("CI failed, returning to coder", "iteration", iteration, "feedback", ciFeedback)
+			ciRuns.WithLabelValues(repo, "failure").Inc()
+			commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ CI не прошёл. Возвращаюсь к кодеру (итерация %d).", iteration))
+			feedback += ciFeedback
+			continue
+		case "none":
+			slog.Info("no CI configured, skipping CI")
+			ciRuns.WithLabelValues(repo, "skipped").Inc()
+			commentIssue(client, owner, repo, index, "ℹ️ CI не настроен, пропускаю проверку.")
+		case "timeout":
+			slog.Warn("CI still pending after timeout, continuing to reviewer")
+			ciRuns.WithLabelValues(repo, "failure").Inc()
+			commentIssue(client, owner, repo, index, "⏳ CI не завершился за отведённое время, продолжаю к ревьюеру.")
+		case "success":
+			slog.Info("CI passed")
+			ciRuns.WithLabelValues(repo, "success").Inc()
+			commentIssue(client, owner, repo, index, fmt.Sprintf("✅ CI прошёл. Запускаю ревьюера (итерация %d).", iteration))
+		}
+
+		// Reviewer.
+		revBrief := buildReviewerBrief(index)
+		start = time.Now()
+		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
+			return runOpencode(ctx, o.cfg.OpenCodeBin, ws, "reviewer", revBrief)
+		})
+		stageDuration.WithLabelValues("reviewer").Observe(time.Since(start).Seconds())
+		if revErr != nil {
+			slog.Warn("reviewer step failed", "error", revErr)
+		}
+		reviewerOutput = revOut
+		v := parseVerdict(revOut)
+		slog.Info("reviewer done", "iteration", iteration, "verdict", v)
+		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Ревьюер (итерация %d): %s.", iteration, v))
+
+		switch {
+		case v.approved():
+			slog.Info("change approved by reviewer", "iteration", iteration, "verdict", v.String())
+			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput); ferr != nil {
+				return ferr
+			}
+			outcomeRecorded = true
+			tasksTotal.WithLabelValues(repo, "success").Inc()
+			return nil
+		case iteration >= o.cfg.MaxReviewLoops:
+			slog.Warn("review loops exhausted", "iteration", iteration, "verdict", v.String())
+			return markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
+		default:
+			slog.Warn("reviewer requested changes", "iteration", iteration, "verdict", v.String())
+			reviewLoops.WithLabelValues(repo).Inc()
+			commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Запускаю кодера с замечаниями ревьюера (итерация %d).", iteration+1))
+			feedback += fmt.Sprintf("[reviewer] %s\n", revOut)
+		}
+	}
+
+	// Should be unreachable; the loop handles exhaustion above.
+	return markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
+}
+
+// finalize creates the pull request, tags it and the issue with ready-for-human,
+// requests human review and links the PR back to the issue.
+func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string) error {
+	prBody := buildPRBody(title, body, designPlan, coderReport, reviewerOutput)
+
+	pr, _, err := client.CreatePullRequest(owner, repo, codegitea.CreatePullRequestOption{
+		Head:  branch,
+		Base:  "main",
+		Title: fmt.Sprintf("feat: %s (#%d)", title, index),
+		Body:  prBody,
+	})
+	if err != nil {
+		return fmt.Errorf("create pull request: %w", err)
+	}
+	prIndex := pr.Index
+
+	readyID, _ := ensureLabel(ctx, client, owner, repo, labelReadyHuman, colorReadyHuman, descReadyHuman)
+	if readyID > 0 {
+		if _, _, err := client.AddIssueLabels(owner, repo, prIndex, codegitea.IssueLabelsOption{Labels: []int64{readyID}}); err != nil {
+			slog.Warn("failed to set ready-for-human on PR (Gitea may not support issue-style label API on PRs)", "error", err)
+		}
+	}
+	removeInProgressLabel(ctx, client, owner, repo, index)
+	if readyID > 0 {
+		if err := addIssueLabel(ctx, client, owner, repo, index, readyID); err != nil {
+			slog.Warn("set ready-for-human on issue", "error", err)
+		}
+	}
+
+	if o.cfg.HumanReviewer != "" && !strings.EqualFold(o.cfg.HumanReviewer, o.botUser) {
+		if _, err := client.CreateReviewRequests(owner, repo, prIndex, codegitea.PullReviewRequestOptions{Reviewers: []string{o.cfg.HumanReviewer}}); err != nil {
+			slog.Warn("create review request", "error", err)
+		}
+	} else if o.cfg.HumanReviewer != "" {
+		slog.Info("review request skipped: reviewer is the PR author (same Gitea account)", "reviewer", o.cfg.HumanReviewer)
+	}
+
+	link := prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
+	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
+		Body: fmt.Sprintf("🔀 Автоматический Pull Request создан: %s", link),
+	}); err != nil {
+		slog.Warn("link PR comment failed", "error", err)
+	}
+
+	// The task is done: drop the workspace. Best-effort — a missing directory is
+	// not an error.
+	removeWorkspace(o.cfg, repo, index)
+
+	slog.Info("pipeline complete", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
+	return nil
+}
+
+// ---- pull_request cleanup ----
+
+// pushPayload is the subset of the Gitea "push" event we care about: the push
+// ref and the repository owner/name.
+type pushPayload struct {
+	Ref        string `json:"ref"`
+	Repository struct {
+		Name  string `json:"name"`
+		Owner struct {
+			Login    string `json:"login"`
+			Username string `json:"username"`
+			Name     string `json:"name"`
+		} `json:"owner"`
+	} `json:"repository"`
+}
+
+// handlePush handles Gitea "push" webhooks. A push to the main branch triggers a
+// background re-index of the repository (fresh clone to a temp dir). Pushes to
+// other refs are ignored. Re-indexing is deduplicated per repo so a push that
+// arrives while a re-index is already running is dropped (logged, 200).
+func (o *orchestrator) handlePush(w http.ResponseWriter, body []byte) {
+	var payload pushPayload
+	if err := json.UnmarshalRead(bytes.NewReader(body), &payload); err != nil {
+		slog.Warn("decode push payload", "error", err)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+
+	if payload.Ref != mainBranchRef {
+		slog.Info("push ignored: not the main branch", "ref", payload.Ref)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	owner := resolveOwner(payload.Repository.Owner.Login, payload.Repository.Owner.Username, payload.Repository.Owner.Name)
+	repo := payload.Repository.Name
+	if owner == "" || repo == "" {
+		slog.Warn("push missing repository/owner", "owner", owner, "repo", repo)
+		http.Error(w, "missing repository", http.StatusBadRequest)
+		return
+	}
+
+	if o.draining.Load() {
+		slog.Info("rejecting re-index: orchestrator shutting down", "owner", owner, "repo", repo)
+		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
+		return
+	}
+
+	key := "reindex:" + owner + "/" + repo
+	if !o.store.try(key) {
+		slog.Info("re-index already running", "owner", owner, "repo", repo)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	slog.Info("push triggered re-index", "owner", owner, "repo", repo, "ref", payload.Ref)
+	w.WriteHeader(http.StatusAccepted)
+	// Track the re-index so shutdown can wait for it (and its cancelable
+	// context kills the git/indexer child processes instead of orphaning them).
+	o.reindexWg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("recovered panic in push re-index", "owner", owner, "repo", repo, "error", fmt.Errorf("panic: %v", rec))
+			}
+		}()
+		defer o.store.release(key)
+		o.reindexFn(o.reindexCtx, owner, repo)
+	})
+}
+
+// handlePullRequest handles Gitea "pull_request" webhooks. It parses and classifies
+// the event synchronously (returning the appropriate HTTP status), then performs
+// the asynchronous cleanup in a goroutine so the webhook ack is prompt. PR events
+// never touch the issues pipeline: they do not label issues and never call
+// failIssue.
+func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
+	var payload pullRequestPayload
+	if err := json.UnmarshalRead(bytes.NewReader(body), &payload); err != nil {
+		slog.Warn("decode pull_request payload", "error", err)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+
+	repo := payload.Repository.Name
+	owner := resolveOwner(payload.Repository.Owner.Login, payload.Repository.Owner.Username, payload.Repository.Owner.Name)
+
+	index, ok, err := prWebhookClassify(payload.Action, payload.PullRequest.Head.Ref)
+	if err != nil {
+		slog.Warn("pull_request ignored: malformed ai branch", "ref", payload.PullRequest.Head.Ref, "error", err)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if !ok {
+		slog.Info("pull_request ignored: not a closed ai task", "action", payload.Action, "ref", payload.PullRequest.Head.Ref)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if owner == "" || repo == "" {
+		slog.Warn("pull_request missing repository/owner", "owner", owner, "repo", repo)
+		http.Error(w, "missing repository", http.StatusBadRequest)
+		return
+	}
+
+	slog.Info("pull_request closed: cleaning up ai task", "owner", owner, "repo", repo, "issue", index, "branch", payload.PullRequest.Head.Ref, "merged", payload.PullRequest.Merged)
+	w.WriteHeader(http.StatusAccepted)
+
+	// Track the cleanup so shutdown can wait for it and cancel its context
+	// (killing any git/indexer child processes instead of orphaning them).
+	o.reindexWg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("recovered panic in pull_request cleanup", "owner", owner, "repo", repo, "issue", index, "error", fmt.Errorf("panic: %v", rec))
+			}
+		}()
+		o.cleanupClosedPR(o.reindexCtx, owner, repo, index, payload.PullRequest.Head.Ref, payload.PullRequest.Merged)
+	})
+}
+
+// cleanupClosedPR removes the workspace and remote branch for a closed ai task
+// branch, and re-indexes main when the branch was merged.
+func (o *orchestrator) cleanupClosedPR(ctx context.Context, owner, repo string, index int64, headRef string, merged bool) {
+	// 1. Remove the local workspace directory (best-effort; missing is fine).
+	removeWorkspace(o.cfg, repo, index)
+
+	// 2. Delete the remote ai branch, tolerating an already-gone (404) branch.
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
+	if err != nil {
+		slog.Warn("pull_request: create gitea client", "error", err)
+	} else {
+		ok, resp, derr := client.DeleteRepoBranch(owner, repo, headRef)
+		switch {
+		case derr != nil:
+			slog.Warn("pull_request: delete remote branch failed", "owner", owner, "repo", repo, "branch", headRef, "error", derr)
+		case ok:
+			slog.Info("pull_request: remote branch deleted", "owner", owner, "repo", repo, "branch", headRef)
+		case resp != nil && resp.StatusCode == http.StatusNotFound:
+			slog.Info("pull_request: remote branch already gone", "owner", owner, "repo", repo, "branch", headRef)
+		default:
+			slog.Warn("pull_request: delete remote branch failed", "owner", owner, "repo", repo, "branch", headRef, "status", resp.StatusCode)
+		}
+	}
+
+	// 3. A merged PR means main changed: re-index it so the vector index stays
+	// current with the latest code. Deduplicated per repo so a push-triggered
+	// re-index and this merge-triggered one never run concurrently.
+	if merged {
+		key := "reindex:" + owner + "/" + repo
+		if !o.store.try(key) {
+			slog.Info("re-index already running, skipping merge re-index", "owner", owner, "repo", repo)
+			return
+		}
+		defer o.store.release(key)
+		o.reindexFn(ctx, owner, repo)
+	}
+}
+
+// reindexMain clones main into a temp dir, indexes it, and removes the temp dir.
+// The clone reuses the same authenticated-URL pattern as prepareWorkspace.
+func (o *orchestrator) reindexMain(ctx context.Context, owner, repo string) {
+	// If shutdown already cancelled the context, skip work and log so the
+	// cancellation is visible rather than surfacing as a confusing clone error.
+	if ctx.Err() != nil {
+		slog.Info("re-index skipped: shutdown in progress", "owner", owner, "repo", repo)
+		return
+	}
+	// MkdirTemp yields a unique directory so two merges of the same repo within
+	// one second cannot collide on a destination path.
+	tmpDir, err := os.MkdirTemp("", "reindex-"+repo+"-")
+	if err != nil {
+		slog.Error("re-index: create temp dir", "repo", repo, "error", err)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	slog.Info("re-indexing main after merge", "repo", repo, "dir", tmpDir)
+
+	ctx, cancel := context.WithTimeout(ctx, reindexTimeout)
+	defer cancel()
+
+	cloneURL, err := cloneRepoURL(o.cfg, owner, repo)
+	if err != nil {
+		slog.Error("re-index: build clone url", "repo", repo, "error", err)
+		return
+	}
+	// tmpDir already exists (MkdirTemp created it), so clone into ".".
+	if _, err := runGit(ctx, o.cfg.GiteaToken, tmpDir, "clone", cloneURL, "."); err != nil {
+		slog.Error("re-index: clone failed", "repo", repo, "error", err)
+		return
+	}
+	// Ensure main is checked out even if the repository's default branch differs.
+	if _, err := runGit(ctx, o.cfg.GiteaToken, tmpDir, "checkout", "-B", "main", "origin/main"); err != nil {
+		slog.Warn("re-index: checkout main (continuing with default branch)", "repo", repo, "error", err)
+	}
+	if err := runIndexer(ctx, o.cfg.IndexerBin, repo, tmpDir); err != nil {
+		slog.Error("re-index: indexer failed", "repo", repo, "error", err)
+		return
+	}
+	slog.Info("re-index complete", "repo", repo)
+}
+
+// prWebhookClassify decides whether a pull_request webhook should trigger
+// ai-pipeline cleanup. It returns ok=false for events that must be ignored (not
+// "closed", not an ai/issue- branch, or a malformed number) and ok=true with the
+// parsed issue number otherwise. A malformed number is reported via err.
+func prWebhookClassify(action, headRef string) (index int64, ok bool, err error) {
+	if action != "closed" {
+		return 0, false, nil
+	}
+	n, found, perr := parseAiIssueBranch(headRef)
+	if perr != nil {
+		return 0, false, perr
+	}
+	if !found {
+		return 0, false, nil
+	}
+	return n, true, nil
+}
+
+// parseAiIssueBranch extracts the issue number from an ai pipeline branch
+// reference such as "ai/issue-42". It returns ok=false for non-ai branches and
+// err != nil for a branch with a non-numeric suffix.
+func parseAiIssueBranch(headRef string) (index int64, ok bool, err error) {
+	numStr, found := strings.CutPrefix(headRef, "ai/issue-")
+	if !found {
+		return 0, false, nil
+	}
+	n, aerr := strconv.Atoi(numStr)
+	if aerr != nil {
+		return 0, false, fmt.Errorf("parse issue number from %q: %w", headRef, aerr)
+	}
+	return int64(n), true, nil
+}
+
+// ---- label helpers ----
+
+func ensureLabel(ctx context.Context, client *codegitea.Client, owner, repo, name, color, desc string) (int64, error) {
+	labels, _, err := client.ListRepoLabels(owner, repo, codegitea.ListLabelsOptions{})
+	if err != nil {
+		return 0, fmt.Errorf("list labels: %w", err)
+	}
+	for _, l := range labels {
+		if l.Name == name {
+			return l.ID, nil
+		}
+	}
+	created, _, err := client.CreateLabel(owner, repo, codegitea.CreateLabelOption{Name: name, Color: color, Description: desc})
+	if err != nil {
+		// The label may have been created concurrently (e.g. 409 conflict):
+		// list again and return the found ID rather than failing.
+		labels, _, listErr := client.ListRepoLabels(owner, repo, codegitea.ListLabelsOptions{})
+		if listErr == nil {
+			for _, l := range labels {
+				if l.Name == name {
+					return l.ID, nil
+				}
+			}
+		}
+		return 0, fmt.Errorf("create label %s: %w", name, err)
+	}
+	return created.ID, nil
+}
+
+func addIssueLabel(ctx context.Context, client *codegitea.Client, owner, repo string, index, labelID int64) error {
+	_, _, err := client.AddIssueLabels(owner, repo, index, codegitea.IssueLabelsOption{Labels: []int64{labelID}})
+	return err
+}
+
+func removeIssueLabel(ctx context.Context, client *codegitea.Client, owner, repo string, index, labelID int64) error {
+	_, err := client.DeleteIssueLabel(owner, repo, index, labelID)
+	return err
+}
+
+// ---- progress comments ----
+
+// commentIssue posts a best-effort progress comment on the issue. Failures are
+// only logged: a comment must never fail the pipeline.
+func commentIssue(client *codegitea.Client, owner, repo string, index int64, body string) {
+	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{Body: body}); err != nil {
+		slog.Warn("issue comment failed", "issue", index, "error", err)
+	}
+}
+
+// runWithHeartbeat runs fn while posting a periodic comment so a long agent run
+// does not look stalled. The heartbeat goroutine stops when fn returns.
+func runWithHeartbeat(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, iteration int, stage string, fn func() (string, error)) (string, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		ticker := time.NewTicker(heartbeatInterval)
+		defer ticker.Stop()
+		start := time.Now()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				commentIssue(client, owner, repo, index, fmt.Sprintf("⏳ %s работает уже %d мин (итерация %d).", stage, int(time.Since(start).Minutes()), iteration))
+			}
+		}
+	}()
+	return fn()
+}
+
+// ---- workspace / git ----
+
+// workspaceDir returns the deterministic workspace path for a task. It is the
+// single source of truth for the <repo>-issue-<N> layout, so cleanup and
+// preparation always agree on the directory.
+func workspaceDir(workspacesDir, repo string, index int64) string {
+	return filepath.Join(workspacesDir, fmt.Sprintf("%s-issue-%d", repo, index))
+}
+
+// removeWorkspace deletes a task's workspace directory if present. It is
+// best-effort: a removal failure is only logged so it never fails the surrounding
+// operation.
+func removeWorkspace(cfg config, repo string, index int64) {
+	wsDir := workspaceDir(cfg.WorkspacesDir, repo, index)
+	// Defense-in-depth: never remove a path that escapes the workspaces dir, even
+	// if repo contained a "/" or "..".
+	if !withinWorkspaces(cfg.WorkspacesDir, wsDir) {
+		slog.Warn("workspace cleanup skipped: path escapes workspaces dir", "repo", repo, "dir", wsDir)
+		return
+	}
+	// Only log a successful cleanup when something actually existed; a missing
+	// directory (e.g. a failure before prepareWorkspace) is reported at debug.
+	if _, err := os.Stat(wsDir); os.IsNotExist(err) {
+		slog.Debug("workspace cleanup skipped: dir absent", "dir", wsDir)
+		return
+	}
+	if err := os.RemoveAll(wsDir); err != nil {
+		slog.Warn("workspace cleanup failed", "dir", wsDir, "error", err)
+		return
+	}
+	slog.Info("workspace cleaned up", "dir", wsDir)
+}
+
+// withinWorkspaces reports whether p, after cleaning, stays inside base. It
+// guards RemoveAll against a repo value that would form an escaping path.
+func withinWorkspaces(base, p string) bool {
+	base = filepath.Clean(base)
+	p = filepath.Clean(p)
+	return p == base || strings.HasPrefix(p, base+string(os.PathSeparator))
+}
+
+// cloneRepoURL builds the authenticated clone URL for owner/repo from the
+// orchestrator config, embedding the token in the URL authority so special
+// characters are escaped. Reused by workspace preparation and by the
+// background re-index.
+func cloneRepoURL(cfg config, owner, repo string) (string, error) {
+	u, err := url.Parse(cfg.GiteaURL)
+	if err != nil {
+		return "", fmt.Errorf("parse gitea url: %w", err)
+	}
+	scheme := u.Scheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	uu := url.URL{
+		Scheme: scheme,
+		Host:   u.Host,
+		Path:   "/" + owner + "/" + repo + ".git",
+		User:   url.User(cfg.GiteaToken),
+	}
+	return uu.String(), nil
+}
+
+func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index int64) (string, error) {
+	ws := workspaceDir(cfg.WorkspacesDir, repo, index)
+	branch := fmt.Sprintf("ai/issue-%d", index)
+
+	cloneURL, err := cloneRepoURL(cfg, owner, repo)
+	if err != nil {
+		return "", err
+	}
+
+	if _, err := os.Stat(ws); os.IsNotExist(err) {
+		if _, err := runGit(ctx, cfg.GiteaToken, cfg.WorkspacesDir, "clone", cloneURL, ws); err != nil {
+			return "", fmt.Errorf("clone: %w", err)
+		}
+	} else {
+		// Full fetch so remote-tracking refs match the remote before a forced push.
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "fetch", "--prune", "origin"); err != nil {
+			return "", fmt.Errorf("fetch: %w", err)
+		}
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "reset", "--hard", "origin/main"); err != nil {
+			return "", fmt.Errorf("reset: %w", err)
+		}
+	}
+
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch); err != nil {
+		return "", fmt.Errorf("checkout: %w", err)
+	}
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "config", "user.name", identityName); err != nil {
+		return "", fmt.Errorf("git config user.name: %w", err)
+	}
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "config", "user.email", identityEmail); err != nil {
+		return "", fmt.Errorf("git config user.email: %w", err)
+	}
+	if err := ensureLocalExcludes(ctx, cfg.GiteaToken, ws, repo); err != nil {
+		return "", fmt.Errorf("local excludes: %w", err)
+	}
+	return ws, nil
+}
+
+// ensureLocalExcludes adds local-only git excludes so build artifacts never show
+// up in `git status` or `git add -A`. It writes to .git/info/exclude and never
+// touches the repository's tracked .gitignore.
+func ensureLocalExcludes(ctx context.Context, token, ws, repo string) error {
+	p, err := runGit(ctx, token, ws, "rev-parse", "--git-path", "info/exclude")
+	if err != nil {
+		return fmt.Errorf("resolve exclude path: %w", err)
+	}
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(ws, p)
+	}
+
+	var existing string
+	if data, err := os.ReadFile(p); err == nil {
+		existing = string(data)
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read exclude file: %w", err)
+	}
+
+	patterns := []string{
+		"/" + repo,
+		"*.test",
+		"*.out",
+		"*.exe",
+		"bin/",
+		"dist/",
+		"coverage.out",
+		"coverage.html",
+	}
+	updated := appendMissingLines(existing, patterns)
+	if updated == existing {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return fmt.Errorf("create exclude directory: %w", err)
+	}
+	if err := os.WriteFile(p, []byte(updated), 0o644); err != nil {
+		return fmt.Errorf("write exclude file: %w", err)
+	}
+	return nil
+}
+
+// appendMissingLines appends lines that are not already present (ignoring
+// surrounding whitespace on each line), preserving existing content/comments.
+func appendMissingLines(existing string, lines []string) string {
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(existing, "\n") {
+		seen[strings.TrimSpace(line)] = true
+	}
+	var b strings.Builder
+	b.WriteString(existing)
+	if existing != "" && !strings.HasSuffix(existing, "\n") {
+		b.WriteString("\n")
+	}
+	for _, line := range lines {
+		if !seen[strings.TrimSpace(line)] {
+			b.WriteString(line)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// runGit runs a git command in dir and returns its trimmed stdout. The token is
+// used only to mask secrets from the returned error, which may surface git's own
+// stderr (which includes the credential-bearing URL on auth failures).
+func runGit(ctx context.Context, token, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		return strings.TrimSpace(out.String()), fmt.Errorf("git %s: %w: %s",
+			maskSecret(strings.Join(args, " "), token), err, maskSecret(strings.TrimSpace(errOut.String()), token))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// maskSecret replaces the Gitea token in s with "***" so it never reaches logs.
+func maskSecret(s, token string) string {
+	if token == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, token, "***")
+}
+
+// resolveCoderResult inspects the working tree after a coder run and reports
+// whether the coder changed the repository. It commits any uncommitted changes
+// (the orchestrator owns that commit), resolves the resulting HEAD tree and HEAD
+// commit, and compares the tree against `baseTree` (captured before the coder
+// run). It returns whether the trees differ and the current HEAD commit SHA for
+// CI polling.
+//
+// The decision is on tree content, so an empty commit — or a commit that reverts
+// the tree back to the base — leaves the trees equal and reports false, which
+// keeps the orchestrator from pushing and starting a no-op CI run.
+func resolveCoderResult(ctx context.Context, cfg config, ws string, index int64, baseTree string) (changed bool, headSHA string, err error) {
+	status, err := runGit(ctx, cfg.GiteaToken, ws, "status", "--porcelain")
+	if err != nil {
+		return false, "", fmt.Errorf("git status: %w", err)
+	}
+	if strings.TrimSpace(status) != "" {
+		// Dirty tree: the coder left uncommitted changes. Stage, commit and take
+		// ownership of the commit.
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "add", "-A"); err != nil {
+			return false, "", fmt.Errorf("git add: %w", err)
+		}
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "commit", "-m", fmt.Sprintf("feat: implement #%d", index)); err != nil {
+			return false, "", fmt.Errorf("git commit: %w", err)
+		}
+	}
+
+	afterTree, err := runGit(ctx, cfg.GiteaToken, ws, "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		return false, "", fmt.Errorf("git rev-parse HEAD^{tree} (after coder): %w", err)
+	}
+	headSHA, err = runGit(ctx, cfg.GiteaToken, ws, "rev-parse", "HEAD")
+	if err != nil {
+		return false, "", fmt.Errorf("git rev-parse HEAD (after coder): %w", err)
+	}
+	return coderProducedChanges(baseTree, afterTree), headSHA, nil
+}
+
+// coderProducedChanges reports whether the repository tree changed between two
+// commits. It returns true when `afterTree` differs from `beforeTree`. The
+// comparison is on tree content (the output of `git rev-parse HEAD^{tree}`), so a
+// move of HEAD that leaves the tree identical to the base — an empty commit or a
+// commit that reverts the tree back to the base — counts as no change. This is the
+// orchestrator's guard against pushing (and starting CI for) a no-op.
+func coderProducedChanges(beforeTree, afterTree string) bool {
+	return strings.TrimSpace(beforeTree) != strings.TrimSpace(afterTree)
+}
+
+// stalledOnEarlierChanges reports whether a coder iteration that produced no
+// diff is merely stalled on top of changes committed by earlier iterations.
+// When the branch already differs from the tree the task started from, a
+// no-diff iteration means the coder did not address the CI/review feedback;
+// it must not be reported as an ai-no-changes outcome.
+func stalledOnEarlierChanges(initialTree, iterationBaseTree string) bool {
+	return coderProducedChanges(initialTree, iterationBaseTree)
+}
+
+func runIndexer(ctx context.Context, bin, repo, dir string) error {
+	cmd := exec.CommandContext(ctx, bin, "--repo", repo, "--dir", dir)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("indexer: %w: %s", err, strings.TrimSpace(out.String()))
+	}
+	return nil
+}
+
+func runOpencode(ctx context.Context, bin, dir, agent, brief string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, opencodeTimeout)
+	defer cancel()
+	// --standalone gives this run a private server, so the environment flag
+	// below is honored even when the shared background server is already
+	// running. Project config discovery is disabled so interactive ai-factory
+	// workflow instructions do not leak into pipeline role sessions; each role
+	// follows only its self-contained brief.
+	cmd := exec.CommandContext(ctx, bin, opencodeArgs(agent, brief)...)
+	cmd.Dir = dir
+	cmd.Env = opencodeEnv()
+	var out, errOut bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errOut
+	if err := cmd.Run(); err != nil {
+		return strings.TrimSpace(out.String()), fmt.Errorf("opencode %s: %w: %s", agent, err, strings.TrimSpace(errOut.String()))
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// opencodeArgs builds the headless invocation for a pipeline role.
+func opencodeArgs(agent, brief string) []string {
+	return []string{"run", "--standalone", "--auto", "--agent", agent, brief}
+}
+
+// opencodeEnv returns the environment for headless role runs. Project config
+// discovery is disabled so project-level instructions (such as the interactive
+// ai-factory workflow) never reach pipeline sessions.
+func opencodeEnv() []string {
+	return append(os.Environ(), "OPENCODE_DISABLE_PROJECT_CONFIG=1")
+}
+
+// ---- CI ----
+
+func pollCI(ctx context.Context, client *codegitea.Client, owner, repo, sha string) (feedback string, outcome string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, ciTimeout)
+	defer cancel()
+
+	graceDone := time.After(ciGracePeriod)
+	for {
+		status, _, err := client.GetCombinedStatus(owner, repo, sha)
+		if err != nil {
+			return "", "", err
+		}
+		if status.TotalCount > 0 {
+			switch status.State {
+			case codegitea.StatusSuccess:
+				return "", "success", nil
+			case codegitea.StatusFailure, codegitea.StatusError:
+				return collectStatuses(status), "failure", nil
+			}
+			// pending / warning: keep polling until resolved or overall timeout.
+			select {
+			case <-ctx.Done():
+				return "", "timeout", nil
+			case <-time.After(ciPollInterval):
+			}
+			continue
+		}
+
+		// TotalCount == 0: statuses not yet reported. Distinguish "not started"
+		// (runner still pending) from "not configured" — wait up to the grace
+		// period for the first status, then treat as no CI.
+		select {
+		case <-graceDone:
+			return "", "none", nil
+		case <-ctx.Done():
+			return "", "timeout", nil
+		case <-time.After(ciPollInterval):
+		}
+	}
+}
+
+func collectStatuses(status *codegitea.CombinedStatus) string {
+	var b strings.Builder
+	for _, s := range status.Statuses {
+		name := s.Context
+		state := string(s.State)
+		if name == "" {
+			name = s.Description
+		}
+		fmt.Fprintf(&b, "- [%s] %s: %s\n", state, name, s.Description)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+// ---- verdict parsing ----
+
+type verdict int
+
+const (
+	vRequestChanges verdict = iota
+	vApprovedNits
+	vApproved
+)
+
+func (v verdict) approved() bool { return v == vApprovedNits || v == vApproved }
+
+func (v verdict) String() string {
+	switch v {
+	case vApprovedNits:
+		return "APPROVE WITH NITS"
+	case vApproved:
+		return "APPROVE"
+	default:
+		return "REQUEST CHANGES"
+	}
+}
+
+func parseVerdict(out string) verdict {
+	upper := strings.ToUpper(out)
+	switch {
+	case strings.Contains(upper, "REQUEST CHANGES"):
+		return vRequestChanges
+	case strings.Contains(upper, "APPROVE WITH NITS"):
+		return vApprovedNits
+	case strings.Contains(upper, "APPROVE"):
+		return vApproved
+	default:
+		slog.Warn("reviewer verdict not recognised, treating as REQUEST CHANGES", "output", out)
+		return vRequestChanges
+	}
+}
+
+// ---- failure handling ----
+
+// removeInProgressLabel best-effort removes ai-in-progress from the issue once
+// the pipeline has reached a terminal outcome.
+func removeInProgressLabel(ctx context.Context, client *codegitea.Client, owner, repo string, index int64) {
+	inProgressID, err := ensureLabel(ctx, client, owner, repo, labelAIInProgress, colorAIInProgress, descAIInProgress)
+	if err != nil {
+		slog.Warn("ensure ai-in-progress label", "error", err)
+		return
+	}
+	if inProgressID <= 0 {
+		return
+	}
+	if err := removeIssueLabel(ctx, client, owner, repo, index, inProgressID); err != nil {
+		slog.Warn("remove ai-in-progress label from issue", "error", err)
+	}
+}
+
+// noChangesRequired reports whether the coder explicitly declared that the task
+// was already implemented and no edits were needed.
+func noChangesRequired(report string) bool {
+	return strings.Contains(strings.ToUpper(report), "NO_CHANGES_REQUIRED")
+}
+
+// noChangesNeedsReview decides how to handle a coder run that left no diff: a
+// successful run with a report is treated as a "no changes" outcome for human
+// review; an execution error or empty output is a failure.
+func noChangesNeedsReview(runErr error, report string) bool {
+	return runErr == nil && strings.TrimSpace(report) != ""
+}
+
+// formatCoderReportComment wraps the coder's report for an issue comment and
+// truncates oversized reports so the comment stays manageable.
+func formatCoderReportComment(report string) string {
+	report = strings.TrimSpace(report)
+	if runes := []rune(report); len(runes) > maxReportCommentChars {
+		report = string(runes[:maxReportCommentChars]) + "\n\n… (отчёт обрезан)"
+	}
+	return "📝 Отчёт кодера:\n\n" + report
+}
+
+// markNoChanges records a terminal "coder produced no diff" outcome: it posts
+// the coder's report, switches the issue from ai-in-progress to ai-no-changes
+// and asks for human review. The workspace is dropped like on failure.
+func markNoChanges(ctx context.Context, client *codegitea.Client, cfg config, owner, repo string, index int64, report string, declared bool) error {
+	removeWorkspace(cfg, repo, index)
+	removeInProgressLabel(ctx, client, owner, repo, index)
+
+	labelID, err := ensureLabel(ctx, client, owner, repo, labelAINoChanges, colorAINoChanges, descAINoChanges)
+	if err != nil {
+		return fmt.Errorf("ensure ai-no-changes label: %w", err)
+	}
+	if err := addIssueLabel(ctx, client, owner, repo, index, labelID); err != nil {
+		return fmt.Errorf("add ai-no-changes label: %w", err)
+	}
+
+	status := "ℹ️ Кодер завершился без изменений в репозитории — возможно, задача уже решена. Нужна проверка человеком."
+	if declared {
+		status = "✅ Кодер сообщил, что задача уже решена и изменения не требуются. Нужна проверка человеком."
+	}
+	body := status
+	if report = strings.TrimSpace(report); report != "" {
+		body += "\n\n" + formatCoderReportComment(report)
+	}
+	commentIssue(client, owner, repo, index, body)
+	return nil
+}
+
+func markFailed(ctx context.Context, client *codegitea.Client, cfg config, owner, repo string, index int64, reason string) error {
+	slog.Warn("marking issue as failed", "reason", reason)
+	if err := failIssue(ctx, client, cfg, owner, repo, index, errors.New(reason)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func failIssue(ctx context.Context, client *codegitea.Client, cfg config, owner, repo string, index int64, cause error) error {
+	// The task is over: drop the workspace regardless of whether the labeling
+	// below succeeds. Best-effort cleanup so a failure never leaves the dir behind.
+	removeWorkspace(cfg, repo, index)
+	removeInProgressLabel(ctx, client, owner, repo, index)
+
+	failedID, err := ensureLabel(ctx, client, owner, repo, labelAIFailed, colorAIFailed, descAIFailed)
+	if err != nil {
+		return fmt.Errorf("ensure ai-failed label: %w", err)
+	}
+	if err := addIssueLabel(ctx, client, owner, repo, index, failedID); err != nil {
+		return fmt.Errorf("add ai-failed label: %w", err)
+	}
+	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
+		Body: fmt.Sprintf("🚫 Оркестратор завершил работу с ошибкой: %v", cause),
+	}); err != nil {
+		return fmt.Errorf("fail comment: %w", err)
+	}
+	return nil
+}
+
+// ---- briefs / bodies ----
+
+func buildArchitectBrief(index int64, title, body, repo string) string {
+	return fmt.Sprintf(`Issue #%d: %s
+
+%s
+
+Use the code-search MCP tool (search_codebase) to find relevant code in the %s repository.
+Produce a design and a step-by-step implementation plan for this task. Write your response in English.
+
+Response budget:
+- target 300-600 words; hard maximum 1000 words;
+- simple task (1-2 files, no new interfaces or migrations): 300-400 words;
+- do not restate the issue or existing code;
+- do not paste whole files, full diffs, or long code blocks; code is allowed only as fragments of 5-10 lines and only when absolutely necessary.
+
+Response structure: a short solution description, files and functions to change, a numbered plan, risks, and verification criteria.
+
+⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`, index, title, body, repo)
+}
+
+func buildCoderBrief(index int64, title, body, designPlan, feedback string) string {
+	plan := designPlan
+	if strings.TrimSpace(plan) == "" {
+		plan = "No architect plan is required — implement the task directly from the issue description."
+	}
+	b := fmt.Sprintf(`Issue #%d: %s
+
+%s
+
+Implementation plan (architect):
+%s
+
+First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English.
+Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
+
+⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`, index, title, body, plan)
+	if feedback != "" {
+		b += "\n\nFeedback and errors from previous iterations:\n" + feedback
+	}
+	return b
+}
+
+func buildReviewerBrief(index int64) string {
+	return fmt.Sprintf(`Review the changes: run git diff main...HEAD and read the affected files and their call sites. The task is Issue #%d.
+
+You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests, linters or any command that executes the project. You may use read-only git commands (git diff, git show, git log) to understand the change.
+
+Look for potential problems:
+- correctness bugs, logic errors and misunderstood requirements;
+- unhandled edge cases: nil/null/empty values, boundaries, error paths;
+- concurrency issues: races, deadlocks, unsafe shared state;
+- resource leaks and missing cleanup;
+- security problems: input validation, authz, secrets, injection;
+- regressions in existing behavior and broken call sites;
+- missing or stale tests for the new behavior;
+- violations of the surrounding code's conventions and patterns.
+
+Ground every finding in code you actually read and cite file:line. Report findings severity-ordered with a concrete suggested fix; separate blocking defects from nits.
+
+Respond in English. Give the verdict as one of: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index)
+}
+
+func buildPRBody(title, body, designPlan, coderReport, reviewerOutput string) string {
+	return fmt.Sprintf(`## 🎯 Проблема
+
+%s
+
+%s
+
+## 🏗️ Дизайн и план (архитектор)
+
+%s
+
+## 💻 Реализация (кодер)
+
+%s
+
+## 🔍 Ревьюер
+
+%s`, title, body, codeBlock(designPlan), codeBlock(coderReport), codeBlock(reviewerOutput))
+}
+
+func codeBlock(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "_не получ_"
+	}
+	return "```\n" + s + "\n```"
+}
+
+func prHTMLURL(giteaURL, owner, repo string, index int64, fallback string) string {
+	if strings.TrimSpace(fallback) != "" {
+		return fallback
+	}
+	base := strings.TrimRight(giteaURL, "/")
+	return fmt.Sprintf("%s/%s/%s/pull/%d", base, owner, repo, index)
+}

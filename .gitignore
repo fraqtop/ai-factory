@@ -1,0 +1,42 @@
+# === Секреты и локальные конфиги ===
+# orchestrator.env содержит Gitea API-токен — не коммитить
+.env
+.env.*
+!.env.example
+*.env
+
+# === Данные контейнеров (создаются docker-compose, owned by root/nobody) ===
+pgdata/
+gitea-data/
+grafana-data/
+prom-data/
+runner-data/
+
+# === Рабочие копии репозиториев агентов ===
+workspaces/
+
+# === Собранные бинарники ===
+bin/
+orchestrator/orchestrator
+orchestrator/indexer
+orchestrator/mcp-search
+
+# === Python ===
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# === Логи ===
+*.log
+
+# === Бэкапы ===
+*.bak
+
+# === ОС и редакторы ===
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

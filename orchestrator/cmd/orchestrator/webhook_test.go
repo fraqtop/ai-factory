@@ -1,0 +1,436 @@
+package main
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const testWebhookSecret = "test-webhook-secret"
+
+// signPayload mirrors what Gitea sends: X-Gitea-Signature: sha256=<hex hmac>.
+func signPayload(payload []byte) string {
+	mac := hmac.New(sha256.New, []byte(testWebhookSecret))
+	mac.Write(payload)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+const labeledPayload = `{
+	"action": "label_updated",
+	"issue": {"number": 7, "title": "Test issue", "body": "desc", "labels": [{"id": 1, "name": "ai-ready"}]},
+	"label": {"id": 1, "name": "ai-ready"},
+	"repository": {"name": "demo", "owner": {"username": "fraq"}}
+}`
+
+func newTestOrchestrator(t *testing.T) *orchestrator {
+	t.Helper()
+	o := &orchestrator{cfg: config{
+		GiteaWebhookSecret: testWebhookSecret,
+		GiteaURL:           "http://127.0.0.1:1", // unreachable on purpose
+		GiteaToken:         "dummy-token",
+		WorkspacesDir:      t.TempDir(),
+	}}
+	// Tests override processTask to observe queue behavior without a live Gitea.
+	o.taskQueue = make(chan task, taskQueueBuffer)
+	o.processTask = o.runTask
+	// No-op re-index seam: the merge-path re-index must run cleanly rather than
+	// call a nil func (which would panic and be recovered by the goroutine guard).
+	o.reindexFn = func(context.Context, string, string) {}
+	return o
+}
+
+// newTestOrchestratorWithGitea builds an orchestrator pointed at a real (test)
+// Gitea server, so cleanupClosedPR's HTTP calls reach it.
+func newTestOrchestratorWithGitea(t *testing.T, giteaURL string) *orchestrator {
+	t.Helper()
+	o := &orchestrator{cfg: config{
+		GiteaWebhookSecret: testWebhookSecret,
+		GiteaURL:           giteaURL,
+		GiteaToken:         "dummy-token",
+		WorkspacesDir:      t.TempDir(),
+	}}
+	o.taskQueue = make(chan task, taskQueueBuffer)
+	o.processTask = o.runTask
+	// No-op re-index seam so the merge-path re-index runs cleanly instead of
+	// calling a nil func (which would panic and be recovered by the guard).
+	o.reindexFn = func(context.Context, string, string) {}
+	return o
+}
+
+func postWebhook(o *orchestrator, event, signature, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/webhook/gitea", strings.NewReader(body))
+	req.Header.Set("X-Gitea-Event", event)
+	if signature != "" {
+		req.Header.Set("X-Gitea-Signature", signature)
+	}
+	rec := httptest.NewRecorder()
+	o.handleWebhook(rec, req)
+	return rec
+}
+
+func TestWebhookValidSignatureAccepted(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "issues", signPayload([]byte(labeledPayload)), labeledPayload)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid signed ai-ready webhook: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWebhookValidSignatureIgnoredAction(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := strings.Replace(labeledPayload, `"label_updated"`, `"opened"`, 1)
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid signature with non-labeled action: got %d, want 200 (ignored)", rec.Code)
+	}
+}
+
+func TestWebhookInvalidSignature(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "issues", "sha256=deadbeefdeadbeef", labeledPayload)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid signature: got %d, want 401", rec.Code)
+	}
+}
+
+func TestWebhookMissingSignature(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "issues", "", labeledPayload)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing signature: got %d, want 401", rec.Code)
+	}
+}
+
+func TestWebhookUnknownEventIgnored(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "release", signPayload([]byte(labeledPayload)), labeledPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unknown event: got %d, want 200 (ignored)", rec.Code)
+	}
+}
+
+func TestWebhookAlreadyInProgress(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := strings.Replace(labeledPayload,
+		`"labels": [{"id": 1, "name": "ai-ready"}]`,
+		`"labels": [{"id": 1, "name": "ai-ready"}, {"id": 2, "name": "ai-in-progress"}]`, 1)
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("issue already in progress: got %d, want 200 (ignored)", rec.Code)
+	}
+}
+
+func TestStoreDedup(t *testing.T) {
+	s := &store{inFlight: make(map[string]bool)}
+	if !s.try("fraq/demo#7") {
+		t.Fatal("first try must succeed")
+	}
+	if s.try("fraq/demo#7") {
+		t.Fatal("second concurrent try must be rejected")
+	}
+	s.release("fraq/demo#7")
+	if !s.try("fraq/demo#7") {
+		t.Fatal("try after release must succeed")
+	}
+}
+
+func TestStripSignaturePrefix(t *testing.T) {
+	if got := stripSignaturePrefix("sha256=abc123"); got != "abc123" {
+		t.Errorf("got %q, want abc123", got)
+	}
+	if got := stripSignaturePrefix("abc123"); got != "abc123" {
+		t.Errorf("got %q, want abc123 (no prefix)", got)
+	}
+}
+
+// pull_request payloads. Gitea carries no typed webhook payload, so these mirror
+// the real JSON shape the handler decodes.
+const prClosedPayload = `{
+	"action": "closed",
+	"pull_request": {"merged": false, "head": {"ref": "ai/issue-7"}},
+	"repository": {"name": "demo", "owner": {"login": "fraq"}}
+}`
+
+const prClosedMergePayload = `{
+	"action": "closed",
+	"pull_request": {"merged": true, "head": {"ref": "ai/issue-9"}},
+	"repository": {"name": "demo", "owner": {"login": "fraq"}}
+}`
+
+const prClosedNonAiPayload = `{
+	"action": "closed",
+	"pull_request": {"merged": false, "head": {"ref": "feature/x"}},
+	"repository": {"name": "demo", "owner": {"login": "fraq"}}
+}`
+
+const prOpenedPayload = `{
+	"action": "opened",
+	"pull_request": {"merged": false, "head": {"ref": "ai/issue-7"}},
+	"repository": {"name": "demo", "owner": {"login": "fraq"}}
+}`
+
+func TestPullRequestClosedAccepted(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(prClosedPayload)), prClosedPayload)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("signed pull_request closed ai webhook: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPullRequestClosedMergeAccepted(t *testing.T) {
+	o := newTestOrchestrator(t)
+	var calls atomic.Int64
+	o.reindexFn = func(ctx context.Context, owner, repo string) { calls.Add(1) }
+
+	rec := postWebhook(o, "pull_request", signPayload([]byte(prClosedMergePayload)), prClosedMergePayload)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("signed pull_request merged ai webhook: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	// Wait for the background re-index goroutine (and its deferred dedup release)
+	// to finish deterministically, so this exercises the real merge path rather
+	// than a nil-func panic recovered by the goroutine guard.
+	done := make(chan struct{})
+	go func() { o.reindexWg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("re-index goroutine did not complete")
+	}
+	if calls.Load() != 1 {
+		t.Errorf("reindexFn called %d times for a merged PR, want 1", calls.Load())
+	}
+}
+
+func TestPullRequestNonAiBranchIgnored(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(prClosedNonAiPayload)), prClosedNonAiPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pull_request closed non-ai branch: got %d, want 200 (ignored)", rec.Code)
+	}
+}
+
+func TestPullRequestNonClosedIgnored(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(prOpenedPayload)), prOpenedPayload)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pull_request non-closed event: got %d, want 200 (ignored)", rec.Code)
+	}
+}
+
+func TestResolveOwner(t *testing.T) {
+	cases := []struct {
+		name     string
+		login    string
+		username string
+		repoName string
+		want     string
+	}{
+		{"login wins over username and name", "fraq", "alice", "Alice", "fraq"},
+		{"login wins over name only", "fraq", "", "Alice", "fraq"},
+		{"username over name (issue-style owner)", "", "alice", "Alice", "alice"},
+		{"name fallback only", "", "", "Alice", "Alice"},
+		{"empty", "", "", "", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := resolveOwner(c.login, c.username, c.repoName); got != c.want {
+				t.Errorf("resolveOwner(%q,%q,%q) = %q, want %q", c.login, c.username, c.repoName, got, c.want)
+			}
+		})
+	}
+}
+
+func TestParseAiIssueBranch(t *testing.T) {
+	cases := []struct {
+		ref     string
+		wantN   int64
+		wantOK  bool
+		wantErr bool
+	}{
+		{"ai/issue-7", 7, true, false},
+		{"ai/issue-0", 0, true, false},
+		{"ai/issue-99999", 99999, true, false},
+		{"feature/x", 0, false, false},
+		{"main", 0, false, false},
+		{"ai/issue-", 0, false, true},
+		{"ai/issue-abc", 0, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.ref, func(t *testing.T) {
+			n, ok, err := parseAiIssueBranch(c.ref)
+			if ok != c.wantOK || (err != nil) != c.wantErr || (ok && n != c.wantN) {
+				t.Errorf("parseAiIssueBranch(%q) = (%d, %v, err=%v), want (%d, %v, err=%v)",
+					c.ref, n, ok, err != nil, c.wantN, c.wantOK, c.wantErr)
+			}
+		})
+	}
+}
+
+func TestPrWebhookClassify(t *testing.T) {
+	cases := []struct {
+		action  string
+		ref     string
+		wantN   int64
+		wantOK  bool
+		wantErr bool
+	}{
+		{"closed", "ai/issue-7", 7, true, false},
+		{"closed", "feature/x", 0, false, false},
+		{"closed", "ai/issue-abc", 0, false, true},
+		{"opened", "ai/issue-7", 0, false, false},
+		{"reopened", "ai/issue-7", 0, false, false},
+		{"", "ai/issue-7", 0, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.action+"/"+c.ref, func(t *testing.T) {
+			n, ok, err := prWebhookClassify(c.action, c.ref)
+			if ok != c.wantOK || (err != nil) != c.wantErr || (ok && n != c.wantN) {
+				t.Errorf("prWebhookClassify(%q,%q) = (%d, %v, err=%v), want (%d, %v, err=%v)",
+					c.action, c.ref, n, ok, err != nil, c.wantN, c.wantOK, c.wantErr)
+			}
+		})
+	}
+}
+
+// giteaVersionHandler answers the SDK's GET /api/v1/version probe (required
+// before DeleteRepoBranch) with a recent-enough version, then delegates the
+// rest to handle.
+func giteaVersionHandler(handle http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/version" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"version":"1.23.0"}`))
+			return
+		}
+		handle(w, r)
+	}
+}
+
+// TestPullRequestOwnerResolutionViaUsername drives handlePullRequest with an
+// owner that has username+name but NO login (Gitea issue-style payload). The
+// branch delete must target the resolved owner ("alice"), which guards against
+// the login/name argument-order bug in resolveOwner.
+func TestPullRequestOwnerResolutionViaUsername(t *testing.T) {
+	const payload = `{
+		"action": "closed",
+		"pull_request": {"merged": false, "head": {"ref": "ai/issue-7"}},
+		"repository": {"name": "demo", "owner": {"username": "alice", "name": "Alice Example"}}
+	}`
+
+	captured := make(chan string, 1)
+	fake := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "branches/ai") {
+			select {
+			case captured <- r.URL.Path:
+			default:
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fake.Close()
+
+	o := newTestOrchestratorWithGitea(t, fake.URL)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(payload)), payload)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("signed pull_request closed ai webhook: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case path := <-captured:
+		if !strings.Contains(path, "/repos/alice/demo") {
+			t.Errorf("branch delete targeted wrong owner: %q", path)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for branch delete")
+	}
+}
+
+// TestCleanupClosedPRSideEffects asserts cleanupClosedPR removes the workspace
+// dir and issues a DELETE for the branch, and that a 404 is tolerated.
+func TestCleanupClosedPRSideEffects(t *testing.T) {
+	t.Run("deleted", func(t *testing.T) {
+		var deleted atomic.Int32
+		fake := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "branches/ai") {
+				deleted.Add(1)
+				w.WriteHeader(http.StatusNoContent) // 204 = success
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer fake.Close()
+
+		o := newTestOrchestratorWithGitea(t, fake.URL)
+		wsDir := workspaceDir(o.cfg.WorkspacesDir, "demo", 7)
+		if err := os.MkdirAll(wsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		o.cleanupClosedPR(context.Background(), "fraq", "demo", 7, "ai/issue-7", false)
+
+		if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
+			t.Errorf("workspace dir %q was not removed", wsDir)
+		}
+		if deleted.Load() != 1 {
+			t.Errorf("expected exactly one branch DELETE, got %d", deleted.Load())
+		}
+	})
+
+	t.Run("already gone 404", func(t *testing.T) {
+		var got404 atomic.Bool
+		fake := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "branches/ai") {
+				got404.Store(true)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer fake.Close()
+
+		o := newTestOrchestratorWithGitea(t, fake.URL)
+		// No workspace dir present; must not panic and must tolerate the 404.
+		o.cleanupClosedPR(context.Background(), "fraq", "demo", 7, "ai/issue-7", false)
+
+		if !got404.Load() {
+			t.Error("expected a DELETE to the branch endpoint (404 path)")
+		}
+	})
+}
+
+// TestPullRequestMalformedPayload asserts an unparseable pull_request payload is
+// rejected with 400.
+func TestPullRequestMalformedPayload(t *testing.T) {
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "pull_request", signPayload([]byte("{ not json")), "{ not json")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed pull_request payload: got %d, want 400", rec.Code)
+	}
+}
+
+// TestPullRequestMissingRepoOwner asserts a parseable payload lacking repo/owner
+// is rejected with 400.
+func TestPullRequestMissingRepoOwner(t *testing.T) {
+	const payload = `{
+		"action": "closed",
+		"pull_request": {"merged": false, "head": {"ref": "ai/issue-7"}},
+		"repository": {"name": "", "owner": {"login": ""}}
+	}`
+	o := newTestOrchestrator(t)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(payload)), payload)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("missing repo/owner: got %d, want 400", rec.Code)
+	}
+}
