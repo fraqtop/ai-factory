@@ -504,12 +504,13 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Manual pause: ai-paused without ai-ready aborts the in-flight task (its
-	// context is cancelled; runTask then marks the issue paused instead of
+	// Manual pause: ai-paused without a trigger label aborts the in-flight task
+	// (its context is cancelled; runTask then marks the issue paused instead of
 	// failed). Ack and return so the task is not re-queued while ai-paused sits
-	// on it. ai-paused together with ai-ready is a resume: it falls through to
-	// the normal queueing path, and processIssue takes ai-paused off at start.
-	if hasPaused && !hasReady {
+	// on it. ai-paused together with ai-ready or ai-simple is a resume: it falls
+	// through to the normal queueing path, and processIssue takes ai-paused off
+	// at start.
+	if hasPaused && !hasReady && !hasSimple {
 		if o.abortTask(key) {
 			slog.Info("task paused via webhook", "key", key)
 		}
@@ -1477,6 +1478,9 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 	} else {
 		// Resume (e.g. after a human pause): fetch only — never reset --hard,
 		// which would wipe the commits accumulated on the task branch.
+		// Drop a stale index.lock first: a git process killed by a pause signal
+		// can leave it behind and make every subsequent git command fail.
+		_ = os.Remove(filepath.Join(ws, ".git", "index.lock"))
 		if _, err := runGit(ctx, cfg.GiteaToken, ws, "fetch", "--prune", "origin"); err != nil {
 			return "", fmt.Errorf("fetch: %w", err)
 		}
