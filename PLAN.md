@@ -1,16 +1,27 @@
-Внеси две небольшие правки в `/home/fraq/projects/ai-factory/orchestrator/main.go`:
+### Задача: Перевести `mcp-search` на пул соединений `pgxpool`
 
-1. **Учёт `ai-simple` при возобновлении задачи после паузы (`handleWebhook`):**
-   Замени условие перехвата паузы:
-   `if hasPaused && !hasReady`
-   на:
-   `if hasPaused && !hasReady && !hasSimple`
-   (чтобы добавление `ai-simple` без `ai-ready` на приостановленной задаче также снимало `ai-paused` и возобновляло пайплайн).
+#### Контекст и проблема
+Сейчас в обработчике инструмента `search_codebase` при каждом вызове поиска открывается новое одиночное соединение через `pgx.Connect` и закрывается в конце запроса. При серии последовательных запросов от агента это создаёт лишние накладные расходы на установку соединения и потребление памяти бэкендом PostgreSQL.
 
-2. **Очистка висячего `.git/index.lock` при возобновлении воркспейса (`prepareWorkspace`):**
-   В функции `prepareWorkspace` в ветке `else` (когда директория `ws` уже существует) перед вызовом `runGit(..., "fetch", "--prune", "origin")` добавь:
-   `_ = os.Remove(filepath.Join(ws, ".git", "index.lock"))`
-   (на случай, если предыдущий запуск был прерван сигналом во время выполнения `git` и оставил лок-файл).
+#### Что нужно сделать
+1. **Заменить импорт:** убрать `"github.com/jackc/pgx/v5"` и подключить `"github.com/jackc/pgx/v5/pgxpool"` (убрать пробелы при вставке в код).
+2. **Инициализировать пул в `main()`:**
+   - Распарсить конфиг через `pgxpool.ParseConfig(*dbURL)` и задать экономные лимиты для работы в условиях ограниченной RAM:
+     - `cfg.MaxConns = 4`
+     - `cfg.MinConns = 0`
+     - `cfg.MaxConnIdleTime = 1 * time.Minute`
+   - Создать пул через `pgxpool.NewWithConfig(ctx, cfg)`, выполнить `pool.Ping(ctx)` при старте и закрывать пул через `defer pool.Close()`.
+3. **Обновить обработчик `search_codebase`:**
+   - Передать `*pgxpool.Pool` в замыкание обработчика вместо `*dbURL`.
+   - Удалить вызовы `pgx.Connect` и `defer conn.Close(ctx)` из тела обработчика.
+4. **Обновить сигнатуру `search`:**
+   - Изменить параметр `conn *pgx.Conn` на `pool *pgxpool.Pool` (`pool.Query` имеет идентичную сигнатуру, SQL-логику менять не нужно).
+5. **Добавить graceful shutdown:**
+   - Обернуть контекст в `main()` через `signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)`, чтобы при остановке MCP-сервера пул корректно закрывал соединения.
 
-После правок выполни `gofmt -w main.go`, `go test -race ./...` и `go build -o ../bin/orchestrator .`. Не делай `git commit` и не перезапускай `systemd`.
+#### Критерии приёмки
+- Проект собирается без ошибок и предупреждений линтера (`go build ./...`).
+- При старте `mcp-search` проверяет доступность PostgreSQL через `Ping`.
+- После 1 минуты простоя без поисковых запросов неактивные соединения закрываются (`MinConns = 0`), не удерживая лишнюю память на стороне PostgreSQL.
+
 

@@ -16,10 +16,12 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	pgxvector "github.com/pgvector/pgvector-go"
@@ -39,6 +41,32 @@ func main() {
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	cfg, err := pgxpool.ParseConfig(*dbURL)
+	if err != nil {
+		slog.Error("parse database config", "error", err)
+		os.Exit(1)
+	}
+	// Economical limits for constrained-RAM environments: cap the pool and let
+	// idle connections drain after a minute so PostgreSQL holds no extra memory.
+	cfg.MaxConns = 4
+	cfg.MinConns = 0
+	cfg.MaxConnIdleTime = 1 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		slog.Error("create connection pool", "error", err)
+		os.Exit(1)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		slog.Error("ping database", "error", err)
+		os.Exit(1)
+	}
 
 	client := &http.Client{Timeout: 5 * time.Minute}
 
@@ -68,13 +96,7 @@ func main() {
 			return mcp.NewToolResultError(fmt.Sprintf("embedding failed: %v", err)), nil
 		}
 
-		conn, err := pgx.Connect(ctx, *dbURL)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("connect database: %v", err)), nil
-		}
-		defer func() { _ = conn.Close(ctx) }()
-
-		results, err := search(ctx, conn, embedding, repo, limit)
+		results, err := search(ctx, pool, embedding, repo, limit)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("search failed: %v", err)), nil
 		}
@@ -133,7 +155,7 @@ func embed(ctx context.Context, client *http.Client, url, model, text string) ([
 
 // search runs the nearest-neighbour query over code_chunks. When repo is empty
 // the repository filter is omitted.
-func search(ctx context.Context, conn *pgx.Conn, embedding []float32, repo string, limit int) ([]searchResult, error) {
+func search(ctx context.Context, pool *pgxpool.Pool, embedding []float32, repo string, limit int) ([]searchResult, error) {
 	var (
 		sql  string
 		args []any
@@ -153,7 +175,7 @@ LIMIT $2`
 		args = []any{pgxvector.NewVector(embedding), limit}
 	}
 
-	rows, err := conn.Query(ctx, sql, args...)
+	rows, err := pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query: %w", err)
 	}
