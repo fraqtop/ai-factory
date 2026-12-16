@@ -84,7 +84,7 @@ func TestCoderProducedChanges(t *testing.T) {
 // TestBuildArchitectBriefNoGitSteps guards against the root cause: the architect
 // must not instruct git commit/push, which the orchestrator owns.
 func TestBuildArchitectBriefNoGitSteps(t *testing.T) {
-	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo")
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "")
 	for _, want := range []string{
 		"must NOT contain git commit / git push",
 		"orchestrator",
@@ -205,7 +205,7 @@ func TestOpencodeEnvDisablesProjectConfig(t *testing.T) {
 }
 
 func TestBuildArchitectBriefBudget(t *testing.T) {
-	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo")
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context")
 	for _, want := range []string{
 		"300-600 words",
 		"1000 words",
@@ -215,6 +215,32 @@ func TestBuildArchitectBriefBudget(t *testing.T) {
 		if !strings.Contains(brief, want) {
 			t.Errorf("architect brief must mention %q", want)
 		}
+	}
+}
+
+func TestBuildScoutBrief(t *testing.T) {
+	brief := buildScoutBrief(3, "Add feature", "issue body", "demo")
+	for _, want := range []string{
+		"search_codebase",
+		"Do not modify any files",
+		"Do NOT run git commit or git push",
+		"file:line",
+		"in English",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("scout brief must mention %q", want)
+		}
+	}
+}
+
+func TestBuildArchitectBriefIncludesScoutContext(t *testing.T) {
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout-context-marker")
+	if !strings.Contains(brief, "scout-context-marker") {
+		t.Error("architect brief must include the scout context")
+	}
+	empty := buildArchitectBrief(3, "Add feature", "issue body", "demo", "  \n")
+	if !strings.Contains(empty, "No scout context is available") {
+		t.Error("architect brief must explain when scout context is empty")
 	}
 }
 
@@ -234,7 +260,8 @@ func TestBuildCoderBriefEmptyPlan(t *testing.T) {
 // test uses English placeholders so it checks the templates themselves.
 func TestAgentBriefsAreEnglish(t *testing.T) {
 	briefs := map[string]string{
-		"architect": buildArchitectBrief(1, "Title", "Body", "demo"),
+		"scout":     buildScoutBrief(1, "Title", "Body", "demo"),
+		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context"),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback"),
 		"reviewer":  buildReviewerBrief(1),
 	}

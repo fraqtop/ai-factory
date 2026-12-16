@@ -2,7 +2,7 @@
 // and runs an autonomous software-engineering pipeline for the flagged issue:
 //
 //	gitea webhook (ai-ready) -> labels + workspace -> indexer
-//	  -> architect -> coder -> git push + CI -> reviewer (loops up to MAX_REVIEW_LOOPS)
+//	  -> scout -> architect -> coder -> git push + CI -> reviewer (loops up to MAX_REVIEW_LOOPS)
 //	  -> pull request + human review request.
 package main
 
@@ -46,12 +46,13 @@ const (
 	// creates the PR with confirmed green CI.
 	defaultCITimeoutMinutes = 25
 
-	// Pipeline roles and their fallbacks. A fallback is tried once when the
-	// primary agent run fails, for example because its model or server is down.
-	defaultArchitectAgent         = "architect"
-	defaultArchitectFallbackAgent = "architect-fallback"
-	defaultReviewerAgent          = "reviewer"
-	defaultReviewerFallbackAgent  = "reviewer-fallback"
+	// Pipeline roles. FallbackAgent is tried once when any role's primary
+	// agent run fails, for example because its model or server is unavailable.
+	defaultScoutAgent     = "scout"
+	defaultArchitectAgent = "architect"
+	defaultCoderAgent     = "coder"
+	defaultReviewerAgent  = "reviewer"
+	defaultFallbackAgent  = "fallback"
 
 	// mainBranchRef is the only push ref that triggers a background re-index.
 	mainBranchRef = "refs/heads/main"
@@ -67,7 +68,11 @@ const (
 
 	webhookMaxBytes = 10 << 20 // 10 MiB
 
-	opencodeTimeout       = 30 * time.Minute
+	// defaultAgentTimeoutMinutes is the budget for a single agent run (scout,
+	// architect, coder, reviewer). AGENT_TIMEOUT_MINUTES overrides it; a run that
+	// exceeds its budget is killed and labeled errAgentTimeout.
+	defaultAgentTimeoutMinutes = 30
+
 	heartbeatInterval     = 5 * time.Minute
 	gitTimeout            = 10 * time.Minute
 	ciGateTimeout         = 5 * time.Minute
@@ -125,21 +130,22 @@ const (
 
 // config holds the daemon configuration, read from the environment.
 type config struct {
-	ListenAddr             string
-	GiteaURL               string
-	GiteaToken             string
-	GiteaWebhookSecret     string
-	HumanReviewer          string
-	IndexerBin             string
-	OpenCodeBin            string
-	ArchitectAgent         string
-	ArchitectFallbackAgent string
-	ReviewerAgent          string
-	ReviewerFallbackAgent  string
-	WorkspacesDir          string
-	MaxReviewLoops         int
-	MaxConcurrentTasks     int
-	CITimeout              time.Duration
+	ListenAddr         string
+	GiteaURL           string
+	GiteaToken         string
+	GiteaWebhookSecret string
+	HumanReviewer      string
+	IndexerBin         string
+	OpenCodeBin        string
+	ScoutAgent         string
+	ArchitectAgent     string
+	ReviewerAgent      string
+	FallbackAgent      string
+	WorkspacesDir      string
+	MaxReviewLoops     int
+	MaxConcurrentTasks int
+	CITimeout          time.Duration
+	AgentTimeout       time.Duration
 }
 
 func loadConfig() config {
@@ -155,22 +161,27 @@ func loadConfig() config {
 	if ciTimeoutMin < 1 {
 		ciTimeoutMin = defaultCITimeoutMinutes
 	}
+	agentTimeoutMin := getEnvInt("AGENT_TIMEOUT_MINUTES", defaultAgentTimeoutMinutes)
+	if agentTimeoutMin < 1 {
+		agentTimeoutMin = defaultAgentTimeoutMinutes
+	}
 	return config{
-		ListenAddr:             getEnv("LISTEN_ADDR", defaultListenAddr),
-		GiteaURL:               getEnv("GITEA_URL", ""),
-		GiteaToken:             getEnv("GITEA_TOKEN", ""),
-		GiteaWebhookSecret:     getEnv("GITEA_WEBHOOK_SECRET", ""),
-		HumanReviewer:          getEnv("HUMAN_REVIEWER", defaultHumanReviewer),
-		IndexerBin:             getEnv("INDEXER_BIN", defaultIndexerBin),
-		OpenCodeBin:            getEnv("OPENCODE_BIN", defaultOpenCodeBin),
-		ArchitectAgent:         getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
-		ArchitectFallbackAgent: getEnv("ARCHITECT_FALLBACK_AGENT", defaultArchitectFallbackAgent),
-		ReviewerAgent:          getEnv("REVIEWER_AGENT", defaultReviewerAgent),
-		ReviewerFallbackAgent:  getEnv("REVIEWER_FALLBACK_AGENT", defaultReviewerFallbackAgent),
-		WorkspacesDir:          getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
-		MaxReviewLoops:         maxLoops,
-		MaxConcurrentTasks:     maxTasks,
-		CITimeout:              time.Duration(ciTimeoutMin) * time.Minute,
+		ListenAddr:         getEnv("LISTEN_ADDR", defaultListenAddr),
+		GiteaURL:           getEnv("GITEA_URL", ""),
+		GiteaToken:         getEnv("GITEA_TOKEN", ""),
+		GiteaWebhookSecret: getEnv("GITEA_WEBHOOK_SECRET", ""),
+		HumanReviewer:      getEnv("HUMAN_REVIEWER", defaultHumanReviewer),
+		IndexerBin:         getEnv("INDEXER_BIN", defaultIndexerBin),
+		OpenCodeBin:        getEnv("OPENCODE_BIN", defaultOpenCodeBin),
+		ScoutAgent:         getEnv("SCOUT_AGENT", defaultScoutAgent),
+		ArchitectAgent:     getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
+		ReviewerAgent:      getEnv("REVIEWER_AGENT", defaultReviewerAgent),
+		FallbackAgent:      getEnv("FALLBACK_AGENT", defaultFallbackAgent),
+		WorkspacesDir:      getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
+		MaxReviewLoops:     maxLoops,
+		MaxConcurrentTasks: maxTasks,
+		CITimeout:          time.Duration(ciTimeoutMin) * time.Minute,
+		AgentTimeout:       time.Duration(agentTimeoutMin) * time.Minute,
 	}
 }
 
@@ -900,7 +911,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	stageDuration.WithLabelValues("indexer").Observe(time.Since(start).Seconds())
 
 	branch := fmt.Sprintf("ai/issue-%d", index)
-	var designPlan, coderReport, reviewerOutput, feedback string
+	var designPlan, scoutContext, coderReport, reviewerOutput, feedback string
 
 	// Capture the tree the task branch starts from (origin/main as of
 	// prepareWorkspace) so a later no-diff iteration can tell "the task has no
@@ -911,23 +922,45 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		return fmt.Errorf("git rev-parse HEAD^{tree} (task start): %w", err)
 	}
 
-	// 4. + 5. Architect, then the coder/reviewer loop.
+	// 4. + 5. Scout, architect, then the coder/reviewer loop.
 	for iteration := 1; iteration <= o.cfg.MaxReviewLoops; iteration++ {
 		if iteration == 1 {
 			if skipArchitect {
 				slog.Info("architect skipped", "issue", index)
-				commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple: шаг архитектора пропущен.")
+				commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple: шаги скаута и архитектора пропущены.")
 				designPlan = ""
 			} else {
-				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
-				brief := buildArchitectBrief(index, title, body, repo)
+				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
+				scoutBrief := buildScoutBrief(index, title, body, repo)
 				start := time.Now()
+				scoutOut, scoutErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "скаут", func() (string, error) {
+					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief)
+				})
+				stageDuration.WithLabelValues("scout").Observe(time.Since(start).Seconds())
+				if scoutErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					slog.Error("scout stage failed", "iteration", iteration, "error", scoutErr)
+					return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("скаут", scoutErr))
+				}
+				scoutContext = scoutOut
+				slog.Info("scout done", "iteration", iteration, "chars", len(scoutContext))
+				commentIssue(client, owner, repo, index, "🔎 Скаут собрал контекст. Запускаю архитектора.")
+
+				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
+				brief := buildArchitectBrief(index, title, body, repo, scoutContext)
+				start = time.Now()
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief)
+					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief)
 				})
 				stageDuration.WithLabelValues("architect").Observe(time.Since(start).Seconds())
 				if err != nil {
-					slog.Warn("architect step failed", "error", err)
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					slog.Error("architect stage failed", "iteration", iteration, "error", err)
+					return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("архитектор", err))
 				}
 				designPlan = out
 				if len(designPlan) > architectWarnChars {
@@ -952,12 +985,15 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 
 		start := time.Now()
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
-			return runOpencode(ctx, o.cfg.OpenCodeBin, ws, "coder", coderBrief)
+			return o.runAgent(ctx, ws, defaultCoderAgent, o.cfg.FallbackAgent, coderBrief)
 		})
 		stageDuration.WithLabelValues("coder").Observe(time.Since(start).Seconds())
-		coderErr := err
-		if coderErr != nil {
-			slog.Warn("coder step failed", "iteration", iteration, "error", coderErr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slog.Error("coder stage failed", "iteration", iteration, "error", err)
+			return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("кодер", err))
 		}
 		coderReport = out
 		slog.Info("coder done", "iteration", iteration, "chars", len(out))
@@ -974,7 +1010,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		if !changed {
 			slog.Warn("coder produced no changes", "iteration", iteration)
 			stalled := stalledOnEarlierChanges(initialTree, baseTree)
-			if noChangesNeedsReview(coderErr, coderReport) && !stalled {
+			if noChangesNeedsReview(nil, coderReport) && !stalled {
 				declared := noChangesRequired(coderReport)
 				if declared {
 					slog.Info("coder reported no changes required", "iteration", iteration)
@@ -994,9 +1030,6 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			reason := "кодер не внёс изменений в репозиторий"
 			if stalled {
 				reason = fmt.Sprintf("кодер не внёс новых изменений на итерации %d, хотя ветка %s уже содержит изменения — обратная связь CI/ревью не обработана", iteration, branch)
-			}
-			if coderErr != nil {
-				reason = fmt.Sprintf("кодер завершился с ошибкой: %v", coderErr)
 			}
 			return markFailed(ctx, client, o.cfg, owner, repo, index, reason)
 		}
@@ -1044,11 +1077,15 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		revBrief := buildReviewerBrief(index)
 		start = time.Now()
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
-			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.ReviewerFallbackAgent, revBrief)
+			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief)
 		})
 		stageDuration.WithLabelValues("reviewer").Observe(time.Since(start).Seconds())
 		if revErr != nil {
-			slog.Warn("reviewer step failed", "error", revErr)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slog.Error("reviewer stage failed", "iteration", iteration, "error", revErr)
+			return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("ревьюер", revErr))
 		}
 		reviewerOutput = revOut
 		v := parseVerdict(revOut)
@@ -1783,12 +1820,28 @@ func runIndexer(ctx context.Context, bin, repo, dir string) error {
 // role when the primary run fails. A canceled or expired parent context is
 // never retried because it means a human paused the task or the task ran out
 // of time. If both attempts fail, the primary output is returned together with
-// both errors.
+// both errors wrapped in errAgentsFailed: callers must treat that output as
+// unusable and fail the stage explicitly instead of parsing it.
 func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string) (string, error) {
 	return runAgentWithFallback(ctx, primary, fallback, func(agent string) (string, error) {
-		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief)
+		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, o.cfg.AgentTimeout)
 	})
 }
+
+// Sentinel errors describing how an agent stage failed. They let callers tell a
+// timeout apart from any other failure and detect that every configured attempt
+// (primary and fallback) was exhausted.
+var (
+	// errAgentTimeout marks a single agent run killed by its own time budget
+	// (AGENT_TIMEOUT_MINUTES), as opposed to cancellation or another failure.
+	errAgentTimeout = errors.New("agent timeout")
+	// errAgentsFailed marks that every configured attempt for a stage failed, so
+	// the returned output is partial and must not be used as a stage result.
+	errAgentsFailed = errors.New("all agent attempts failed")
+	// errAgentsTimedOut marks that every attempt failed and each one hit the time
+	// budget — the case where both models ran out of time.
+	errAgentsTimedOut = errors.New("all agent attempts timed out")
+)
 
 func runAgentWithFallback(ctx context.Context, primary, fallback string, run func(agent string) (string, error)) (string, error) {
 	out, err := run(primary)
@@ -1798,18 +1851,40 @@ func runAgentWithFallback(ctx context.Context, primary, fallback string, run fun
 	slog.Warn("agent failed, trying fallback", "agent", primary, "fallback", fallback, "error", err)
 	fallbackOut, fallbackErr := run(fallback)
 	if fallbackErr != nil {
-		return out, errors.Join(
+		joined := errors.Join(errAgentsFailed,
 			fmt.Errorf("agent %s: %w", primary, err),
 			fmt.Errorf("fallback agent %s: %w", fallback, fallbackErr),
 		)
+		if errors.Is(err, errAgentTimeout) && errors.Is(fallbackErr, errAgentTimeout) {
+			joined = errors.Join(joined, errAgentsTimedOut)
+		}
+		return out, joined
 	}
 	slog.Info("fallback agent succeeded", "agent", primary, "fallback", fallback)
 	return fallbackOut, nil
 }
 
-func runOpencode(ctx context.Context, bin, dir, agent, brief string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, opencodeTimeout)
+// agentStageFailure builds the issue-comment reason for a failed agent stage.
+// Timeouts get an explicit message naming the budget and the knob that controls
+// it; any other failure says the stage produced no usable result. The raw error
+// (which embeds the agent's stderr) stays in the orchestrator log only.
+func (o *orchestrator) agentStageFailure(stage string, err error) string {
+	timeoutMin := int(o.cfg.AgentTimeout.Minutes())
+	switch {
+	case errors.Is(err, errAgentsTimedOut):
+		return fmt.Sprintf("этап «%s»: основная модель и fallback упёрлись в таймаут (%d мин, AGENT_TIMEOUT_MINUTES). Результат не получен, частичный вывод отброшен. Увеличьте AGENT_TIMEOUT_MINUTES или разбейте задачу на части.", stage, timeoutMin)
+	case errors.Is(err, errAgentTimeout):
+		return fmt.Sprintf("этап «%s»: агент упёрся в таймаут (%d мин, AGENT_TIMEOUT_MINUTES). Результат не получен, частичный вывод отброшен. Увеличьте AGENT_TIMEOUT_MINUTES или разбейте задачу на части.", stage, timeoutMin)
+	default:
+		return fmt.Sprintf("этап «%s»: запуск агента завершился с ошибкой. Результат не получен, частичный вывод отброшен. Подробности — в логах оркестратора.", stage)
+	}
+}
+
+func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout time.Duration) (string, error) {
+	parentDeadline, hasParentDeadline := ctx.Deadline()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	agentDeadline, _ := ctx.Deadline()
 	// --standalone gives this run a private server, so the environment flag
 	// below is honored even when the shared background server is already
 	// running. Project config discovery is disabled so interactive ai-factory
@@ -1823,9 +1898,14 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string) (string, er
 	cmd.Stderr = &errOut
 	if err := cmd.Run(); err != nil {
 		// Surface context.Canceled when the kill came from cancellation (a human
-		// paused the task via ai-paused) instead of exec's "signal: killed".
+		// paused the task via ai-paused) instead of exec's "signal: killed". A
+		// deadline that fired on our own budget is labeled errAgentTimeout so
+		// callers can report a timeout distinctly; an inherited parent deadline
+		// that expired no later than ours is left as-is.
 		if cerr := ctx.Err(); errors.Is(cerr, context.Canceled) {
 			err = cerr
+		} else if errors.Is(cerr, context.DeadlineExceeded) && (!hasParentDeadline || agentDeadline.Before(parentDeadline)) {
+			err = fmt.Errorf("%w: %s", errAgentTimeout, err)
 		}
 		return strings.TrimSpace(out.String()), fmt.Errorf("opencode %s: %w: %s", agent, err, strings.TrimSpace(errOut.String()))
 	}
@@ -2083,12 +2163,37 @@ func pauseIssue(ctx context.Context, client *codegitea.Client, cfg config, owner
 
 // ---- briefs / bodies ----
 
-func buildArchitectBrief(index int64, title, body, repo string) string {
+func buildScoutBrief(index int64, title, body, repo string) string {
 	return fmt.Sprintf(`Issue #%d: %s
 
 %s
 
-Use the code-search MCP tool (search_codebase) to find relevant code in the %s repository.
+You are the context scout. Before the architect designs the solution, gather verified context for the %s repository.
+Use the code-search MCP tool (search_codebase) to locate the relevant code, then open the files you find and verify them: modules, symbols, types, call sites, configs, tests and conventions.
+
+Return a compact context brief in English:
+- relevant files and symbols with file:line references;
+- call chains and data flow of the affected parts;
+- existing patterns and conventions the change must follow;
+- existing tests and verification commands found in the repository;
+- risks, constraints and open questions for the architect.
+
+Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.`, index, title, body, repo)
+}
+
+func buildArchitectBrief(index int64, title, body, repo, scoutContext string) string {
+	context := scoutContext
+	if strings.TrimSpace(context) == "" {
+		context = "No scout context is available — explore the codebase yourself."
+	}
+	return fmt.Sprintf(`Issue #%d: %s
+
+%s
+
+Context brief from the scout:
+%s
+
+Use the code-search MCP tool (search_codebase) to verify the scout context and find anything missing in the %s repository.
 Produce a design and a step-by-step implementation plan for this task. Write your response in English.
 
 Response budget:
@@ -2099,7 +2204,7 @@ Response budget:
 
 Response structure: a short solution description, files and functions to change, a numbered plan, risks, and verification criteria.
 
-⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`, index, title, body, repo)
+⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`, index, title, body, context, repo)
 }
 
 func buildCoderBrief(index int64, title, body, designPlan, feedback string) string {

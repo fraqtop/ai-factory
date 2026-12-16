@@ -3,15 +3,20 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadConfigAgentRoles(t *testing.T) {
+	t.Setenv("SCOUT_AGENT", "custom-scout")
 	t.Setenv("ARCHITECT_AGENT", "custom-architect")
-	t.Setenv("ARCHITECT_FALLBACK_AGENT", "custom-architect-fallback")
 	t.Setenv("REVIEWER_AGENT", "custom-reviewer")
-	t.Setenv("REVIEWER_FALLBACK_AGENT", "custom-reviewer-fallback")
+	t.Setenv("FALLBACK_AGENT", "custom-fallback")
 
 	cfg := loadConfig()
 	tests := []struct {
@@ -19,10 +24,10 @@ func TestLoadConfigAgentRoles(t *testing.T) {
 		got  string
 		want string
 	}{
+		{"scout", cfg.ScoutAgent, "custom-scout"},
 		{"architect", cfg.ArchitectAgent, "custom-architect"},
-		{"architect fallback", cfg.ArchitectFallbackAgent, "custom-architect-fallback"},
 		{"reviewer", cfg.ReviewerAgent, "custom-reviewer"},
-		{"reviewer fallback", cfg.ReviewerFallbackAgent, "custom-reviewer-fallback"},
+		{"fallback", cfg.FallbackAgent, "custom-fallback"},
 	}
 	for _, tt := range tests {
 		if tt.got != tt.want {
@@ -33,10 +38,10 @@ func TestLoadConfigAgentRoles(t *testing.T) {
 
 func TestLoadConfigAgentRoleDefaults(t *testing.T) {
 	for _, key := range []string{
+		"SCOUT_AGENT",
 		"ARCHITECT_AGENT",
-		"ARCHITECT_FALLBACK_AGENT",
 		"REVIEWER_AGENT",
-		"REVIEWER_FALLBACK_AGENT",
+		"FALLBACK_AGENT",
 	} {
 		t.Setenv(key, "")
 	}
@@ -47,10 +52,10 @@ func TestLoadConfigAgentRoleDefaults(t *testing.T) {
 		got  string
 		want string
 	}{
+		{"scout", cfg.ScoutAgent, defaultScoutAgent},
 		{"architect", cfg.ArchitectAgent, defaultArchitectAgent},
-		{"architect fallback", cfg.ArchitectFallbackAgent, defaultArchitectFallbackAgent},
 		{"reviewer", cfg.ReviewerAgent, defaultReviewerAgent},
-		{"reviewer fallback", cfg.ReviewerFallbackAgent, defaultReviewerFallbackAgent},
+		{"fallback", cfg.FallbackAgent, defaultFallbackAgent},
 	}
 	for _, tt := range tests {
 		if tt.got != tt.want {
@@ -171,6 +176,127 @@ func TestRunAgentWithFallback(t *testing.T) {
 		}
 		if calls != 1 {
 			t.Fatalf("calls = %d, want no fallback after cancellation", calls)
+		}
+	})
+}
+func TestLoadConfigAgentTimeout(t *testing.T) {
+	t.Run("env override", func(t *testing.T) {
+		t.Setenv("AGENT_TIMEOUT_MINUTES", "45")
+		if got := loadConfig().AgentTimeout; got != 45*time.Minute {
+			t.Fatalf("AgentTimeout = %v, want 45m", got)
+		}
+	})
+	t.Run("default when unset", func(t *testing.T) {
+		t.Setenv("AGENT_TIMEOUT_MINUTES", "")
+		if got := loadConfig().AgentTimeout; got != defaultAgentTimeoutMinutes*time.Minute {
+			t.Fatalf("AgentTimeout = %v, want %v", got, defaultAgentTimeoutMinutes*time.Minute)
+		}
+	})
+	t.Run("invalid values fall back to the default", func(t *testing.T) {
+		for _, v := range []string{"abc", "0", "-5"} {
+			t.Setenv("AGENT_TIMEOUT_MINUTES", v)
+			if got := loadConfig().AgentTimeout; got != defaultAgentTimeoutMinutes*time.Minute {
+				t.Fatalf("AGENT_TIMEOUT_MINUTES=%q: AgentTimeout = %v, want the default", v, got)
+			}
+		}
+	})
+}
+func TestRunAgentWithFallbackTimeouts(t *testing.T) {
+	timeoutErr := func() error { return fmt.Errorf("opencode reviewer: %w: signal: killed", errAgentTimeout) }
+	t.Run("both attempts time out", func(t *testing.T) {
+		_, err := runAgentWithFallback(t.Context(), "reviewer", "reviewer-fallback", func(string) (string, error) {
+			return "", timeoutErr()
+		})
+		if !errors.Is(err, errAgentsFailed) {
+			t.Fatalf("error = %v, want it to wrap errAgentsFailed", err)
+		}
+		if !errors.Is(err, errAgentsTimedOut) {
+			t.Fatalf("error = %v, want it to wrap errAgentsTimedOut", err)
+		}
+	})
+	t.Run("mixed failure is not a double timeout", func(t *testing.T) {
+		calls := 0
+		_, err := runAgentWithFallback(t.Context(), "reviewer", "reviewer-fallback", func(string) (string, error) {
+			calls++
+			if calls == 1 {
+				return "", timeoutErr()
+			}
+			return "", errors.New("connection refused")
+		})
+		if !errors.Is(err, errAgentsFailed) {
+			t.Fatalf("error = %v, want it to wrap errAgentsFailed", err)
+		}
+		if errors.Is(err, errAgentsTimedOut) {
+			t.Fatalf("error = %v, must not wrap errAgentsTimedOut for a mixed failure", err)
+		}
+	})
+}
+func TestAgentStageFailure(t *testing.T) {
+	o := &orchestrator{cfg: config{AgentTimeout: 30 * time.Minute}}
+	tests := []struct {
+		name     string
+		err      error
+		contains []string
+	}{
+		{
+			name:     "double timeout names both models and the knob",
+			err:      errors.Join(errAgentsFailed, errAgentsTimedOut),
+			contains: []string{"ревьюер", "основная модель и fallback", "30 мин", "AGENT_TIMEOUT_MINUTES"},
+		},
+		{
+			name:     "single timeout names the knob",
+			err:      fmt.Errorf("opencode reviewer: %w: signal: killed", errAgentTimeout),
+			contains: []string{"ревьюер", "агент упёрся в таймаут", "30 мин", "AGENT_TIMEOUT_MINUTES"},
+		},
+		{
+			name:     "other failure points at the log",
+			err:      errors.New("connection refused"),
+			contains: []string{"ревьюер", "завершился с ошибкой", "логах оркестратора"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := o.agentStageFailure("ревьюер", tt.err)
+			for _, s := range tt.contains {
+				if !strings.Contains(msg, s) {
+					t.Errorf("message %q does not contain %q", msg, s)
+				}
+			}
+		})
+	}
+}
+func TestRunOpencodeTimeout(t *testing.T) {
+	dir := t.TempDir()
+	slowAgent := filepath.Join(dir, "slow-agent")
+	// The redirection keeps the sleeping child from inheriting the command's
+	// stdout/stderr pipes: exec only returns once every pipe writer is gone, so
+	// an unredirected child would make Wait block until it exits on its own.
+	if err := os.WriteFile(slowAgent, []byte("#!/bin/sh\nsleep 300 >/dev/null 2>&1\n"), 0o755); err != nil {
+		t.Fatalf("write slow agent script: %v", err)
+	}
+	t.Run("own budget is labeled errAgentTimeout", func(t *testing.T) {
+		_, err := runOpencode(t.Context(), slowAgent, dir, "reviewer", "brief", 100*time.Millisecond)
+		if !errors.Is(err, errAgentTimeout) {
+			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
+		}
+	})
+	t.Run("an earlier parent deadline is not an agent timeout", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute)
+		if errors.Is(err, errAgentTimeout) {
+			t.Fatalf("error = %v, must not be labeled errAgentTimeout for a parent deadline", err)
+		}
+	})
+	t.Run("cancellation surfaces context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want it to wrap context.Canceled", err)
 		}
 	})
 }
