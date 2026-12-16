@@ -44,7 +44,7 @@ var (
 			Name: "ai_factory_ci_runs_total",
 			Help: "CI runs counted by result.",
 		},
-		[]string{"repo", "result"}, // result: "success" | "failure" | "skipped"
+		[]string{"repo", "result"}, // result: "success" | "failure" | "timeout" | "skipped" | "gate-failure" | "gate-timeout"
 	)
 )
 

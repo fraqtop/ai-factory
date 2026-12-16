@@ -40,6 +40,12 @@ const (
 	defaultHumanReviewer  = "fraq"
 	defaultMaxReviewLoops = 3
 
+	// defaultCITimeoutMinutes is the budget for the main CI poll; CI_TIMEOUT_MINUTES
+	// overrides it. If CI does not resolve within this budget the task still goes to
+	// the reviewer, but finalize waits for the final CI gate (ciGateTimeout) and only
+	// creates the PR with confirmed green CI.
+	defaultCITimeoutMinutes = 25
+
 	// Pipeline roles and their fallbacks. A fallback is tried once when the
 	// primary agent run fails, for example because its model or server is down.
 	defaultArchitectAgent         = "architect"
@@ -64,9 +70,7 @@ const (
 	opencodeTimeout       = 30 * time.Minute
 	heartbeatInterval     = 5 * time.Minute
 	gitTimeout            = 10 * time.Minute
-	ciPollInterval        = 10 * time.Second
-	ciTimeout             = 10 * time.Minute
-	ciGracePeriod         = 90 * time.Second
+	ciGateTimeout         = 5 * time.Minute
 	reindexTimeout        = 30 * time.Minute
 	shutdownNotifyTimeout = 10 * time.Second
 
@@ -79,6 +83,13 @@ const (
 
 	identityName  = "AI Orchestrator"
 	identityEmail = "orchestrator@ai-factory.local"
+)
+
+// CI polling knobs are package-level vars rather than consts so tests can
+// shorten them; the defaults below are the production values.
+var (
+	ciPollInterval = 10 * time.Second
+	ciGracePeriod  = 90 * time.Second
 )
 
 // Label names and colours used across the pipeline.
@@ -128,6 +139,7 @@ type config struct {
 	WorkspacesDir          string
 	MaxReviewLoops         int
 	MaxConcurrentTasks     int
+	CITimeout              time.Duration
 }
 
 func loadConfig() config {
@@ -138,6 +150,10 @@ func loadConfig() config {
 	maxTasks := getEnvInt("MAX_CONCURRENT_TASKS", defaultMaxConcurrentTasks)
 	if maxTasks < 1 {
 		maxTasks = defaultMaxConcurrentTasks
+	}
+	ciTimeoutMin := getEnvInt("CI_TIMEOUT_MINUTES", defaultCITimeoutMinutes)
+	if ciTimeoutMin < 1 {
+		ciTimeoutMin = defaultCITimeoutMinutes
 	}
 	return config{
 		ListenAddr:             getEnv("LISTEN_ADDR", defaultListenAddr),
@@ -154,6 +170,7 @@ func loadConfig() config {
 		WorkspacesDir:          getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
 		MaxReviewLoops:         maxLoops,
 		MaxConcurrentTasks:     maxTasks,
+		CITimeout:              time.Duration(ciTimeoutMin) * time.Minute,
 	}
 }
 
@@ -993,7 +1010,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		// 6. Wait for CI.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Кодер закончил (итерация %d). Запускаю CI.", iteration))
 		start = time.Now()
-		ciFeedback, outcome, cerr := pollCI(ctx, client, owner, repo, headSHA)
+		ciFeedback, outcome, cerr := pollCI(ctx, client, owner, repo, headSHA, o.cfg.CITimeout)
 		stageDuration.WithLabelValues("ci").Observe(time.Since(start).Seconds())
 		if cerr != nil {
 			slog.Warn("CI polling failed, skipping CI", "error", cerr)
@@ -1011,9 +1028,12 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			ciRuns.WithLabelValues(repo, "skipped").Inc()
 			commentIssue(client, owner, repo, index, "ℹ️ CI не настроен, пропускаю проверку.")
 		case "timeout":
-			slog.Warn("CI still pending after timeout, continuing to reviewer")
-			ciRuns.WithLabelValues(repo, "failure").Inc()
-			commentIssue(client, owner, repo, index, "⏳ CI не завершился за отведённое время, продолжаю к ревьюеру.")
+			slog.Warn("CI still pending after timeout; reviewer runs, but finalize waits for the CI gate",
+				"iteration", iteration, "ciTimeout", o.cfg.CITimeout)
+			ciRuns.WithLabelValues(repo, "timeout").Inc()
+			commentIssue(client, owner, repo, index, fmt.Sprintf(
+				"⏳ CI не завершился за %s. Передаю задачу ревьюеру, но Pull Request будет создан только после подтверждения результата CI.",
+				o.cfg.CITimeout))
 		case "success":
 			slog.Info("CI passed")
 			ciRuns.WithLabelValues(repo, "success").Inc()
@@ -1038,6 +1058,50 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		switch {
 		case v.approved():
 			slog.Info("change approved by reviewer", "iteration", iteration, "verdict", v.String())
+			// Final CI gate: ready-for-human is only granted with confirmed green
+			// CI. The main poll may have timed out while jobs were still running, so
+			// re-check the head SHA before creating the PR. outcome == "none" means
+			// no CI is configured for this repo — nothing to confirm, proceed as before.
+			if outcome != "none" {
+				gateOutcome, gateFeedback := checkCIGate(ctx, client, owner, repo, headSHA, ciGateTimeout)
+				if ctx.Err() != nil {
+					// Human paused during the gate wait (ai-paused cancels the task
+					// context): unwind as a pause instead of finalizing or failing.
+					slog.Info("CI gate interrupted by task cancellation", "iteration", iteration)
+					return ctx.Err()
+				}
+				switch gateOutcome {
+				case "success":
+					// Green — proceed to finalize below.
+				case "none":
+					// No CI signal for the commit at all (the main poll errored before
+					// observing any status): same semantics as the main poll's "none" —
+					// treat as no CI configured and proceed.
+					slog.Info("CI gate: no statuses found for head SHA; proceeding as if CI is not configured",
+						"iteration", iteration)
+				case "failure":
+					ciRuns.WithLabelValues(repo, "gate-failure").Inc()
+					slog.Warn("CI failed at the final gate; sending changes back to coder",
+						"iteration", iteration)
+					if iteration >= o.cfg.MaxReviewLoops {
+						return markFailed(ctx, client, o.cfg, owner, repo, index,
+							"CI не подтверждён на финальной проверке (исчерпаны итерации)")
+					}
+					commentIssue(client, owner, repo, index, fmt.Sprintf(
+						"❌ CI завершился с ошибкой на финальной проверке (итерация %d). Возвращаю изменения кодеру.", iteration))
+					feedback += fmt.Sprintf("[ci-gate] CI упал после одобрения ревьюера:\n%s\n", gateFeedback)
+					continue
+				default:
+					// Still pending when the gate budget ran out — fail-safe: better a
+					// recoverable ai-failed than a PR with unconfirmed CI state.
+					ciRuns.WithLabelValues(repo, "gate-timeout").Inc()
+					slog.Warn("CI unresolved at the final gate; failing task (fail-safe)",
+						"iteration", iteration, "gateTimeout", ciGateTimeout)
+					return markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf(
+						"CI не подтверждён: не завершился за %s (основной таймаут) и %s (финальная проверка)",
+						o.cfg.CITimeout, ciGateTimeout))
+				}
+			}
 			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput); ferr != nil {
 				return ferr
 			}
@@ -1782,8 +1846,14 @@ func opencodeEnv() []string {
 
 // ---- CI ----
 
-func pollCI(ctx context.Context, client *codegitea.Client, owner, repo, sha string) (feedback string, outcome string, err error) {
-	ctx, cancel := context.WithTimeout(ctx, ciTimeout)
+// pollCI waits for the combined status of a commit to resolve within timeout.
+// It returns "success", "failure" (with a status summary), "none" when no CI is
+// configured for the repo, or "timeout" when statuses are still pending after
+// the budget. A "timeout" outcome does not fail the task: the pipeline continues
+// to the reviewer, but finalize re-checks the commit via checkCIGate before
+// creating the PR.
+func pollCI(ctx context.Context, client *codegitea.Client, owner, repo, sha string, timeout time.Duration) (feedback string, outcome string, err error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	graceDone := time.After(ciGracePeriod)
@@ -1799,7 +1869,7 @@ func pollCI(ctx context.Context, client *codegitea.Client, owner, repo, sha stri
 			case codegitea.StatusFailure, codegitea.StatusError:
 				return collectStatuses(status), "failure", nil
 			}
-			// pending / warning: keep polling until resolved or overall timeout.
+			// pending: keep polling until resolved or overall timeout.
 			select {
 			case <-ctx.Done():
 				return "", "timeout", nil
@@ -1816,6 +1886,30 @@ func pollCI(ctx context.Context, client *codegitea.Client, owner, repo, sha stri
 			return "", "none", nil
 		case <-ctx.Done():
 			return "", "timeout", nil
+		case <-time.After(ciPollInterval):
+		}
+	}
+}
+
+// checkCIGate re-checks CI right before finalize. The main poll can time out
+// while jobs are still running, so this gate gives CI a final short window to
+// resolve. It reuses pollCI — same grace semantics (no statuses within the
+// grace period means "no CI signal" -> "none") — and tolerates transient API
+// errors by retrying until the budget expires, so a flaky Gitea can neither
+// silently pass an unconfirmed commit nor fail the task on a single blip.
+func checkCIGate(ctx context.Context, client *codegitea.Client, owner, repo, sha string, budget time.Duration) (outcome, feedback string) {
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	for {
+		fb, out, err := pollCI(ctx, client, owner, repo, sha, budget)
+		if err == nil {
+			return out, fb
+		}
+		slog.Warn("CI gate: status request failed, retrying until budget expires", "error", err)
+		select {
+		case <-ctx.Done():
+			return "timeout", ""
 		case <-time.After(ciPollInterval):
 		}
 	}
