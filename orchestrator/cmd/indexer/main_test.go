@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func TestIsGenerated(t *testing.T) {
@@ -91,9 +93,9 @@ func TestBatchChunks(t *testing.T) {
 		t.Errorf("empty input should yield no batches, got %d", len(got))
 	}
 
-	// Non-positive batch size falls back to the default (32).
+	// Non-positive batch size falls back to the default (batchEmbedSize = 8).
 	got = batchChunks(makeChunks(20), 0)
-	if len(got) != 1 || len(got[0]) != 20 {
+	if len(got) != 3 || len(got[0]) != 8 || len(got[1]) != 8 || len(got[2]) != 4 {
 		t.Errorf("default batch size wrong: %d batches", len(got))
 	}
 }
@@ -458,7 +460,7 @@ func TestBuildPendingChunks(t *testing.T) {
 	// "gone.go" is listed but absent from disk (removed after collect) -> readFailed.
 	files := []string{"a.go", "b.go", "keep.go", "gone.go"}
 
-	got := buildPendingChunks(dir, files, stored)
+	got := buildPendingChunks(dir, files, stored, defaultMaxFileBytes)
 
 	if got.skipped != 1 {
 		t.Errorf("skipped = %d, want 1 (keep.go unchanged)", got.skipped)
@@ -546,4 +548,157 @@ func Greet() string { return "hi" }
 			}
 		}
 	})
+}
+
+// TestBuildPendingChunksSkipsOversized verifies that files larger than
+// maxFileBytes are skipped before reading (counted in skipped, absent from the
+// pending list), while a file exactly at the limit and smaller files are kept.
+func TestBuildPendingChunksSkipsOversized(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, content string) {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	write("big.go", strings.Repeat("// padding\n", 100))    // 1000 bytes > limit
+	write("exact.go", strings.Repeat("a", 64))              // exactly at limit -> kept (strict >)
+	write("small.go", "package small\n\nfunc Small() {}\n") // under limit
+
+	const maxBytes = int64(64)
+	got := buildPendingChunks(dir, []string{"big.go", "exact.go", "small.go"}, nil, maxBytes)
+
+	if got.skipped != 1 {
+		t.Errorf("skipped = %d, want 1 (only big.go oversized)", got.skipped)
+	}
+	var paths []string
+	for _, fi := range got.files {
+		paths = append(paths, fi.relPath)
+	}
+	if !slices.Equal(paths, []string{"exact.go", "small.go"}) {
+		t.Errorf("pending files = %v, want [exact.go small.go]", paths)
+	}
+}
+
+// TestBatchSizeDefault pins the --batch-size default (8) and checks that
+// batching with it splits chunks into groups of at most 8, order preserved.
+func TestBatchSizeDefault(t *testing.T) {
+	if batchEmbedSize != 8 {
+		t.Errorf("batchEmbedSize = %d, want 8", batchEmbedSize)
+	}
+	var cs []chunk
+	for i := range 20 {
+		cs = append(cs, chunk{symbolName: fmt.Sprintf("c%d", i)})
+	}
+	got := batchChunks(cs, batchEmbedSize)
+	if len(got) != 3 { // 8 + 8 + 4
+		t.Fatalf("want 3 batches, got %d", len(got))
+	}
+	if len(got[0]) != 8 || len(got[1]) != 8 || len(got[2]) != 4 {
+		t.Errorf("batch sizes = %d %d %d, want 8 8 4", len(got[0]), len(got[1]), len(got[2]))
+	}
+	if got[0][0].symbolName != "c0" || got[2][0].symbolName != "c16" {
+		t.Errorf("order not preserved: %q %q", got[0][0].symbolName, got[2][0].symbolName)
+	}
+}
+
+// queryRecorder captures queued statements so queueWriteBatch can be asserted
+// without a database. It satisfies the queryQueue interface.
+type queryRecorder struct {
+	queries []recordedQuery
+}
+
+type recordedQuery struct {
+	sql  string
+	args []any
+}
+
+func (r *queryRecorder) Queue(sql string, args ...any) *pgx.QueuedQuery {
+	r.queries = append(r.queries, recordedQuery{sql: sql, args: args})
+	return nil
+}
+
+func (r *queryRecorder) countSQL(target string) int {
+	n := 0
+	for _, q := range r.queries {
+		if q.sql == target {
+			n++
+		}
+	}
+	return n
+}
+
+// TestQueueWriteBatch verifies the write batch contains the SET LOCAL tuning
+// statements first, upsertSQL for each chunk, a targeted DELETE ... symbol_name
+// <> ALL for changed files (no blanket per-file DELETE), a full file DELETE only
+// for a now-empty file, and deleteStale last.
+func TestQueueWriteBatch(t *testing.T) {
+	embed := func(v float32) []float32 { return []float32{v} }
+
+	writable := []fileWrites{
+		{ // changed file with two chunks
+			fi: fileIndex{relPath: "a.go", hash: "ha", chunks: []chunk{
+				{filePath: "a.go", symbolName: "A"},
+				{filePath: "a.go", symbolName: "B"},
+			}},
+			embeds: [][]float32{embed(1), embed(2)},
+		},
+		{ // now-empty file that has stored rows -> full file DELETE
+			fi:     fileIndex{relPath: "e.go", hash: "he"},
+			embeds: nil,
+		},
+		{ // zero chunks and no stored rows -> skipped entirely
+			fi:     fileIndex{relPath: "new.go", hash: "hn"},
+			embeds: nil,
+		},
+	}
+	stored := map[string][]string{"e.go": {"he"}}
+	keep := []string{"a.go", "e.go", "new.go"}
+
+	var rec queryRecorder
+	indexed := queueWriteBatch(&rec, "repo", writable, stored, keep)
+
+	if indexed != 2 {
+		t.Errorf("indexed = %d, want 2 (only a.go's chunks)", indexed)
+	}
+
+	// Tuning statements come first, in order.
+	if len(rec.queries) < 2 || rec.queries[0].sql != tuneTxSQL[0] || rec.queries[1].sql != tuneTxSQL[1] {
+		t.Errorf("first two statements should be the SET LOCAL tuning, got %q, %q",
+			rec.queries[0].sql, rec.queries[1].sql)
+	}
+	if rec.countSQL(tuneTxSQL[0]) != 1 || rec.countSQL(tuneTxSQL[1]) != 1 {
+		t.Error("each SET LOCAL tuning statement should appear exactly once")
+	}
+
+	// Two upserts (a.go's chunks); no blanket per-file DELETE for changed files.
+	if rec.countSQL(upsertSQL) != 2 {
+		t.Errorf("upsert count = %d, want 2", rec.countSQL(upsertSQL))
+	}
+	if rec.countSQL(deleteFileSQL) != 1 {
+		t.Errorf("blanket file DELETE count = %d, want 1 (only empty e.go)", rec.countSQL(deleteFileSQL))
+	}
+
+	// Targeted delete for a.go carries its current symbol names.
+	if rec.countSQL(deleteGoneSymbolsSQL) != 1 {
+		t.Fatalf("targeted delete count = %d, want 1", rec.countSQL(deleteGoneSymbolsSQL))
+	}
+	for _, q := range rec.queries {
+		if q.sql != deleteGoneSymbolsSQL {
+			continue
+		}
+		if q.args[1] != "a.go" {
+			t.Errorf("targeted delete file = %v, want a.go", q.args[1])
+		}
+		names, ok := q.args[2].([]string)
+		if !ok || !slices.Equal(names, []string{"A", "B"}) {
+			t.Errorf("targeted delete symbol names = %v, want [A B]", q.args[2])
+		}
+	}
+
+	// deleteStale is the last statement.
+	last := rec.queries[len(rec.queries)-1]
+	if last.sql != deleteStaleSQL {
+		t.Errorf("last statement = %q, want deleteStale", last.sql)
+	}
 }

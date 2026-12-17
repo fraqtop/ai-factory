@@ -2040,7 +2040,9 @@ func stalledOnEarlierChanges(initialTree, iterationBaseTree string) bool {
 }
 
 func runIndexer(ctx context.Context, bin, repo, dir string) error {
-	cmd := exec.CommandContext(ctx, bin, "--repo", repo, "--dir", dir)
+	// Lower CPU and I/O priority so background re-indexing after a merge does
+	// not starve the orchestrator or freeze the host.
+	cmd := exec.CommandContext(ctx, "nice", "-n", "15", "ionice", "-c", "3", bin, "--repo", repo, "--dir", dir)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

@@ -45,9 +45,12 @@ const (
 	defaultDatabaseURL = "postgres://factory:factory_secret_password@localhost:5432/factory_db"
 	embeddingModel     = "bge-m3"
 
-	batchEmbedSize = 32 // chunks per Ollama request
+	batchEmbedSize = 8 // chunks per Ollama request (default for --batch-size)
 
-	hashWorkers = 4 // parallel read/hash/chunk workers
+	defaultBatchDelay   = 150 * time.Millisecond // pause between batches (--batch-delay)
+	defaultMaxFileBytes = 262144                 // 256 KiB; larger files are skipped (--max-file-bytes)
+
+	hashWorkers = 2 // parallel read/hash/chunk workers
 
 	chunkSize    = 1500 // runes per text chunk
 	chunkOverlap = 200  // overlap between consecutive text chunks
@@ -80,6 +83,9 @@ func main() {
 	dir := flag.String("dir", "", "path to the local repository folder (required)")
 	ollamaURL := flag.String("ollama-url", defaultOllamaURL, "Ollama embeddings endpoint")
 	dbURL := flag.String("database-url", defaultDatabaseURL, "PostgreSQL connection URL")
+	batchSize := flag.Int("batch-size", batchEmbedSize, "chunks per Ollama embedding request")
+	batchDelay := flag.Duration("batch-delay", defaultBatchDelay, "pause between consecutive embedding batches")
+	maxFileBytes := flag.Int64("max-file-bytes", defaultMaxFileBytes, "skip files larger than this size in bytes")
 	flag.Parse()
 
 	if *repo == "" || *dir == "" {
@@ -92,13 +98,13 @@ func main() {
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
-	if err := run(ctx, *repo, *dir, *ollamaURL, *dbURL); err != nil {
+	if err := run(ctx, *repo, *dir, *ollamaURL, *dbURL, *batchSize, *batchDelay, *maxFileBytes); err != nil {
 		slog.Error("indexer failed", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, repo, dir, ollamaURL, dbURL string) error {
+func run(ctx context.Context, repo, dir, ollamaURL, dbURL string, batchSize int, batchDelay time.Duration, maxFileBytes int64) error {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return fmt.Errorf("resolve directory: %w", err)
@@ -136,8 +142,9 @@ func run(ctx context.Context, repo, dir, ollamaURL, dbURL string) error {
 
 	// Parallel read/hash/chunk phase: hashWorkers workers process the walk-ordered
 	// file list into distinct slice indices, so no locking is needed. Unchanged
-	// files are skipped (their rows survive); unreadable files are counted.
-	pending := buildPendingChunks(absDir, files, stored)
+	// files and files over maxFileBytes are skipped (their rows survive);
+	// unreadable files are counted.
+	pending := buildPendingChunks(absDir, files, stored, maxFileBytes)
 	skipped := int(pending.skipped)
 	readFailed := int(pending.readFailed)
 	filesToIndex := pending.files
@@ -153,14 +160,23 @@ func run(ctx context.Context, repo, dir, ollamaURL, dbURL string) error {
 		}
 	}
 
-	// Embed in batches of batchEmbedSize chunks (batches may span files),
-	// mapping results back to chunks by their position in allChunks.
+	// Embed in batches of batchSize chunks (batches may span files), mapping
+	// results back to chunks by their position in allChunks. The batchDelay
+	// pause between consecutive requests gives the OS scheduler and Docker
+	// containers CPU/GPU quanta instead of saturating them.
 	embeds := make([][]float32, len(allChunks))
 	offset := 0
-	for _, batch := range batchChunks(allChunks, batchEmbedSize) {
+	for i, batch := range batchChunks(allChunks, batchSize) {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(batchDelay):
+			}
+		}
 		texts := make([]string, len(batch))
-		for i, c := range batch {
-			texts[i] = c.content
+		for j, c := range batch {
+			texts[j] = c.content
 		}
 		emb, err := e.embedBatch(ctx, texts)
 		if err != nil {
@@ -193,9 +209,10 @@ func run(ctx context.Context, repo, dir, ollamaURL, dbURL string) error {
 		slog.Warn("empty keep-set with existing rows; deleting all rows for repo", "repo", repo, "stored_files", len(stored))
 	}
 
-	// Write every changed file's DELETEs and upserts in ONE transaction via a
-	// single pgx.Batch, deleting stale rows last, then commit. A failure rolls
-	// the whole transaction back so unchanged files keep their rows.
+	// Write every changed file's upserts and targeted deletes in ONE
+	// transaction via a single pgx.Batch, deleting stale rows last, then
+	// commit. A failure rolls the whole transaction back so unchanged files
+	// keep their rows.
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
@@ -208,17 +225,7 @@ func run(ctx context.Context, repo, dir, ollamaURL, dbURL string) error {
 	}()
 
 	batch := &pgx.Batch{}
-	for _, fw := range writable {
-		if len(fw.fi.chunks) == 0 && len(stored[fw.fi.relPath]) == 0 {
-			continue // parity with existing zero-chunk skip
-		}
-		batch.Queue(`DELETE FROM code_chunks WHERE repo_name = $1 AND file_path = $2`, repo, fw.fi.relPath)
-		for j, c := range fw.fi.chunks {
-			batch.Queue(upsertSQL, repo, c.filePath, c.symbolName, c.content, fw.fi.hash, pgxvector.NewVector(fw.embeds[j]))
-		}
-		indexed += len(fw.fi.chunks)
-	}
-	batch.Queue(`DELETE FROM code_chunks WHERE repo_name = $1 AND file_path <> ALL($2::text[])`, repo, keep) // deleteStale last, same tx
+	indexed += queueWriteBatch(batch, repo, writable, stored, keep)
 
 	br := tx.SendBatch(ctx, batch)
 	var batchErr error
@@ -326,16 +333,17 @@ func chunksForFile(relPath string, src []byte) []chunk {
 // pendingResult holds the outcome of the parallel read/hash/chunk phase.
 type pendingResult struct {
 	files      []fileIndex // changed files, in walk order (collectFiles sorts)
-	skipped    int64       // unchanged files
+	skipped    int64       // unchanged or oversized files
 	readFailed int64       // unreadable files
 }
 
 // buildPendingChunks reads, hashes and chunks every candidate file in parallel
 // using hashWorkers goroutines. Unchanged files (hash matches a stored row) are
-// skipped and left untouched; unreadable files are counted. Workers write to
-// distinct indices of a pre-sized slice, so no locking is needed. The returned
-// files preserve walk order (collectFiles sorts).
-func buildPendingChunks(absDir string, files []string, stored map[string][]string) pendingResult {
+// skipped and left untouched; files larger than maxFileBytes are skipped before
+// reading to bound disk I/O and memory; unreadable files are counted. Workers
+// write to distinct indices of a pre-sized slice, so no locking is needed. The
+// returned files preserve walk order (collectFiles sorts).
+func buildPendingChunks(absDir string, files []string, stored map[string][]string, maxFileBytes int64) pendingResult {
 	results := make([]*fileIndex, len(files)) // distinct indices per worker: no lock needed
 	var skipped, readFailed atomic.Int64
 	jobs := make(chan int)
@@ -344,7 +352,13 @@ func buildPendingChunks(absDir string, files []string, stored map[string][]strin
 	for range hashWorkers {
 		wg.Go(func() {
 			for i := range jobs {
-				src, err := os.ReadFile(filepath.Join(absDir, files[i]))
+				path := filepath.Join(absDir, files[i])
+				if info, err := os.Stat(path); err == nil && info.Size() > maxFileBytes {
+					skipped.Add(1)
+					slog.Debug("skipping oversized file", "file", files[i], "size", info.Size(), "max_file_bytes", maxFileBytes)
+					continue
+				}
+				src, err := os.ReadFile(path)
 				if err != nil {
 					readFailed.Add(1)
 					slog.Error("read file", "file", files[i], "error", err)
@@ -599,8 +613,60 @@ ON CONFLICT (repo_name, file_path, symbol_name) DO UPDATE SET
 	content_hash = EXCLUDED.content_hash,
 	updated_at = NOW()`
 
+// tuneTxSQL speeds up HNSW graph insertion by building it in memory and drops
+// per-commit WAL fsync waits. SET LOCAL scopes both settings to the indexer's
+// write transaction only.
+var tuneTxSQL = []string{
+	`SET LOCAL maintenance_work_mem = '256MB'`,
+	`SET LOCAL synchronous_commit = off`,
+}
+
+const (
+	deleteFileSQL        = `DELETE FROM code_chunks WHERE repo_name = $1 AND file_path = $2`
+	deleteGoneSymbolsSQL = `DELETE FROM code_chunks WHERE repo_name = $1 AND file_path = $2 AND symbol_name <> ALL($3::text[])`
+	deleteStaleSQL       = `DELETE FROM code_chunks WHERE repo_name = $1 AND file_path <> ALL($2::text[])`
+)
+
+// queryQueue abstracts pgx.Batch.Queue so the write batch can be unit-tested
+// with a recorder. The signature mirrors pgx.Batch.Queue (including its return
+// type) so *pgx.Batch satisfies it.
+type queryQueue interface {
+	Queue(sql string, args ...any) *pgx.QueuedQuery
+}
+
+// queueWriteBatch queues the transaction tuning statements, then for every
+// writable file its upserts plus a targeted delete of symbols that disappeared
+// or were renamed (a full file delete when the file is now empty), and finally
+// the stale-file delete. It returns the number of chunks indexed.
+func queueWriteBatch(q queryQueue, repo string, writable []fileWrites, stored map[string][]string, keep []string) int {
+	for _, stmt := range tuneTxSQL {
+		q.Queue(stmt)
+	}
+	indexed := 0
+	for _, fw := range writable {
+		if len(fw.fi.chunks) == 0 && len(stored[fw.fi.relPath]) == 0 {
+			continue // parity with existing zero-chunk skip
+		}
+		if len(fw.fi.chunks) == 0 {
+			q.Queue(deleteFileSQL, repo, fw.fi.relPath) // empty file: clear all its rows
+		} else {
+			for j, c := range fw.fi.chunks {
+				q.Queue(upsertSQL, repo, c.filePath, c.symbolName, c.content, fw.fi.hash, pgxvector.NewVector(fw.embeds[j]))
+			}
+			symbolNames := make([]string, len(fw.fi.chunks))
+			for j, c := range fw.fi.chunks {
+				symbolNames[j] = c.symbolName
+			}
+			q.Queue(deleteGoneSymbolsSQL, repo, fw.fi.relPath, symbolNames)
+		}
+		indexed += len(fw.fi.chunks)
+	}
+	q.Queue(deleteStaleSQL, repo, keep) // deleteStale last, same tx
+	return indexed
+}
+
 // loadStoredHashes returns, for the given repo, the set of content hashes
-// currently stored per file path.``
+// currently stored per file path.“
 func loadStoredHashes(ctx context.Context, pool *pgxpool.Pool, repo string) (map[string][]string, error) {
 	rows, err := pool.Query(ctx, `SELECT file_path, content_hash FROM code_chunks WHERE repo_name = $1`, repo)
 	if err != nil {
