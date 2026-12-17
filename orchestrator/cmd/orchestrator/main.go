@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -20,6 +21,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +56,12 @@ const (
 	defaultReviewerAgent  = "reviewer"
 	defaultFallbackAgent  = "fallback"
 
+	// Coder escalation ladder (agent roles, not model names): the first attempt
+	// uses the base coder, a second iteration escalates to coder-mid and further
+	// retries to coder-heavy. selectCoderAgent maps iterations onto these.
+	coderAgentMid   = "coder-mid"
+	coderAgentHeavy = "coder-heavy"
+
 	// mainBranchRef is the only push ref that triggers a background re-index.
 	mainBranchRef = "refs/heads/main"
 
@@ -73,11 +81,12 @@ const (
 	// exceeds its budget is killed and labeled errAgentTimeout.
 	defaultAgentTimeoutMinutes = 30
 
-	heartbeatInterval     = 5 * time.Minute
-	gitTimeout            = 10 * time.Minute
-	ciGateTimeout         = 5 * time.Minute
-	reindexTimeout        = 30 * time.Minute
-	shutdownNotifyTimeout = 10 * time.Second
+	heartbeatInterval      = 5 * time.Minute
+	gitTimeout             = 10 * time.Minute
+	ciGateTimeout          = 5 * time.Minute
+	reindexTimeout         = 30 * time.Minute
+	shutdownNotifyTimeout  = 10 * time.Second
+	dependencyCheckTimeout = 10 * time.Second
 
 	// architectWarnChars is the design length above which a warning is logged.
 	// The architect output is never truncated; the budget is enforced by the brief.
@@ -126,6 +135,10 @@ const (
 	labelAIPaused = "ai-paused"
 	colorAIPaused = "#d4c5f9"
 	descAIPaused  = "Task paused by human; workspace and branch are preserved."
+
+	labelAIBlocked = "ai-blocked"
+	colorAIBlocked = "#e99695"
+	descAIBlocked  = "Task is blocked by open dependency issues; will auto-start when resolved."
 )
 
 // config holds the daemon configuration, read from the environment.
@@ -516,6 +529,34 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Issue closed (typically its PR merged with "Closes #N"): any ai-blocked
+	// issues in this repo may have just become unblocked. Ack immediately and do
+	// the re-check in the background so the webhook never waits on Gitea API calls.
+	if payload.Action == "closed" {
+		owner := repositoryOwner(payload)
+		repo := payload.Repository.Name
+		if owner == "" || repo == "" {
+			slog.Warn("close webhook missing repository/owner", "owner", owner, "repo", repo)
+			http.Error(w, "missing repository", http.StatusBadRequest)
+			return
+		}
+		if o.draining.Load() {
+			slog.Info("rejecting close webhook: orchestrator shutting down", "owner", owner, "repo", repo)
+			http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+		o.reindexWg.Go(func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("recovered panic in unblockDependents", "owner", owner, "repo", repo, "error", fmt.Errorf("panic: %v", rec))
+				}
+			}()
+			o.unblockDependents(o.reindexCtx, owner, repo)
+		})
+		return
+	}
+
 	// Gitea's native label event uses action "label_updated" (GitHub-style
 	// "labeled" never arrives) and carries no top-level label field: the issue
 	// object holds the resulting label set. Trigger when ai-ready OR ai-simple is
@@ -823,6 +864,21 @@ func stripSignaturePrefix(s string) string {
 	return s
 }
 
+// selectCoderAgent maps a coder iteration onto the escalation ladder: the first
+// attempt uses the base coder, a second iteration escalates to coder-mid and
+// further retries to coder-heavy. The names are OpenCode agent roles, not
+// concrete models, so the ladder stays valid when models change.
+func selectCoderAgent(iteration int) string {
+	switch {
+	case iteration <= 1:
+		return defaultCoderAgent
+	case iteration == 2:
+		return coderAgentMid
+	default:
+		return coderAgentHeavy
+	}
+}
+
 // processIssue runs the full pipeline for a single issue. Terminal, expected
 // outcomes (no coder changes, loops exhausted) are handled in-band with comments
 // and labels and return nil; only unexpected errors are returned.
@@ -842,7 +898,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	}
 
 	// 1. Ensure labels exist and transition the issue state.
-	labelIDs := make(map[string]int64, 7)
+	labelIDs := make(map[string]int64, 8)
 	for _, l := range []struct{ name, color, desc string }{
 		{labelAIReady, colorAIReady, descAIReady},
 		{labelAIInProgress, colorAIInProgress, descAIInProgress},
@@ -851,6 +907,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		{labelAISimple, colorAISimple, descAISimple},
 		{labelAINoChanges, colorAINoChanges, descAINoChanges},
 		{labelAIPaused, colorAIPaused, descAIPaused},
+		{labelAIBlocked, colorAIBlocked, descAIBlocked},
 	} {
 		id, err := ensureLabel(ctx, client, owner, repo, l.name, l.color, l.desc)
 		if err != nil {
@@ -890,6 +947,34 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			slog.Warn("remove ai-paused label", "error", err)
 		}
 	}
+	// Remove ai-blocked too: the task is being processed now, so a stale blocked
+	// marker from an earlier run must not survive into the pipeline.
+	if blockedID := labelIDs[labelAIBlocked]; blockedID > 0 {
+		if err := removeIssueLabel(ctx, client, owner, repo, index, blockedID); err != nil {
+			slog.Warn("remove ai-blocked label", "error", err)
+		}
+	}
+
+	// Dependency gate: an issue with open blockers must not be worked on. Mark it
+	// ai-blocked and return; the issues "closed" webhook re-queues it once its
+	// blockers are gone (see unblockDependents). A failed dependency check never
+	// blocks the task: log and continue.
+	openDeps, derr := getOpenDependencies(ctx, o.cfg, owner, repo, index)
+	if derr != nil {
+		slog.Warn("check dependencies failed, continuing", "issue", index, "error", derr)
+	} else if len(openDeps) > 0 {
+		removeInProgressLabel(ctx, client, owner, repo, index)
+		if blockedID := labelIDs[labelAIBlocked]; blockedID > 0 {
+			if err := addIssueLabel(ctx, client, owner, repo, index, blockedID); err != nil {
+				slog.Warn("add ai-blocked label", "error", err)
+			}
+		}
+		commentIssue(client, owner, repo, index, fmt.Sprintf("⏳ Задача заблокирована открытыми зависимостями (%s). Запустится автоматически после их закрытия.", formatIssueRefs(openDeps)))
+		outcomeRecorded = true
+		slog.Info("issue blocked by open dependencies", "issue", index, "deps", openDeps)
+		return nil
+	}
+
 	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
 		Body: fmt.Sprintf("🤖 Оркестратор начал работу над задачей #%d", index),
 	}); err != nil {
@@ -967,7 +1052,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 					slog.Warn("architect design exceeds budget", "chars", len(designPlan), "budget", architectWarnChars)
 				}
 				slog.Info("architect done", "iteration", iteration, "chars", len(out))
-				commentIssue(client, owner, repo, index, fmt.Sprintf("🏗️ Архитектор закончил. Запускаю кодера (итерация %d).", iteration))
+				commentIssue(client, owner, repo, index, "🏗️ Архитектор закончил.")
 			}
 		}
 
@@ -983,9 +1068,11 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			return fmt.Errorf("git rev-parse HEAD^{tree} (before coder): %w", err)
 		}
 
+		coderAgent := selectCoderAgent(iteration)
+		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Запускаю кодера (итерация %d, уровень: %s).", iteration, coderAgent))
 		start := time.Now()
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
-			return o.runAgent(ctx, ws, defaultCoderAgent, o.cfg.FallbackAgent, coderBrief)
+			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief)
 		})
 		stageDuration.WithLabelValues("coder").Observe(time.Since(start).Seconds())
 		if err != nil {
@@ -1035,6 +1122,22 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		}
 
 		slog.Info("coder produced changes", "iteration", iteration, "sha", headSHA)
+
+		// Read-only fast gate before push: never spend Docker CI on code that does
+		// not even format or vet cleanly. The orchestrator only checks files here;
+		// fixing them is the coder's job on the next iteration.
+		gateFeedback, passed := runFastGate(ctx, ws)
+		if !passed {
+			slog.Warn("fast gate failed, skipping push and CI", "iteration", iteration)
+			if iteration >= o.cfg.MaxReviewLoops {
+				return markFailed(ctx, client, o.cfg, owner, repo, index,
+					"исчерпаны попытки: код не прошёл локальную проверку gofmt/go vet")
+			}
+			commentIssue(client, owner, repo, index, fmt.Sprintf(
+				"⚡ Локальная проверка (gofmt / go vet) не пройдена — пропускаю CI и возвращаю кодеру (итерация %d).", iteration))
+			feedback += "\n[fast-gate]\n" + gateFeedback + "\n"
+			continue
+		}
 
 		if _, err := runGit(ctx, o.cfg.GiteaToken, ws, "push", "--force-with-lease", "-u", "origin", branch); err != nil {
 			return fmt.Errorf("git push: %w", err)
@@ -1163,7 +1266,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 // finalize creates the pull request, tags it and the issue with ready-for-human,
 // requests human review and links the PR back to the issue.
 func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string) error {
-	prBody := buildPRBody(title, body, designPlan, coderReport, reviewerOutput)
+	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput)
 
 	pr, _, err := client.CreatePullRequest(owner, repo, codegitea.CreatePullRequestOption{
 		Head:  branch,
@@ -1443,6 +1546,137 @@ func parseAiIssueBranch(headRef string) (index int64, ok bool, err error) {
 		return 0, false, fmt.Errorf("parse issue number from %q: %w", headRef, aerr)
 	}
 	return int64(n), true, nil
+}
+
+// ---- issue dependencies ----
+
+// getOpenDependencies returns the numbers of the issue's blocker issues that are
+// still open — the issues this issue depends on. A non-200 response or a decode
+// failure is returned as an error; callers decide how to treat "cannot tell".
+func getOpenDependencies(ctx context.Context, cfg config, owner, repo string, index int64) ([]int64, error) {
+	url := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues/%d/dependencies", strings.TrimRight(cfg.GiteaURL, "/"), owner, repo, index)
+	ctx, cancel := context.WithTimeout(ctx, dependencyCheckTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build dependencies request: %w", err)
+	}
+	req.Header.Set("Authorization", "token "+cfg.GiteaToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("get dependencies: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("get dependencies: unexpected status %d", resp.StatusCode)
+	}
+	var issues []struct {
+		Number int64  `json:"number"`
+		State  string `json:"state"`
+	}
+	if err := json.UnmarshalRead(resp.Body, &issues); err != nil {
+		return nil, fmt.Errorf("decode dependencies: %w", err)
+	}
+	nums := make([]int64, 0, len(issues))
+	for _, i := range issues {
+		if i.State == "open" {
+			nums = append(nums, i.Number)
+		}
+	}
+	slices.Sort(nums)
+	return nums, nil
+}
+
+// listBlockedIssues returns the numbers of open issues in the repo carrying the
+// ai-blocked label. Gitea's server-side labels= filter proved unreliable (it
+// ignores or misparses it), so the open-issue list is filtered client-side by
+// label name; the issue list response carries each issue's labels.
+func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]int64, error) {
+	url := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues?state=open&limit=50&type=issues", strings.TrimRight(cfg.GiteaURL, "/"), owner, repo)
+	ctx, cancel := context.WithTimeout(ctx, dependencyCheckTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build list issues request: %w", err)
+	}
+	req.Header.Set("Authorization", "token "+cfg.GiteaToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("list issues: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("list issues: unexpected status %d", resp.StatusCode)
+	}
+	var issues []struct {
+		Number int64 `json:"number"`
+		Labels []struct {
+			Name string `json:"name"`
+		} `json:"labels"`
+	}
+	if err := json.UnmarshalRead(resp.Body, &issues); err != nil {
+		return nil, fmt.Errorf("decode issues: %w", err)
+	}
+	nums := make([]int64, 0, len(issues))
+	for _, i := range issues {
+		for _, l := range i.Labels {
+			if l.Name == labelAIBlocked {
+				nums = append(nums, i.Number)
+				break
+			}
+		}
+	}
+	return nums, nil
+}
+
+// formatIssueRefs renders issue numbers as "#12, #15" for comments.
+func formatIssueRefs(nums []int64) string {
+	parts := make([]string, 0, len(nums))
+	for _, n := range nums {
+		parts = append(parts, fmt.Sprintf("#%d", n))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// unblockDependents re-queues every ai-blocked issue in the repo whose blockers
+// are all closed now. Driven by the issues "closed" webhook; runs on reindexWg
+// so shutdown waits for it and cancels its context on exit. Re-queueing happens
+// by adding ai-ready, which fires a label_updated webhook that enqueues the task
+// through the normal path (and re-runs the dependency gate).
+func (o *orchestrator) unblockDependents(ctx context.Context, owner, repo string) {
+	blocked, err := listBlockedIssues(ctx, o.cfg, owner, repo)
+	if err != nil {
+		slog.Warn("unblock dependents: list ai-blocked issues", "owner", owner, "repo", repo, "error", err)
+		return
+	}
+	if len(blocked) == 0 {
+		return
+	}
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
+	if err != nil {
+		slog.Warn("unblock dependents: create gitea client", "error", err)
+		return
+	}
+	blockedID, _ := ensureLabel(ctx, client, owner, repo, labelAIBlocked, colorAIBlocked, descAIBlocked)
+	readyID, _ := ensureLabel(ctx, client, owner, repo, labelAIReady, colorAIReady, descAIReady)
+	for _, issue := range blocked {
+		openDeps, derr := getOpenDependencies(ctx, o.cfg, owner, repo, issue)
+		if derr != nil || len(openDeps) > 0 {
+			continue // still blocked, or the check failed: leave the label alone
+		}
+		if blockedID > 0 {
+			if err := removeIssueLabel(ctx, client, owner, repo, issue, blockedID); err != nil {
+				slog.Warn("unblock dependents: remove ai-blocked", "issue", issue, "error", err)
+			}
+		}
+		if readyID > 0 {
+			if err := addIssueLabel(ctx, client, owner, repo, issue, readyID); err != nil {
+				slog.Warn("unblock dependents: add ai-ready", "issue", issue, "error", err)
+			}
+		}
+		commentIssue(client, owner, repo, issue, "🔓 Все блокирующие задачи закрыты — ставлю задачу в очередь AI-фабрики.")
+		slog.Info("unblocked dependent issue", "owner", owner, "repo", repo, "issue", issue)
+	}
 }
 
 // ---- label helpers ----
@@ -1924,6 +2158,98 @@ func opencodeEnv() []string {
 	return append(os.Environ(), "OPENCODE_DISABLE_PROJECT_CONFIG=1")
 }
 
+// ---- fast gate ----
+
+// fastGateVetTimeout bounds a single `go vet ./...` run inside the fast gate.
+const fastGateVetTimeout = 30 * time.Second
+
+// runFastGate is a read-only pre-push check: it finds every Go module in ws
+// (directories containing go.mod, skipping .git and vendor — so both single- and
+// multi-module repositories are covered) and runs `gofmt -l` plus `go vet ./...`
+// in each. It never modifies files; fixing them is the coder's job. It returns a
+// combined report and false when any module fails formatting or vetting, and
+// ("", true) when everything is clean or no go.mod exists at all.
+func runFastGate(ctx context.Context, ws string) (string, bool) {
+	var modules []string
+	if err := filepath.WalkDir(ws, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // unreadable entries are skipped, not fatal for the gate
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		switch d.Name() {
+		case ".git", "vendor":
+			return filepath.SkipDir
+		}
+		if _, statErr := os.Stat(filepath.Join(path, "go.mod")); statErr == nil {
+			modules = append(modules, path)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Sprintf("fast gate: обход воркспейса не удался: %v", err), false
+	}
+	if len(modules) == 0 {
+		return "", true
+	}
+
+	var problems []string
+	for _, mod := range modules {
+		rel, relErr := filepath.Rel(ws, mod)
+		if relErr != nil {
+			rel = mod
+		}
+		if rel == "." {
+			rel = "корень репозитория"
+		}
+		// gofmt -l is read-only: it only lists files whose formatting differs.
+		gofmtOut, gofmtErr := runGateCmd(ctx, mod, "gofmt", "-l", ".")
+		switch {
+		case gofmtErr != nil:
+			problems = append(problems, fmt.Sprintf("модуль %s: gofmt не запустился: %v", rel, gofmtErr))
+		case strings.TrimSpace(gofmtOut) != "":
+			problems = append(problems, fmt.Sprintf(
+				"модуль %s: неотформатированные файлы:\n%s\nПодсказка: запусти `gofmt -w` в %s и закоммить исправления.",
+				rel, indentLines(gofmtOut), rel))
+		}
+		vetCtx, cancel := context.WithTimeout(ctx, fastGateVetTimeout)
+		vetOut, vetErr := runGateCmd(vetCtx, mod, "go", "vet", "./...")
+		cancel()
+		if vetErr != nil {
+			msg := strings.TrimSpace(vetOut)
+			if msg == "" {
+				msg = vetErr.Error()
+			}
+			problems = append(problems, fmt.Sprintf("модуль %s: go vet не прошёл:\n%s", rel, msg))
+		}
+	}
+	if len(problems) == 0 {
+		return "", true
+	}
+	return strings.Join(problems, "\n\n"), false
+}
+
+// runGateCmd runs a read-only gate command in dir and returns its combined
+// stdout+stderr output alongside the command's exit error.
+func runGateCmd(ctx context.Context, dir, name string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Dir = dir
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	return strings.TrimSpace(out.String()), err
+}
+
+// indentLines prefixes every line of s with two spaces for report formatting.
+func indentLines(s string) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	for i, l := range lines {
+		lines[i] = "  " + l
+	}
+	return strings.Join(lines, "\n")
+}
+
 // ---- CI ----
 
 // pollCI waits for the combined status of a commit to resolve within timeout.
@@ -2251,8 +2577,11 @@ Write the entire review in English — all agents communicate with each other on
 Give the verdict as one of: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index)
 }
 
-func buildPRBody(title, body, designPlan, coderReport, reviewerOutput string) string {
-	return fmt.Sprintf(`## 🎯 Проблема
+// buildPRBody assembles the pull request description. The leading "Closes #N"
+// makes Gitea close the issue when the PR is merged; that fires the issues
+// "closed" webhook which drives unblockDependents.
+func buildPRBody(index int64, title, body, designPlan, coderReport, reviewerOutput string) string {
+	return fmt.Sprintf("Closes #%d\n\n"+`## 🎯 Проблема
 
 %s
 
@@ -2268,7 +2597,7 @@ func buildPRBody(title, body, designPlan, coderReport, reviewerOutput string) st
 
 ## 🔍 Ревьюер
 
-%s`, title, body, codeBlock(designPlan), codeBlock(coderReport), codeBlock(reviewerOutput))
+%s`, index, title, body, codeBlock(designPlan), codeBlock(coderReport), codeBlock(reviewerOutput))
 }
 
 func codeBlock(s string) string {

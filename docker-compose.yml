@@ -46,6 +46,7 @@ services:
       - GITEA_INSTANCE_URL=http://192.168.137.2:3000
       - GITEA_RUNNER_REGISTRATION_TOKEN=${GITEA_RUNNER_REGISTRATION_TOKEN}
       - GITEA_RUNNER_NAME=node3-ubuntu-runner
+      - CONFIG_FILE=/data/config.yaml
     volumes:
       - ./runner-data:/data
       - /var/run/docker.sock:/var/run/docker.sock
