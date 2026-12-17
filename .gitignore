@@ -16,7 +16,9 @@ runner-data/
 workspaces/
 
 # === Собранные бинарники ===
-bin/
+bin/*
+!bin/gitea-issue
+orchestrator/bin/
 orchestrator/orchestrator
 orchestrator/indexer
 orchestrator/mcp-search

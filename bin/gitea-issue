@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Create a Gitea Issue with labels and blocking dependencies via the REST API.
+
+Configuration (GITEA_URL, GITEA_TOKEN) is resolved in this order:
+  1. environment variables;
+  2. /home/fraq/projects/ai-factory/.env;
+  3. EnvironmentFile of ai-orchestrator.service (if readable).
+Default GITEA_URL: http://192.168.137.2:3000
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+DEFAULT_GITEA_URL = "http://192.168.137.2:3000"
+PROJECT_DIR = "/home/fraq/projects/ai-factory"
+ENV_FILE = os.path.join(PROJECT_DIR, ".env")
+SERVICE_UNIT = os.path.expanduser("~/.config/systemd/user/ai-orchestrator.service")
+
+
+def parse_env_file(path):
+    """Parse a KEY=VALUE env file into a dict; unreadable files yield {}."""
+    values = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                values[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return values
+
+
+def service_env_file():
+    """Path of EnvironmentFile from ai-orchestrator.service, if readable."""
+    try:
+        with open(SERVICE_UNIT, encoding="utf-8") as fh:
+            for line in fh:
+                match = re.match(r"\s*EnvironmentFile=-?\s*(\S+)", line)
+                if match:
+                    return match.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def resolve_setting(name, default=None):
+    """env var -> .env -> service EnvironmentFile -> default."""
+    value = os.environ.get(name)
+    if value:
+        return value
+    for path in (ENV_FILE, service_env_file()):
+        if path:
+            value = parse_env_file(path).get(name)
+            if value:
+                return value
+    return default
+
+
+def api_request(method, url, token, payload=None):
+    headers = {"Authorization": "token " + token, "Accept": "application/json"}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        sys.exit("error: %s %s -> HTTP %s: %s" % (method, url, exc.code, detail))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Create a Gitea Issue with labels and blocking dependencies."
+    )
+    parser.add_argument("--repo", required=True, help="repository name, e.g. store")
+    parser.add_argument("--title", required=True, help="issue title")
+    parser.add_argument(
+        "--body-file",
+        help="markdown file with the description; if omitted, reads from stdin",
+    )
+    parser.add_argument(
+        "--labels",
+        default="ai-ready",
+        help="comma-separated label names (default: ai-ready)",
+    )
+    parser.add_argument(
+        "--depends-on",
+        help="comma-separated numbers of blocking issues, e.g. 12,15",
+    )
+    parser.add_argument(
+        "--owner",
+        default=resolve_setting("GITEA_OWNER", "fraq"),
+        help="repository owner (default: GITEA_OWNER or fraq)",
+    )
+    args = parser.parse_args()
+
+    if args.body_file:
+        try:
+            with open(args.body_file, encoding="utf-8") as fh:
+                body = fh.read()
+        except OSError as exc:
+            sys.exit("error: cannot read --body-file: %s" % exc)
+    else:
+        body = sys.stdin.read()
+
+    base_url = (resolve_setting("GITEA_URL", DEFAULT_GITEA_URL) or DEFAULT_GITEA_URL).rstrip("/")
+    token = resolve_setting("GITEA_TOKEN")
+    if not token:
+        sys.exit(
+            "error: GITEA_TOKEN is not set "
+            "(env var, %s, or EnvironmentFile of ai-orchestrator.service)" % ENV_FILE
+        )
+
+    deps = []
+    if args.depends_on:
+        for part in args.depends_on.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                deps.append(int(part))
+            except ValueError:
+                sys.exit("error: --depends-on expects issue numbers, got: %r" % part)
+
+    repo_api = "%s/api/v1/repos/%s/%s" % (base_url, args.owner, args.repo)
+
+    # Map requested label names to numeric ids.
+    wanted = [name.strip() for name in args.labels.split(",") if name.strip()]
+    labels_payload = []
+    if wanted:
+        labels = api_request("GET", repo_api + "/labels", token)
+        by_name = {}
+        if isinstance(labels, list):
+            for label in labels:
+                by_name[label.get("name")] = label.get("id")
+        for name in wanted:
+            label_id = by_name.get(name)
+            if label_id is None:
+                print("warning: label not found in repo: %s" % name, file=sys.stderr)
+            else:
+                labels_payload.append(label_id)
+
+    issue = api_request(
+        "POST",
+        repo_api + "/issues",
+        token,
+        {"title": args.title, "body": body, "labels": labels_payload},
+    )
+    number = issue.get("number") or issue.get("index")
+    html_url = issue.get("html_url", "")
+
+    for dep in deps:
+        api_request(
+            "POST",
+            "%s/issues/%s/dependencies" % (repo_api, number),
+            token,
+            {"index": dep},
+        )
+
+    print("Created Issue #%s: %s" % (number, html_url))
+
+
+if __name__ == "__main__":
+    main()
