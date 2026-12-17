@@ -1,0 +1,91 @@
+{
+  "name": "store-issues",
+  "repo": "store",
+  "tasks": [
+    {
+      "id": "issue-1-offset-tracker",
+      "query": "OffsetTracker commits offset past an unhandled record when processing and DLQ publish fail; base offset is set only from handled records instead of the first seen record",
+      "expected_files": [
+        "notification-service/internal/consumer/consumer.go",
+        "order-service/internal/consumer/consumer.go",
+        "payment-service/internal/consumer/consumer.go"
+      ]
+    },
+    {
+      "id": "issue-2-notification-transact-context",
+      "query": "Notification repository Transact accepts context but calls Begin without transaction context and can hang when the connection pool is exhausted",
+      "expected_files": [
+        "notification-service/internal/repository/notification_repository.go"
+      ]
+    },
+    {
+      "id": "issue-3-notification-migration-timeout",
+      "query": "Notification database migrations have no timeout; goose UpContext can hang startup when the database is unavailable",
+      "expected_files": [
+        "notification-service/internal/db/db.go"
+      ]
+    },
+    {
+      "id": "issue-4-list-limit-clamp",
+      "query": "gRPC List handlers do not cap the maximum page limit; a huge client limit reaches SQL LIMIT and can exhaust resources",
+      "expected_files": [
+        "notification-service/internal/transport/grpc/grpc.go",
+        "order-service/internal/transport/grpc/grpc.go",
+        "payment-service/internal/transport/grpc/grpc.go"
+      ]
+    },
+    {
+      "id": "issue-5-kafka-rebalance-serialization",
+      "query": "Kafka rebalance callbacks are not serialized with record processing and commitProgress; BlockRebalanceOnPoll and tracker state race",
+      "expected_files": [
+        "notification-service/internal/kafka/group.go",
+        "notification-service/internal/consumer/consumer.go",
+        "order-service/internal/kafka/group.go",
+        "order-service/internal/consumer/consumer.go",
+        "payment-service/internal/kafka/group.go",
+        "payment-service/internal/consumer/consumer.go"
+      ]
+    },
+    {
+      "id": "issue-6-startup-timeout",
+      "query": "Service startup Ping and migrations have no timeout and can hang forever when the database accepts TCP but does not respond",
+      "expected_files": [
+        "notification-service/internal/db/db.go",
+        "order-service/internal/db/db.go",
+        "payment-service/internal/db/db.go"
+      ]
+    },
+    {
+      "id": "issue-7-parse-cursor-id-validation",
+      "query": "parseCursor does not validate the id part of the cursor; reject malformed ids with InvalidArgument across all services",
+      "expected_files": [
+        "notification-service/internal/repository/notification_repository.go",
+        "order-service/internal/repository/order_repository.go",
+        "payment-service/internal/repository/payment_repository.go"
+      ]
+    },
+    {
+      "id": "issue-19-e2e-uuidv4",
+      "query": "E2E scenarios fail creating an order because customer_id is not a valid UUIDv4; generate valid UUIDs without external dependencies",
+      "expected_files": [
+        "cmd/e2e/main.go"
+      ]
+    },
+    {
+      "id": "issue-22-payment-update-state-id",
+      "query": "Payment UpdateState SQL query misses the record id argument, causing e2e integration failures when updating payment state",
+      "expected_files": [
+        "payment-service/internal/repository/payment_repository.go"
+      ]
+    },
+    {
+      "id": "issue-26-ci-kafka-autocreate",
+      "query": "CI freezes host CPU and disk; optimize compose and Dockerfiles, remove kafka-init and let franz-go auto-create topics",
+      "expected_files": [
+        "notification-service/internal/kafka/group.go",
+        "order-service/internal/kafka/group.go",
+        "payment-service/internal/kafka/group.go"
+      ]
+    }
+  ]
+}

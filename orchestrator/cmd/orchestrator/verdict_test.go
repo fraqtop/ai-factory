@@ -171,6 +171,16 @@ func TestBuildReviewerBrief(t *testing.T) {
 		"NOT run tests",
 		"file:line",
 		"APPROVE WITH NITS",
+		"Review checklist",
+		"potential bugs",
+		"design of the code and flexibility",
+		"public API design",
+		"error handling",
+		"nil handling",
+		"SOLID",
+		"DRY",
+		"layered architecture",
+		"Write the entire review in English",
 	} {
 		if !strings.Contains(brief, want) {
 			t.Errorf("reviewer brief must mention %q", want)

@@ -1,0 +1,91 @@
+{
+  "name": "store-titles",
+  "repo": "store",
+  "tasks": [
+    {
+      "id": "issue-1-title",
+      "query": "[P1] OffsetTracker может закоммитить оффсет дальше необработанной записи — потеря событий (все 3 сервиса)",
+      "expected_files": [
+        "notification-service/internal/consumer/consumer.go",
+        "order-service/internal/consumer/consumer.go",
+        "payment-service/internal/consumer/consumer.go"
+      ]
+    },
+    {
+      "id": "issue-2-title",
+      "query": "[P2] notification: Transact не передаёт ctx в Begin — зависание при исчерпании пула",
+      "expected_files": [
+        "notification-service/internal/repository/notification_repository.go"
+      ]
+    },
+    {
+      "id": "issue-3-title",
+      "query": "[P2] notification: миграции без таймаута — зависание старта при недоступной БД",
+      "expected_files": [
+        "notification-service/internal/db/db.go"
+      ]
+    },
+    {
+      "id": "issue-4-title",
+      "query": "[P2] List: лимит не ограничен сверху — вектор исчерпания ресурсов (все 3 сервиса)",
+      "expected_files": [
+        "notification-service/internal/transport/grpc/grpc.go",
+        "order-service/internal/transport/grpc/grpc.go",
+        "payment-service/internal/transport/grpc/grpc.go"
+      ]
+    },
+    {
+      "id": "issue-5-title",
+      "query": "[P2] Rebalance-колбэки не сериализованы с обработкой и коммитом — ложная гарантия в комментарии (все 3 сервиса)",
+      "expected_files": [
+        "notification-service/internal/kafka/group.go",
+        "notification-service/internal/consumer/consumer.go",
+        "order-service/internal/kafka/group.go",
+        "order-service/internal/consumer/consumer.go",
+        "payment-service/internal/kafka/group.go",
+        "payment-service/internal/consumer/consumer.go"
+      ]
+    },
+    {
+      "id": "issue-6-title",
+      "query": "[P2] Startup Ping/NewWithConfig без таймаута — зависание старта при неотвечающей БД (все 3 сервиса)",
+      "expected_files": [
+        "notification-service/internal/db/db.go",
+        "order-service/internal/db/db.go",
+        "payment-service/internal/db/db.go"
+      ]
+    },
+    {
+      "id": "issue-7-title",
+      "query": "[P3] parseCursor не валидирует id-часть курсора — Internal вместо InvalidArgument (все 3 сервиса)",
+      "expected_files": [
+        "notification-service/internal/repository/notification_repository.go",
+        "order-service/internal/repository/order_repository.go",
+        "payment-service/internal/repository/payment_repository.go"
+      ]
+    },
+    {
+      "id": "issue-19-title",
+      "query": "fix(e2e): use valid UUIDv4 for customer_id (and product_id if needed) in E2E scenarios",
+      "expected_files": [
+        "cmd/e2e/main.go"
+      ]
+    },
+    {
+      "id": "issue-22-title",
+      "query": "Падение ci на этапе e2e",
+      "expected_files": [
+        "payment-service/internal/repository/payment_repository.go"
+      ]
+    },
+    {
+      "id": "issue-26-title",
+      "query": "Оптимизация ci",
+      "expected_files": [
+        "notification-service/internal/kafka/group.go",
+        "order-service/internal/kafka/group.go",
+        "payment-service/internal/kafka/group.go"
+      ]
+    }
+  ]
+}

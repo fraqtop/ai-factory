@@ -2171,7 +2171,7 @@ func buildScoutBrief(index int64, title, body, repo string) string {
 You are the context scout. Before the architect designs the solution, gather verified context for the %s repository.
 Use the code-search MCP tool (search_codebase) to locate the relevant code, then open the files you find and verify them: modules, symbols, types, call sites, configs, tests and conventions.
 
-Return a compact context brief in English:
+All agents communicate with each other only in English. Return a compact context brief in English (never switch to Russian or another language even if the task text is in another language):
 - relevant files and symbols with file:line references;
 - call chains and data flow of the affected parts;
 - existing patterns and conventions the change must follow;
@@ -2194,7 +2194,7 @@ Context brief from the scout:
 %s
 
 Use the code-search MCP tool (search_codebase) to verify the scout context and find anything missing in the %s repository.
-Produce a design and a step-by-step implementation plan for this task. Write your response in English.
+Produce a design and a step-by-step implementation plan for this task. Write your response in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 
 Response budget:
 - target 300-600 words; hard maximum 1000 words;
@@ -2219,7 +2219,7 @@ func buildCoderBrief(index int64, title, body, designPlan, feedback string) stri
 Implementation plan (architect):
 %s
 
-First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English.
+First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
 
 ⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`, index, title, body, plan)
@@ -2234,19 +2234,21 @@ func buildReviewerBrief(index int64) string {
 
 You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests, linters or any command that executes the project. You may use read-only git commands (git diff, git show, git log) to understand the change.
 
-Look for potential problems:
-- correctness bugs, logic errors and misunderstood requirements;
-- unhandled edge cases: nil/null/empty values, boundaries, error paths;
-- concurrency issues: races, deadlocks, unsafe shared state;
-- resource leaks and missing cleanup;
-- security problems: input validation, authz, secrets, injection;
-- regressions in existing behavior and broken call sites;
-- missing or stale tests for the new behavior;
-- violations of the surrounding code's conventions and patterns.
+Review checklist — inspect both potential bugs and code design/architecture:
+- potential bugs and correctness: logic errors, misunderstood requirements, edge cases, boundaries, concurrency, resource leaks, security, regressions, broken call sites, missing or stale tests;
+- error handling: errors checked, propagated and wrapped with context, no swallowed or silent failures, cleanup on failure paths, actionable error messages;
+- nil handling: nil pointers/maps/slices/interfaces/channels, zero values, optional values, no nil-panic paths;
+- design of the code and flexibility: clear responsibilities, low unnecessary coupling, easy to change and configure, no hard-coded assumptions or speculative abstraction;
+- public API design: minimal stable contracts, consistent naming, backward compatibility, sensible defaults, no leaked internals;
+- SOLID: single responsibility, open/closed where it matters, Liskov-safe implementations, small focused interfaces, dependency inversion where appropriate;
+- DRY: no duplicated logic or copy-paste drift;
+- layered architecture: clear layer boundaries and dependency direction (transport/handlers, domain/services, storage/infrastructure, config); business logic must not leak into transport, UI or SQL, and lower layers must not depend on upper layers;
+- surrounding conventions, naming, structure and maintainability.
 
-Ground every finding in code you actually read and cite file:line. Report findings severity-ordered with a concrete suggested fix; separate blocking defects from nits.
+Ground every finding in code you actually read and cite file:line. Report findings severity-ordered with a concrete suggested fix; separate blocking defects from nits. Design and architecture problems are valid findings, not only runtime bugs.
 
-Respond in English. Give the verdict as one of: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index)
+Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language. Keep code, paths, identifiers and quoted output verbatim.
+Give the verdict as one of: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index)
 }
 
 func buildPRBody(title, body, designPlan, coderReport, reviewerOutput string) string {

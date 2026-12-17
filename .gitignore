@@ -20,6 +20,7 @@ bin/
 orchestrator/orchestrator
 orchestrator/indexer
 orchestrator/mcp-search
+orchestrator/eval-search
 
 # === Python ===
 __pycache__/

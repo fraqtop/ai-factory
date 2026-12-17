@@ -1,0 +1,167 @@
+# ai-factory
+
+AI Software Factory — автономный пайплайн разработки: задача в Gitea с меткой `ai-ready`
+запускает оркестратор, который гоняет агенты opencode (scout → architect → coder → reviewer),
+пушит ветку, ждёт CI и создаёт Pull Request с запросом ревью у человека.
+
+## Архитектура (кратко)
+
+| Компонент | Роль |
+|---|---|
+| Gitea (контейнер) | репозитории, задачи (issues), метки, webhook-события |
+| act_runner (контейнер) | CI: выполняет `.gitea/workflows` в целевых репозиториях |
+| orchestrator (Go, systemd user-юнит) | слушает webhook `:8090`, управляет пайплайном агентов |
+| opencode + агенты | headless-запуски ролей `scout/architect/coder/reviewer/fallback` |
+| PostgreSQL + pgvector (контейнер) | хранение эмбеддингов кода (`code_chunks`) |
+| Ollama + bge-m3 (на хосте) | эмбеддинги: `indexer` индексирует код, `mcp-search` ищет по нему |
+| Prometheus / Grafana (контейнеры) | метрики оркестратора (`:8090/metrics`) |
+
+## Требования
+
+- Ubuntu 22.04+ (чистая установка), пользователь с `sudo` (не root).
+- Интернет; ~2 ГБ RAM и несколько ГБ диска (образы контейнеров + модель bge-m3 ~1.2 ГБ).
+- Репозиторий ai-factory склонирован на машину.
+
+## Быстрый старт
+
+```bash
+cd ai-factory
+./deploy.sh
+```
+
+Скрипт идемпотентен: повторный запуск не ломает существующую установку
+(существующие `.env`, `orchestrator.env`, `opencode.json` не перезаписываются).
+
+Переопределение настроек через переменные окружения:
+
+| Переменная | По умолчанию | Назначение |
+|---|---|---|
+| `HOST_IP` | авто-детект | IP хоста для Gitea/runner/prometheus/оркестратора |
+| `GO_VERSION` | `1.27.3` | версия Go из `orchestrator/go.mod` |
+| `OLLAMA_MODEL` | `bge-m3` | модель эмбеддингов (1024 измерения) |
+| `HUMAN_REVIEWER` | `$USER` | логин человека-ревьюера в Gitea |
+| `GF_SECURITY_ADMIN_PASSWORD` | генерируется | пароль Grafana |
+| `GITEA_WEBHOOK_SECRET` | генерируется | secret webhook-подписи HMAC |
+
+## Что делает deploy.sh
+
+1. Базовые пакеты (`git`, `curl`, `openssl` и пр.).
+2. Docker + compose plugin, автозапуск, пользователь в группе `docker`.
+3. Ollama (systemd-сервис) + скачивание `bge-m3`.
+4. Go ≥ 1.27.3 (тарбол с go.dev, если своей нет).
+5. opencode → `~/.opencode/bin/opencode`.
+6. Сборка бинарников `orchestrator`, `indexer`, `mcp-search`, `eval-search` → `bin/`.
+7. `.env` из шаблона: пароль Postgres фиксированный (см. «Замечания»), пароль Grafana — случайный.
+8. Подстановка IP хоста в `docker-compose.yml` (runner) и `prometheus.yml`.
+9. `orchestrator.env`: пути, URL, сгенерированный webhook-secret; `GITEA_TOKEN` — заглушка.
+10. `docker compose up -d` postgres/gitea/prometheus/grafana (runner — только если уже есть токен).
+11. Создаёт схему БД: расширение `pgvector` и таблицу `code_chunks` с HNSW-индексом
+    (идемпотентно; в репозитории DDL нет, indexer/mcp-search ожидают готовую таблицу).
+12. systemd user-юнит `ai-orchestrator.service` + `loginctl enable-linger` + запуск.
+13. Минимальный `~/.config/opencode/opencode.json` с MCP-сервером `code-search`.
+14. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
+
+## Ручные шаги после деплоя
+
+Это единственные шаги, которые нельзя автоматизировать (требуют UI/внешних данных).
+
+### 1. Мастер-настройка Gitea
+
+Открыть `http://<HOST_IP>:3000/install`, оставить настройки SQLite по умолчанию,
+создать учётную запись администратора. Запомнить логин — он понадобится для токенов.
+
+### 2. Токен регистрации runner
+
+1. Gitea → **Site Administration → Actions → Runners → Create Registration Token**.
+2. Вписать токен в `.env`: `GITEA_RUNNER_REGISTRATION_TOKEN=<токен>`.
+3. Поднять runner: `sudo docker compose up -d runner`.
+4. Проверить: в списке Runners появился `node3-ubuntu-runner` (online).
+
+### 3. API-токен оркестратора (GITEA_TOKEN)
+
+1. Gitea (под админом) → **Settings → Applications → Generate New Token**.
+2. Scopes: `repo`, `issue`, `write:repository`, `write:issue`.
+3. Вписать в `orchestrator.env`: `GITEA_TOKEN=<токен>`.
+4. Перезапустить: `systemctl --user restart ai-orchestrator`.
+
+### 4. Webhook в целевых репозиториях
+
+Для каждого репозитория, который будет проходить через пайплайн:
+**Settings → Hooks → Add Webhook → Gitea**:
+
+- Target URL: `http://<HOST_IP>:8090/webhook/gitea`
+- Secret: значение `GITEA_WEBHOOK_SECRET` из `orchestrator.env`
+- События: **Issues**, **Pull Requests**, **Push** (push нужен для переиндексации `main`).
+
+Метки (`ai-ready`, `ai-simple`, `ai-in-progress`, `ai-paused`, `ready-for-human`)
+оркестратор создаёт сам — вручную ничего заводить не нужно.
+
+### 5. LLM-провайдер и агенты opencode
+
+Оркестратор вызывает `opencode run --agent <роль>`, поэтому нужны:
+
+1. **Провайдер модели** в `~/.config/opencode/opencode.json` — любой
+   OpenAI-совместимый endpoint (внешний сервер, llama.cpp и т.п.). Скрипт создаёт
+   только минимальный конфиг с MCP `code-search`; секцию `providers`/`agents`
+   добавьте по образцу рабочего стенда.
+2. **Файлы агентов** `~/.config/opencode/agents/{scout,architect,coder,reviewer,fallback}.md`
+   (`mode: subagent`, ссылка на модель провайдера). Скопируйте с рабочего стенда —
+   в репозитории их нет.
+
+Без этого шага пайплайн не запустится (агенты не найдутся / модель недоступна),
+но сам оркестратор и Gitea будут работать.
+
+### 6. CI (опционально)
+
+Для репозиториев с `.gitea/workflows/*.yml` runner выполнит пайплайн CI, и оркестратор
+дождётся статуса перед созданием PR. Без workflow пайплайн тоже работает —
+оркестратор трактует отсутствие CI как `none` и идёт дальше.
+
+## Порты
+
+| Порт | Сервис |
+|---|---|
+| 3000 | Gitea (HTTP) |
+| 2222 | Gitea (SSH) |
+| 3001 | Grafana |
+| 5432 | PostgreSQL |
+| 8090 | orchestrator (`/health`, `/webhook/gitea`, `/metrics`) |
+| 9090 | Prometheus |
+| 11434 | Ollama (только localhost) |
+
+## Диагностика
+
+```bash
+systemctl --user status ai-orchestrator
+journalctl --user -u ai-orchestrator -f      # логи оркестратора
+sudo docker compose ps && sudo docker compose logs -f gitea
+curl http://127.0.0.1:8090/health            # -> ok
+curl http://127.0.0.1:11434/api/version      # Ollama жив
+```
+
+Типичные проблемы:
+
+- **Webhook не приходит** — проверьте secret и что `GITEA_WEBHOOK_SECRET` в
+  `orchestrator.env` совпадает с webhook-секретом в Gitea; оркестратор отбрасывает
+  запросы без валидной HMAC-подписи.
+- **`opencode <роль>: ...` в логах** — не настроен провайдер/агенты (шаг 5).
+- **indexer падает на подключении к БД** — пароль Postgres должен быть
+  `factory_secret_password` (см. ниже).
+
+## Замечания
+
+- **Сгенерированные секреты** лежат в `.env` (пароль Grafana `GF_SECURITY_ADMIN_PASSWORD`,
+  токен runner) и `orchestrator.env` (`GITEA_WEBHOOK_SECRET`, `GITEA_TOKEN`). Файлы
+  создаются с правами `600` и в git не попадают.
+- **Пароль PostgreSQL фиксирован** (`factory_secret_password`): дефолты `indexer` и
+  `mcp-search` зашиты в коде, оркестратор не передаёт `--database-url`. Смена пароля
+  требует правки дефолтов в `orchestrator/cmd/indexer/main.go` и
+  `orchestrator/internal/codesearch/codesearch.go`.
+- **IP хоста** подставляется в `docker-compose.yml` (runner, `ALLOWED_HOST_LIST`) и
+  `prometheus.yml` при деплое. `ALLOWED_HOST_LIST` перезаписывается списком
+  `172.17.0.0/16,192.168.0.0/16,<HOST_IP>/32` — без этого Gitea 1.28+ блокирует
+  webhook на LAN-адреса вида `10.x`. Если IP машины изменится — перезапустите
+  `./deploy.sh` (замены идемпотентны) или поправьте файлы вручную.
+- Данные контейнеров лежат в `pgdata/`, `gitea-data/`, `grafana-data/`, `prom-data/`,
+  `runner-data/` (в git не попадают). Для полного сброса: `sudo docker compose down -v`
+  и удалить эти каталоги.
