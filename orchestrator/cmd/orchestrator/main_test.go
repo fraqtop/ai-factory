@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -575,5 +576,135 @@ func TestAgentANSIColor(t *testing.T) {
 		if got := agentANSIColor(tc.role); got != tc.want {
 			t.Errorf("agentANSIColor(%q) = %d, want %d", tc.role, got, tc.want)
 		}
+	}
+}
+
+// runTestGit runs a git command in dir with an isolated author identity and
+// fails the test on error.
+func runTestGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	full := append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// TestCollectReviewDiff asserts the diff collection: origin/main when present,
+// fallback to main...HEAD in isolated workspaces, and "" outside a repo.
+func TestCollectReviewDiff(t *testing.T) {
+	ws := t.TempDir()
+	runTestGit(t, ws, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("line1\n"), 0o644); err != nil {
+		t.Fatalf("write base file: %v", err)
+	}
+	runTestGit(t, ws, "add", ".")
+	runTestGit(t, ws, "commit", "-m", "base")
+	runTestGit(t, ws, "checkout", "-b", "feature")
+
+	// No origin/main configured: the fallback to main...HEAD must kick in.
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatalf("write change: %v", err)
+	}
+	runTestGit(t, ws, "commit", "-am", "change")
+
+	got := collectReviewDiff(t.Context(), "", ws)
+	for _, want := range []string{"Diff stat:", "Full diff:", "+line2"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("fallback diff must contain %q, got: %q", want, got)
+		}
+	}
+
+	// With origin/main pointing at the base commit, the diff is taken against it.
+	runTestGit(t, ws, "update-ref", "refs/remotes/origin/main", "HEAD~1")
+	got = collectReviewDiff(t.Context(), "", ws)
+	if !strings.Contains(got, "+line2") {
+		t.Errorf("origin/main diff must contain the change, got: %q", got)
+	}
+
+	// Outside a git repository both refs fail: empty string, no panic.
+	if got := collectReviewDiff(t.Context(), "", t.TempDir()); got != "" {
+		t.Errorf("non-repo dir must yield an empty diff, got: %q", got)
+	}
+}
+
+// TestCollectReviewDiffTruncation asserts the 12000-rune cap and the
+// truncation note appended to oversized diffs.
+func TestCollectReviewDiffTruncation(t *testing.T) {
+	ws := t.TempDir()
+	runTestGit(t, ws, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "base.txt"), []byte("x\n"), 0o644); err != nil {
+		t.Fatalf("write base file: %v", err)
+	}
+	runTestGit(t, ws, "add", ".")
+	runTestGit(t, ws, "commit", "-m", "base")
+	runTestGit(t, ws, "checkout", "-b", "feature")
+
+	var sb strings.Builder
+	for i := range 20000 {
+		fmt.Fprintf(&sb, "line %d\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "big.txt"), []byte(sb.String()), 0o644); err != nil {
+		t.Fatalf("write big file: %v", err)
+	}
+	runTestGit(t, ws, "add", ".")
+	runTestGit(t, ws, "commit", "-m", "big")
+
+	got := collectReviewDiff(t.Context(), "", ws)
+	const note = "\n... (diff truncated; use read/git show for remaining files)"
+	if !strings.HasSuffix(got, note) {
+		t.Error("oversized diff must end with the truncation note")
+	}
+	if n := len([]rune(strings.TrimSuffix(got, note))); n != 12000 {
+		t.Errorf("truncated diff has %d runes before the note, want 12000", n)
+	}
+}
+
+// TestBuildReviewerBriefChecklist asserts the brief embeds the issue context,
+// the pre-collected diff and the full bugs + cleanliness/architecture checklist.
+func TestBuildReviewerBriefChecklist(t *testing.T) {
+	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "Diff stat:\n csv.go | 3 +++\n", 1)
+	for _, want := range []string{
+		"Issue #7: Add export",
+		"Export CSV bodies.",
+		"Changes to review (git diff):",
+		"csv.go | 3 +++",
+		"Bugs & correctness",
+		"Code cleanliness & architecture",
+		"SRP",
+		"DRY",
+		"layered architecture",
+		"file:line",
+		"300-500 words",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("reviewer brief must mention %q", want)
+		}
+	}
+}
+
+// TestBuildReviewerBriefIterationFocus asserts that iteration > 1 adds the
+// re-review focus (verify fixes, no new bugs/workarounds, no endless nits).
+func TestBuildReviewerBriefIterationFocus(t *testing.T) {
+	first := buildReviewerBrief(1, "T", "B", "diff", 1)
+	if strings.Contains(first, "previous iteration") {
+		t.Error("iteration 1 must not mention the previous iteration")
+	}
+	second := buildReviewerBrief(2, "T", "B", "diff", 2)
+	for _, want := range []string{"Iteration 2", "previous iteration's findings", "nits"} {
+		if !strings.Contains(second, want) {
+			t.Errorf("iteration > 1 brief must mention %q", want)
+		}
+	}
+}
+
+// TestBuildReviewerBriefEmptyDiff asserts the fallback note when no diff could
+// be collected (e.g. git refs unavailable).
+func TestBuildReviewerBriefEmptyDiff(t *testing.T) {
+	brief := buildReviewerBrief(3, "T", "B", "   ", 1)
+	if !strings.Contains(brief, "No pre-collected diff is available") {
+		t.Error("empty diffContext must produce the fallback note")
 	}
 }

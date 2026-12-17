@@ -1176,8 +1176,10 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			commentIssue(client, owner, repo, index, fmt.Sprintf("✅ CI прошёл. Запускаю ревьюера (итерация %d).", iteration))
 		}
 
-		// Reviewer.
-		revBrief := buildReviewerBrief(index)
+		// Reviewer: hand it the issue context and a pre-collected diff so it can
+		// judge immediately instead of exploring the repository itself.
+		diffCtx := collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
+		revBrief := buildReviewerBrief(index, title, body, diffCtx, iteration)
 		start = time.Now()
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
 			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief)
@@ -2654,26 +2656,64 @@ Do not leave build artifacts in the working tree (the repository binary, *.test 
 	return b
 }
 
-func buildReviewerBrief(index int64) string {
-	return fmt.Sprintf(`Review the changes: run git diff main...HEAD and read the affected files and their call sites. The task is Issue #%d.
+// collectReviewDiff gathers the branch diff (stat + full patch) against
+// origin/main so the reviewer receives ready-made context in its brief instead
+// of exploring the repository with git itself. It falls back to main...HEAD when
+// origin/main is not available (e.g. isolated test workspaces) and returns ""
+// when neither ref resolves. The combined output is capped at 12000 runes to
+// keep the brief small and the stage fast.
+func collectReviewDiff(ctx context.Context, token, ws string) string {
+	ref := "origin/main...HEAD"
+	stat, err := runGit(ctx, token, ws, "diff", "--stat", ref)
+	if err != nil {
+		ref = "main...HEAD"
+		stat, err = runGit(ctx, token, ws, "diff", "--stat", ref)
+		if err != nil {
+			return ""
+		}
+	}
+	diff, err := runGit(ctx, token, ws, "diff", ref)
+	if err != nil {
+		return ""
+	}
+	combined := "Diff stat:\n" + stat + "\n\nFull diff:\n" + diff
+	const truncNote = "\n... (diff truncated; use read/git show for remaining files)"
+	if r := []rune(combined); len(r) > 12000 {
+		combined = string(r[:12000]) + truncNote
+	}
+	return combined
+}
 
-You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests, linters or any command that executes the project. You may use read-only git commands (git diff, git show, git log) to understand the change.
+// buildReviewerBrief assembles the reviewer prompt. The issue title/body and a
+// pre-collected git diff are embedded so the reviewer can start judging right
+// away instead of searching the whole repository; the checklist and the output
+// budget are deliberately narrow to keep the stage fast.
+func buildReviewerBrief(index int64, title, body, diffContext string, iteration int) string {
+	diffBlock := strings.TrimSpace(diffContext)
+	if diffBlock == "" {
+		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
+	}
+	b := fmt.Sprintf(`Review the changes for Issue #%d: %s
 
-Review checklist — inspect both potential bugs and code design/architecture:
-- potential bugs and correctness: logic errors, misunderstood requirements, edge cases, boundaries, concurrency, resource leaks, security, regressions, broken call sites, missing or stale tests;
-- error handling: errors checked, propagated and wrapped with context, no swallowed or silent failures, cleanup on failure paths, actionable error messages;
-- nil handling: nil pointers/maps/slices/interfaces/channels, zero values, optional values, no nil-panic paths;
-- design of the code and flexibility: clear responsibilities, low unnecessary coupling, easy to change and configure, no hard-coded assumptions or speculative abstraction;
-- public API design: minimal stable contracts, consistent naming, backward compatibility, sensible defaults, no leaked internals;
-- SOLID: single responsibility, open/closed where it matters, Liskov-safe implementations, small focused interfaces, dependency inversion where appropriate;
-- DRY: no duplicated logic or copy-paste drift;
-- layered architecture: clear layer boundaries and dependency direction (transport/handlers, domain/services, storage/infrastructure, config); business logic must not leak into transport, UI or SQL, and lower layers must not depend on upper layers;
-- surrounding conventions, naming, structure and maintainability.
+%s
 
-Ground every finding in code you actually read and cite file:line. Report findings severity-ordered with a concrete suggested fix; separate blocking defects from nits. Design and architecture problems are valid findings, not only runtime bugs.
+Changes to review (git diff):
+%s
+
+You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests or linters. Use read-only read / search_codebase sparingly — at most 3-4 calls — only to check the direct call sites of changed functions and layer boundaries; do not walk the whole repository.
+
+Review checklist — keep strict control over both defects and code quality:
+- Bugs & correctness: logic errors, misunderstood requirements, edge cases and boundaries, nil handling (pointers/maps/slices/interfaces/channels), error propagation and wrapping, concurrency races, resource leaks, security, broken call sites, missing or stale tests.
+- Code cleanliness & architecture: clear responsibilities (SRP), DRY (no duplicated logic), low coupling, clean public APIs, layered architecture boundaries (business logic must not leak into transport, handlers, CLI or raw SQL), idiomatic Go naming and conventions.
+
+Write concisely and to the point — aim for 300-500 words — with exact file:line references and a concrete suggested fix for every finding; do not restate the diff. Separate blocking defects from nits.
 
 Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language. Keep code, paths, identifiers and quoted output verbatim.
-Give the verdict as one of: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index)
+End strictly with one verdict: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index, title, body, diffBlock)
+	if iteration > 1 {
+		b += fmt.Sprintf("\n\nIteration %d: verify that the previous iteration's findings are fixed without new bugs or architectural workarounds; do not open an endless loop of minor nits when the code is clean and meets the criteria.\n", iteration)
+	}
+	return b
 }
 
 // buildPRBody assembles the pull request description. The leading "Closes #N"

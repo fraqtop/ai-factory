@@ -163,23 +163,19 @@ func TestFormatCoderReportComment(t *testing.T) {
 }
 
 func TestBuildReviewerBrief(t *testing.T) {
-	brief := buildReviewerBrief(9)
+	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "Diff stat:\n main.go | 2 +-\n", 1)
 	for _, want := range []string{
-		"Issue #9",
-		"git diff main...HEAD",
+		"Issue #9: Fix the parser",
+		"The parser panics on empty input.",
+		"Changes to review (git diff):",
+		"main.go | 2 +-",
 		"CI runner",
-		"NOT run tests",
+		"Do NOT run tests",
 		"file:line",
 		"APPROVE WITH NITS",
-		"Review checklist",
-		"potential bugs",
-		"design of the code and flexibility",
-		"public API design",
-		"error handling",
-		"nil handling",
-		"SOLID",
-		"DRY",
-		"layered architecture",
+		"REQUEST CHANGES",
+		"search_codebase",
+		"300-500 words",
 		"Write the entire review in English",
 	} {
 		if !strings.Contains(brief, want) {
@@ -188,6 +184,9 @@ func TestBuildReviewerBrief(t *testing.T) {
 	}
 	if strings.Contains(brief, "go test ./...") {
 		t.Error("reviewer must not be instructed to run tests")
+	}
+	if strings.Contains(brief, "Iteration 1") {
+		t.Error("first iteration must not carry the re-review focus note")
 	}
 }
 
@@ -273,7 +272,7 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo"),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context"),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback"),
-		"reviewer":  buildReviewerBrief(1),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "diff context", 1),
 	}
 	for name, brief := range briefs {
 		if strings.ContainsFunc(brief, func(r rune) bool { return unicode.Is(unicode.Cyrillic, r) }) {
