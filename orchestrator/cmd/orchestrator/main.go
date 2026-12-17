@@ -2116,6 +2116,94 @@ func (o *orchestrator) agentStageFailure(stage string, err error) string {
 	}
 }
 
+// linePrefixWriter mirrors a child process's output to an io.Writer line by
+// line, tagging every complete line with prefix. It buffers only the current
+// partial line, so memory stays bounded no matter how much the child prints.
+// Writes to dst are best-effort: failures are logged and swallowed so they
+// never abort the child's output stream — io.MultiWriter would otherwise stop
+// copying on the first error and the sibling buffer would lose data.
+type linePrefixWriter struct {
+	mu     sync.Mutex
+	dst    io.Writer
+	prefix string
+	color  int // ANSI SGR color wrapping each emitted line; 0 = plain
+	buf    bytes.Buffer
+}
+
+func newLinePrefixWriter(dst io.Writer, prefix string, color int) *linePrefixWriter {
+	return &linePrefixWriter{dst: dst, prefix: prefix, color: color}
+}
+
+// Write accumulates p and emits every complete line (including its "\n") to dst
+// with the prefix prepended. It always returns len(p), nil.
+func (w *linePrefixWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	for {
+		idx := bytes.IndexByte(w.buf.Bytes(), '\n')
+		if idx < 0 {
+			break
+		}
+		w.writeLine(w.buf.Next(idx + 1))
+	}
+	return len(p), nil
+}
+
+// Flush emits the remaining partial line (the tail without a trailing "\n") as
+// prefix + remainder + "\n". It is a no-op when nothing is buffered.
+func (w *linePrefixWriter) Flush() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf.Len() == 0 {
+		return nil
+	}
+	line := make([]byte, 0, w.buf.Len()+1)
+	line = append(line, w.buf.Bytes()...)
+	line = append(line, '\n')
+	w.buf.Reset()
+	return w.writeLine(line)
+}
+
+// writeLine writes prefix+line to dst, wrapped in the ANSI SGR color when set,
+// logging (not propagating) write errors. The caller must hold w.mu.
+func (w *linePrefixWriter) writeLine(line []byte) error {
+	out := make([]byte, 0, len(w.prefix)+len(line)+12)
+	if w.color != 0 {
+		out = append(out, fmt.Sprintf("\x1b[%dm", w.color)...)
+	}
+	out = append(out, w.prefix...)
+	out = append(out, line...)
+	if w.color != 0 {
+		out = append(out, "\x1b[0m"...)
+	}
+	if _, err := w.dst.Write(out); err != nil {
+		slog.Warn("linePrefixWriter: destination write failed", "error", err)
+		return err
+	}
+	return nil
+}
+
+// agentANSIColor maps a pipeline role to an ANSI SGR color so journalctl shows
+// each agent's stream in its own color. The coder escalation ladder shares one
+// color (same stage); unknown roles get white.
+func agentANSIColor(role string) int {
+	switch role {
+	case defaultScoutAgent:
+		return 96 // bright cyan
+	case defaultArchitectAgent:
+		return 93 // bright yellow
+	case defaultCoderAgent, coderAgentMid, coderAgentHeavy:
+		return 92 // bright green
+	case defaultReviewerAgent:
+		return 95 // bright magenta
+	case defaultFallbackAgent:
+		return 94 // bright blue
+	default:
+		return 37 // white
+	}
+}
+
 func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout time.Duration) (string, error) {
 	parentDeadline, hasParentDeadline := ctx.Deadline()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -2130,9 +2218,18 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout tim
 	cmd.Dir = dir
 	cmd.Env = opencodeEnv()
 	var out, errOut bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errOut
-	if err := cmd.Run(); err != nil {
+	// Mirror the agent's output to stderr line by line so journalctl shows live
+	// progress; the buffers keep the clean text for verdict/report parsing.
+	outPrefix := newLinePrefixWriter(os.Stderr, fmt.Sprintf("[agent:%s:out] ", agent), agentANSIColor(agent))
+	errPrefix := newLinePrefixWriter(os.Stderr, fmt.Sprintf("[agent:%s:err] ", agent), agentANSIColor(agent))
+	cmd.Stdout = io.MultiWriter(&out, outPrefix)
+	cmd.Stderr = io.MultiWriter(&errOut, errPrefix)
+	err := cmd.Run()
+	// Flush any trailing partial line so the last output without a newline still
+	// reaches the log.
+	_ = outPrefix.Flush()
+	_ = errPrefix.Flush()
+	if err != nil {
 		// Surface context.Canceled when the kill came from cancellation (a human
 		// paused the task via ai-paused) instead of exec's "signal: killed". A
 		// deadline that fired on our own budget is labeled errAgentTimeout so
@@ -2150,7 +2247,7 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout tim
 
 // opencodeArgs builds the headless invocation for a pipeline role.
 func opencodeArgs(agent, brief string) []string {
-	return []string{"run", "--standalone", "--auto", "--agent", agent, brief}
+	return []string{"run", "--standalone", "--auto", "--print-logs", "--log-level", "info", "--agent", agent, brief}
 }
 
 // opencodeEnv returns the environment for headless role runs. Project config

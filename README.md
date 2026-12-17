@@ -58,8 +58,9 @@ cd ai-factory
 11. Создаёт схему БД: расширение `pgvector` и таблицу `code_chunks` с HNSW-индексом
     (идемпотентно; в репозитории DDL нет, indexer/mcp-search ожидают готовую таблицу).
 12. systemd user-юнит `ai-orchestrator.service` + `loginctl enable-linger` + запуск.
-13. Минимальный `~/.config/opencode/opencode.json` с MCP-сервером `code-search`.
-14. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
+13. Shell-команды `ailogs`, `aires-orc`, `aires-mcp`, `aires-ind`, `aires-all` — идемпотентно добавляет `source <repo>/ai-factory.sh` в `~/.bashrc`.
+14. Минимальный `~/.config/opencode/opencode.json` с MCP-сервером `code-search`.
+15. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
 
 ## Ручные шаги после деплоя
 
@@ -128,6 +129,19 @@ cd ai-factory
 | 8090 | orchestrator (`/health`, `/webhook/gitea`, `/metrics`) |
 | 9090 | Prometheus |
 | 11434 | Ollama (только localhost) |
+
+## Shell-команды
+
+`deploy.sh` идемпотентно добавляет `source <repo>/ai-factory.sh` в `~/.bashrc`, поэтому
+в любом новом терминале доступны команды (в уже открытом — `source ~/.bashrc`):
+
+| Команда | Действие |
+|---|---|
+| `ailogs` | живой журнал оркестратора; вывод агентов строками `[agent:<роль>:out]` / `[agent:<роль>:err]` (аргументы уходят в journalctl, напр. `ailogs -n 200`) |
+| `aires-orc` | перезапуск `ai-orchestrator.service` (штатно дожидается текущих задач) |
+| `aires-mcp` | убить `mcp-search`; opencode поднимет его заново при следующем MCP-вызове |
+| `aires-ind` | убить запущенный `indexer` (он одноразовый, запускается оркестратором на задачу) |
+| `aires-all` | все три подряд |
 
 ## Диагностика
 

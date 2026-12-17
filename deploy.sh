@@ -299,7 +299,16 @@ fi
 # Linger: юнит поднимется при загрузке без входа в сессию.
 sudo loginctl enable-linger "$USER" || warn "Не удалось включить linger — юнит будет стартовать только после входа в сессию."
 
-# --- 13. Минимальный opencode.json (только если отсутствует) ---------------------------------------
+# --- 13. Shell-команды ai* (идемпотентно в ~/.bashrc) ------------------------------------------
+log "shell-команды: ailogs, aires-orc, aires-mcp, aires-ind, aires-all"
+if ! grep -qF "${ROOT}/ai-factory.sh" "$HOME/.bashrc" 2>/dev/null; then
+  printf '\n# ai-factory commands (ailogs, aires-orc, aires-mcp, aires-ind, aires-all)\nsource %s/ai-factory.sh\n' "$ROOT" >> "$HOME/.bashrc"
+  echo "Команды добавлены в ~/.bashrc — в новом терминале доступны сразу (или: source ~/.bashrc)."
+else
+  echo "~/.bashrc уже подключает ai-factory.sh — не трогаю."
+fi
+
+# --- 14. Минимальный opencode.json (только если отсутствует) ---------------------------------------
 log "opencode config"
 OPENCODE_DIR="$HOME/.config/opencode"
 if [ -f "$OPENCODE_DIR/opencode.json" ]; then
@@ -324,7 +333,7 @@ EOF
   echo "LLM-провайдер и файлы агентов (~/.config/opencode/agents/) — ручные шаги, README шаг 5."
 fi
 
-# --- 14. Итог -------------------------------------------------------------------------------
+# --- 15. Итог -------------------------------------------------------------------------------
 log "Проверка оркестратора"
 for _ in $(seq 1 10); do
   curl -fsS "http://127.0.0.1:8090/health" >/dev/null 2>&1 && break
@@ -343,6 +352,8 @@ Gitea:      http://${HOST_IP}:3000   (мастер-настройка — README
 Grafana:    http://${HOST_IP}:3001
 Prometheus: http://${HOST_IP}:9090
 Оркестратор: http://${HOST_IP}:8090/health
+
+Команды в новом терминале: ailogs | aires-orc | aires-mcp | aires-ind | aires-all
 
 Далее вручную (подробно в README.md):
   1. Мастер Gitea: http://${HOST_IP}:3000/install — создайте админа.

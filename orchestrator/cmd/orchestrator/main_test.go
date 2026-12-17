@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -388,5 +389,191 @@ func TestClosedWebhookTriggersUnblock(t *testing.T) {
 			t.Fatal("closed webhook did not trigger unblockDependents within 5s")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestBuildPRBodyClosesIssue asserts the PR body leads with "Closes #N" so a
+// merge closes the linked issue and fires the issues "closed" webhook.
+func TestBuildPRBodyClosesIssue(t *testing.T) {
+	got := buildPRBody(42, "title", "body", "plan", "report", "review")
+	if !strings.HasPrefix(got, "Closes #42\n") {
+		t.Errorf("buildPRBody must start with %q, got prefix %q", "Closes #42\n", got[:min(len(got), 30)])
+	}
+	if !strings.Contains(got, "title") || !strings.Contains(got, "body") {
+		t.Errorf("buildPRBody must include title and body, got %q", got)
+	}
+}
+
+// errWriter always fails; used to assert destination errors never surface from
+// linePrefixWriter.Write.
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) { return 0, errors.New("boom") }
+
+// syncBuilder is a mutex-guarded strings.Builder so concurrent Write calls in
+// TestLinePrefixWriterConcurrent do not race on the collector itself.
+type syncBuilder struct {
+	mu sync.Mutex
+	sb strings.Builder
+}
+
+func (b *syncBuilder) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.Write(p)
+}
+
+func (b *syncBuilder) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sb.String()
+}
+
+// TestLinePrefixWriterLines asserts complete lines are emitted to dst with the
+// prefix, one per line.
+func TestLinePrefixWriterLines(t *testing.T) {
+	var dst strings.Builder
+	w := newLinePrefixWriter(&dst, "[a] ", 0)
+	n, err := w.Write([]byte("one\ntwo\n"))
+	if n != 8 || err != nil {
+		t.Fatalf("Write = (%d, %v), want (8, nil)", n, err)
+	}
+	if got, want := dst.String(), "[a] one\n[a] two\n"; got != want {
+		t.Errorf("dst = %q, want %q", got, want)
+	}
+}
+
+// TestLinePrefixWriterPartialLine asserts an incomplete line stays buffered
+// until its newline arrives, then is emitted as one prefixed line.
+func TestLinePrefixWriterPartialLine(t *testing.T) {
+	var dst strings.Builder
+	w := newLinePrefixWriter(&dst, "[a] ", 0)
+	if _, err := w.Write([]byte("hel")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if dst.String() != "" {
+		t.Errorf("partial line emitted early: %q", dst.String())
+	}
+	if _, err := w.Write([]byte("lo\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got, want := dst.String(), "[a] hello\n"; got != want {
+		t.Errorf("dst = %q, want %q", got, want)
+	}
+}
+
+// TestLinePrefixWriterFlush asserts Flush emits a trailing partial line with
+// the prefix and an appended newline, and is a no-op when nothing is buffered.
+func TestLinePrefixWriterFlush(t *testing.T) {
+	var dst strings.Builder
+	w := newLinePrefixWriter(&dst, "[a] ", 0)
+	if _, err := w.Write([]byte("tail")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	if got, want := dst.String(), "[a] tail\n"; got != want {
+		t.Errorf("dst = %q, want %q", got, want)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush after empty buffer: %v", err)
+	}
+	if got, want := dst.String(), "[a] tail\n"; got != want {
+		t.Errorf("dst after empty Flush = %q, want %q", got, want)
+	}
+}
+
+// TestLinePrefixWriterDstError asserts destination write errors are swallowed:
+// Write still reports len(p), nil so io.MultiWriter never aborts the child's
+// output stream and the sibling buffer keeps its data. Flush propagates the
+// error only when it actually has to write the buffered remainder.
+func TestLinePrefixWriterDstError(t *testing.T) {
+	w := newLinePrefixWriter(errWriter{}, "[a] ", 0)
+	n, err := w.Write([]byte("line\n"))
+	if n != 5 || err != nil {
+		t.Errorf("Write = (%d, %v), want (5, nil)", n, err)
+	}
+	if _, err := w.Write([]byte("tail")); err != nil {
+		t.Errorf("Write partial = %v, want nil", err)
+	}
+	if err := w.Flush(); err == nil {
+		t.Error("Flush should report the destination error")
+	}
+}
+
+// TestLinePrefixWriterConcurrent asserts concurrent writers do not race and no
+// line is lost or interleaved.
+func TestLinePrefixWriterConcurrent(t *testing.T) {
+	var dst syncBuilder
+	w := newLinePrefixWriter(&dst, "[a] ", 0)
+	const goroutines, lines = 8, 50
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < lines; j++ {
+				if _, err := w.Write([]byte("x\n")); err != nil {
+					t.Errorf("Write: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if err := w.Flush(); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	got := dst.String()
+	if n := strings.Count(got, "\n"); n != goroutines*lines {
+		t.Errorf("emitted %d lines, want %d", n, goroutines*lines)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(got, "\n"), "\n") {
+		if line != "[a] x" {
+			t.Fatalf("interleaved or corrupted line: %q", line)
+		}
+	}
+}
+
+// TestLinePrefixWriterColor asserts each emitted line is wrapped in the ANSI
+// SGR color with a trailing reset; color 0 leaves lines plain.
+func TestLinePrefixWriterColor(t *testing.T) {
+	var dst strings.Builder
+	w := newLinePrefixWriter(&dst, "[a] ", 92)
+	if _, err := w.Write([]byte("x\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got, want := dst.String(), "\x1b[92m[a] x\n\x1b[0m"; got != want {
+		t.Errorf("dst = %q, want %q", got, want)
+	}
+	var plain strings.Builder
+	p := newLinePrefixWriter(&plain, "[a] ", 0)
+	if _, err := p.Write([]byte("x\n")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if got, want := plain.String(), "[a] x\n"; got != want {
+		t.Errorf("plain dst = %q, want %q", got, want)
+	}
+}
+
+// TestAgentANSIColor asserts the role→color mapping and the white fallback for
+// unknown roles.
+func TestAgentANSIColor(t *testing.T) {
+	for _, tc := range []struct {
+		role string
+		want int
+	}{
+		{defaultScoutAgent, 96},
+		{defaultArchitectAgent, 93},
+		{defaultCoderAgent, 92},
+		{coderAgentMid, 92},
+		{coderAgentHeavy, 92},
+		{defaultReviewerAgent, 95},
+		{defaultFallbackAgent, 94},
+		{"weird-role", 37},
+	} {
+		if got := agentANSIColor(tc.role); got != tc.want {
+			t.Errorf("agentANSIColor(%q) = %d, want %d", tc.role, got, tc.want)
+		}
 	}
 }
