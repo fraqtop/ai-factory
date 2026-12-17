@@ -162,11 +162,15 @@ def main():
     html_url = issue.get("html_url", "")
 
     for dep in deps:
+        # Gitea resolves the dependency's repo from the form (IssueMeta):
+        # empty owner/repo fall into the cross-repo branch and fail with
+        # 404 "repository does not exist". Send them explicitly; older
+        # Gitea versions ignore the extra fields.
         api_request(
             "POST",
             "%s/issues/%s/dependencies" % (repo_api, number),
             token,
-            {"index": dep},
+            {"index": dep, "owner": args.owner, "repo": args.repo},
         )
 
     print("Created Issue #%s: %s" % (number, html_url))
