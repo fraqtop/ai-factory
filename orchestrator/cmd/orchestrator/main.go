@@ -574,7 +574,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	index := int64(payload.Issue.Number)
 	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
 
-	hasReady, hasInProgress, hasSimple, hasPaused := false, false, false, false
+	hasReady, hasInProgress, hasSimple, hasPaused, hasBlocked := false, false, false, false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -585,6 +585,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasSimple = true
 		case labelAIPaused:
 			hasPaused = true
+		case labelAIBlocked:
+			hasBlocked = true
 		}
 	}
 
@@ -598,6 +600,18 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		if o.abortTask(key) {
 			slog.Info("task paused via webhook", "key", key)
 		}
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	// Blocked issues wait for their dependencies: the dependency gate in
+	// processIssue keeps the issue's original trigger label on it alongside
+	// ai-blocked, so the label_updated webhook fired by that re-add must not
+	// re-queue the task — otherwise block → re-add → webhook → block would loop
+	// forever. unblockDependents removes ai-blocked first, so the webhook that
+	// re-queues an unblocked issue never carries this label.
+	if hasBlocked {
+		slog.Info("webhook ignored: issue ai-blocked, waiting for dependencies", "issue", payload.Issue.Number)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -956,9 +970,10 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	}
 
 	// Dependency gate: an issue with open blockers must not be worked on. Mark it
-	// ai-blocked and return; the issues "closed" webhook re-queues it once its
-	// blockers are gone (see unblockDependents). A failed dependency check never
-	// blocks the task: log and continue.
+	// ai-blocked, put its original trigger label back and return; the issues
+	// "closed" webhook re-queues it once its blockers are gone (see
+	// unblockDependents). A failed dependency check never blocks the task: log
+	// and continue.
 	openDeps, derr := getOpenDependencies(ctx, o.cfg, owner, repo, index)
 	if derr != nil {
 		slog.Warn("check dependencies failed, continuing", "issue", index, "error", derr)
@@ -967,6 +982,21 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		if blockedID := labelIDs[labelAIBlocked]; blockedID > 0 {
 			if err := addIssueLabel(ctx, client, owner, repo, index, blockedID); err != nil {
 				slog.Warn("add ai-blocked label", "error", err)
+			}
+		}
+		// Preserve the original trigger label so the issue keeps its routing
+		// (ai-simple skips scout/architect) through the block/unblock cycle:
+		// unblockDependents only removes ai-blocked, and the resulting webhook
+		// re-queues the task with the preserved label. ai-blocked is added
+		// first, so the webhook for this re-add hits the ai-blocked guard in
+		// handleWebhook instead of re-queueing the task (no block loop).
+		triggerID := labelIDs[labelAIReady]
+		if skipArchitect {
+			triggerID = labelIDs[labelAISimple]
+		}
+		if triggerID > 0 {
+			if err := addIssueLabel(ctx, client, owner, repo, index, triggerID); err != nil {
+				slog.Warn("re-add trigger label", "error", err)
 			}
 		}
 		commentIssue(client, owner, repo, index, fmt.Sprintf("⏳ Задача заблокирована открытыми зависимостями (%s). Запустится автоматически после их закрытия.", formatIssueRefs(openDeps)))
@@ -1589,11 +1619,22 @@ func getOpenDependencies(ctx context.Context, cfg config, owner, repo string, in
 	return nums, nil
 }
 
-// listBlockedIssues returns the numbers of open issues in the repo carrying the
-// ai-blocked label. Gitea's server-side labels= filter proved unreliable (it
-// ignores or misparses it), so the open-issue list is filtered client-side by
-// label name; the issue list response carries each issue's labels.
-func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]int64, error) {
+// blockedIssue is an open issue carrying the ai-blocked label. The trigger
+// labels it still carries are reported too: the dependency gate preserves the
+// original trigger through the block cycle, so unblockDependents only needs to
+// supply a trigger label when none survived.
+type blockedIssue struct {
+	number    int64
+	hasReady  bool
+	hasSimple bool
+}
+
+// listBlockedIssues returns the open issues in the repo carrying the ai-blocked
+// label, with their surviving trigger labels. Gitea's server-side labels= filter
+// proved unreliable (it ignores or misparses it), so the open-issue list is
+// filtered client-side by label name; the issue list response carries each
+// issue's labels.
+func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]blockedIssue, error) {
 	url := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues?state=open&limit=50&type=issues", strings.TrimRight(cfg.GiteaURL, "/"), owner, repo)
 	ctx, cancel := context.WithTimeout(ctx, dependencyCheckTimeout)
 	defer cancel()
@@ -1619,16 +1660,25 @@ func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]i
 	if err := json.UnmarshalRead(resp.Body, &issues); err != nil {
 		return nil, fmt.Errorf("decode issues: %w", err)
 	}
-	nums := make([]int64, 0, len(issues))
+	out := make([]blockedIssue, 0, len(issues))
 	for _, i := range issues {
+		bi := blockedIssue{number: i.Number}
+		isBlocked := false
 		for _, l := range i.Labels {
-			if l.Name == labelAIBlocked {
-				nums = append(nums, i.Number)
-				break
+			switch l.Name {
+			case labelAIBlocked:
+				isBlocked = true
+			case labelAIReady:
+				bi.hasReady = true
+			case labelAISimple:
+				bi.hasSimple = true
 			}
 		}
+		if isBlocked {
+			out = append(out, bi)
+		}
 	}
-	return nums, nil
+	return out, nil
 }
 
 // formatIssueRefs renders issue numbers as "#12, #15" for comments.
@@ -1643,8 +1693,12 @@ func formatIssueRefs(nums []int64) string {
 // unblockDependents re-queues every ai-blocked issue in the repo whose blockers
 // are all closed now. Driven by the issues "closed" webhook; runs on reindexWg
 // so shutdown waits for it and cancels its context on exit. Re-queueing happens
-// by adding ai-ready, which fires a label_updated webhook that enqueues the task
-// through the normal path (and re-runs the dependency gate).
+// by removing ai-blocked: the dependency gate preserved the issue's original
+// trigger label (ai-ready or ai-simple) while it was blocked, so the resulting
+// label_updated webhook enqueues the task through the normal path with the
+// original routing (and re-runs the dependency gate). Issues blocked before
+// that preservation existed carry no trigger label; they get ai-ready as a
+// fallback.
 func (o *orchestrator) unblockDependents(ctx context.Context, owner, repo string) {
 	blocked, err := listBlockedIssues(ctx, o.cfg, owner, repo)
 	if err != nil {
@@ -1661,23 +1715,25 @@ func (o *orchestrator) unblockDependents(ctx context.Context, owner, repo string
 	}
 	blockedID, _ := ensureLabel(ctx, client, owner, repo, labelAIBlocked, colorAIBlocked, descAIBlocked)
 	readyID, _ := ensureLabel(ctx, client, owner, repo, labelAIReady, colorAIReady, descAIReady)
-	for _, issue := range blocked {
-		openDeps, derr := getOpenDependencies(ctx, o.cfg, owner, repo, issue)
+	for _, bi := range blocked {
+		openDeps, derr := getOpenDependencies(ctx, o.cfg, owner, repo, bi.number)
 		if derr != nil || len(openDeps) > 0 {
 			continue // still blocked, or the check failed: leave the label alone
 		}
 		if blockedID > 0 {
-			if err := removeIssueLabel(ctx, client, owner, repo, issue, blockedID); err != nil {
-				slog.Warn("unblock dependents: remove ai-blocked", "issue", issue, "error", err)
+			if err := removeIssueLabel(ctx, client, owner, repo, bi.number, blockedID); err != nil {
+				slog.Warn("unblock dependents: remove ai-blocked", "issue", bi.number, "error", err)
 			}
 		}
-		if readyID > 0 {
-			if err := addIssueLabel(ctx, client, owner, repo, issue, readyID); err != nil {
-				slog.Warn("unblock dependents: add ai-ready", "issue", issue, "error", err)
+		if !bi.hasReady && !bi.hasSimple && readyID > 0 {
+			// Legacy blocked issue without a preserved trigger label: ai-ready
+			// re-queues it through the normal webhook path.
+			if err := addIssueLabel(ctx, client, owner, repo, bi.number, readyID); err != nil {
+				slog.Warn("unblock dependents: add ai-ready", "issue", bi.number, "error", err)
 			}
 		}
-		commentIssue(client, owner, repo, issue, "🔓 Все блокирующие задачи закрыты — ставлю задачу в очередь AI-фабрики.")
-		slog.Info("unblocked dependent issue", "owner", owner, "repo", repo, "issue", issue)
+		commentIssue(client, owner, repo, bi.number, "🔓 Все блокирующие задачи закрыты — ставлю задачу в очередь AI-фабрики.")
+		slog.Info("unblocked dependent issue", "owner", owner, "repo", repo, "issue", bi.number)
 	}
 }
 

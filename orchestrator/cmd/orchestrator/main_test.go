@@ -264,14 +264,18 @@ func TestGetOpenDependencies(t *testing.T) {
 }
 
 // TestListBlockedIssues asserts client-side filtering by the ai-blocked label
-// name over the open-issue list.
+// name over the open-issue list, and that surviving trigger labels are reported.
 func TestListBlockedIssues(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/repos/f/r/issues" {
 			http.NotFound(w, r)
 			return
 		}
-		fmt.Fprint(w, `[{"number":20,"labels":[{"id":8,"name":"ai-blocked"}]},{"number":30,"labels":[{"id":1,"name":"ai-ready"}]}]`)
+		fmt.Fprint(w, `[
+			{"number":20,"labels":[{"id":8,"name":"ai-blocked"},{"id":5,"name":"ai-simple"}]},
+			{"number":21,"labels":[{"id":8,"name":"ai-blocked"}]},
+			{"number":30,"labels":[{"id":1,"name":"ai-ready"}]}
+		]`)
 	}))
 	defer srv.Close()
 
@@ -279,8 +283,14 @@ func TestListBlockedIssues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listBlockedIssues: %v", err)
 	}
-	if !slices.Equal(got, []int64{20}) {
-		t.Errorf("blocked issues = %v, want [20]", got)
+	if len(got) != 2 {
+		t.Fatalf("blocked issues = %v, want 2 entries (20, 21)", got)
+	}
+	if got[0].number != 20 || !got[0].hasSimple || got[0].hasReady {
+		t.Errorf("issue 20 = %+v, want number=20 hasSimple=true hasReady=false", got[0])
+	}
+	if got[1].number != 21 || got[1].hasSimple || got[1].hasReady {
+		t.Errorf("issue 21 = %+v, want number=21 hasSimple=false hasReady=false", got[1])
 	}
 }
 
@@ -313,6 +323,9 @@ func TestProcessIssueDependencyGate(t *testing.T) {
 	if !slices.Contains(fg.added[7], 8) {
 		t.Errorf("ai-blocked (id 8) not added to issue 7; added = %v", fg.added[7])
 	}
+	if !slices.Contains(fg.added[7], 1) {
+		t.Errorf("ai-ready (id 1) not re-added to issue 7; added = %v", fg.added[7])
+	}
 	if len(fg.comments[7]) != 1 || !strings.Contains(fg.comments[7][0], "Задача заблокирована") || !strings.Contains(fg.comments[7][0], "#12") {
 		t.Errorf("block comment missing/wrong: %v", fg.comments[7])
 	}
@@ -330,15 +343,50 @@ func TestProcessIssueDependencyGate(t *testing.T) {
 	}
 }
 
+// TestProcessIssueDependencyGatePreservesSimple asserts the gate re-adds
+// ai-simple (not ai-ready) when the task was queued with skipArchitect=true,
+// so the issue keeps its coder-only routing through the block/unblock cycle.
+func TestProcessIssueDependencyGatePreservesSimple(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.depsJSON[7] = `[{"number":12,"state":"open"}]`
+	srv := httptest.NewServer(fg.handler())
+	defer srv.Close()
+
+	o := newDepTestOrchestrator(t, srv.URL)
+	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", true); err != nil {
+		t.Fatalf("processIssue: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if !slices.Contains(fg.added[7], 8) {
+		t.Errorf("ai-blocked (id 8) not added to issue 7; added = %v", fg.added[7])
+	}
+	if !slices.Contains(fg.added[7], 5) {
+		t.Errorf("ai-simple (id 5) not re-added to issue 7; added = %v", fg.added[7])
+	}
+	if slices.Contains(fg.added[7], 1) {
+		t.Errorf("ai-ready (id 1) re-added despite skipArchitect; added = %v", fg.added[7])
+	}
+}
+
 // TestUnblockDependents asserts only issues whose blockers are all closed get
-// re-queued (ai-blocked off, ai-ready on, comment); still-blocked issues are
-// left untouched.
+// re-queued (ai-blocked off, comment); a legacy blocked issue without a
+// surviving trigger label also gets ai-ready, while an issue whose trigger
+// label was preserved by the gate keeps it and gets no ai-ready. Still-blocked
+// issues are left untouched.
 func TestUnblockDependents(t *testing.T) {
 	fg := newFakeGitea()
 	fg.labelsJSON = allLabelsJSON
-	fg.issuesJSON = `[{"number":20,"labels":[{"id":8,"name":"ai-blocked"}]},{"number":21,"labels":[{"id":8,"name":"ai-blocked"}]}]`
+	fg.issuesJSON = `[
+		{"number":20,"labels":[{"id":8,"name":"ai-blocked"}]},
+		{"number":21,"labels":[{"id":8,"name":"ai-blocked"}]},
+		{"number":22,"labels":[{"id":8,"name":"ai-blocked"},{"id":5,"name":"ai-simple"}]}
+	]`
 	fg.depsJSON[20] = `[{"number":12,"state":"open"}]` // still blocked
-	fg.depsJSON[21] = `[]`                             // unblocked
+	fg.depsJSON[21] = `[]`                             // unblocked, legacy (no trigger label)
+	fg.depsJSON[22] = `[]`                             // unblocked, trigger preserved
 	srv := httptest.NewServer(fg.handler())
 	defer srv.Close()
 
@@ -351,10 +399,19 @@ func TestUnblockDependents(t *testing.T) {
 		t.Errorf("ai-blocked not removed from issue 21; removed = %v", fg.removed[21])
 	}
 	if !slices.Contains(fg.added[21], 1) {
-		t.Errorf("ai-ready not added to issue 21; added = %v", fg.added[21])
+		t.Errorf("ai-ready not added to legacy issue 21; added = %v", fg.added[21])
 	}
 	if len(fg.comments[21]) != 1 || !strings.Contains(fg.comments[21][0], "Все блокирующие задачи закрыты") {
 		t.Errorf("unblock comment missing/wrong for issue 21: %v", fg.comments[21])
+	}
+	if !slices.Contains(fg.removed[22], 8) {
+		t.Errorf("ai-blocked not removed from issue 22; removed = %v", fg.removed[22])
+	}
+	if slices.Contains(fg.added[22], 1) {
+		t.Errorf("ai-ready added to issue 22 despite preserved ai-simple; added = %v", fg.added[22])
+	}
+	if len(fg.comments[22]) != 1 || !strings.Contains(fg.comments[22][0], "Все блокирующие задачи закрыты") {
+		t.Errorf("unblock comment missing/wrong for issue 22: %v", fg.comments[22])
 	}
 	if len(fg.removed[20]) != 0 || len(fg.added[20]) != 0 || len(fg.comments[20]) != 0 {
 		t.Errorf("still-blocked issue 20 touched: removed=%v added=%v comments=%v", fg.removed[20], fg.added[20], fg.comments[20])

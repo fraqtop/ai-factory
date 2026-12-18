@@ -434,3 +434,21 @@ func TestPullRequestMissingRepoOwner(t *testing.T) {
 		t.Fatalf("missing repo/owner: got %d, want 400", rec.Code)
 	}
 }
+
+// TestWebhookIgnoresBlockedIssue asserts a label_updated webhook for an issue
+// carrying ai-blocked is acked with 200 without queueing: the dependency gate
+// keeps the issue's original trigger label (here ai-simple) alongside
+// ai-blocked, and re-queueing on that re-add would loop block → webhook →
+// block forever. unblockDependents removes ai-blocked first, so the webhook
+// that re-queues an unblocked issue never carries this label.
+func TestWebhookIgnoresBlockedIssue(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 8, "name": "ai-blocked"}, {"id": 5, "name": "ai-simple"}]`)
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("blocked issue: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if n := len(o.taskQueue); n != 0 {
+		t.Errorf("len(taskQueue) = %d, want 0", n)
+	}
+}
