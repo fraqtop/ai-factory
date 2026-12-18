@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """Create a Gitea Issue with labels and blocking dependencies via the REST API.
 
+Issues are created WITHOUT labels by default: the user reviews the decomposition
+in Gitea and decides which tasks to run and in which mode. Trigger modes:
+  --ready        ai-ready        full cycle (scout + architect), manual PR review
+  --simple       ai-simple       small isolated change, no scout/architect, manual PR review
+  --auto         ai-auto         full cycle, automatic merge into main
+  --simple-auto  ai-simple-auto  small isolated change, automatic merge into main
+Arbitrary labels: --label NAME (repeatable) or --labels a,b,c.
+
 Configuration (GITEA_URL, GITEA_TOKEN) is resolved in this order:
   1. environment variables;
   2. /home/fraq/projects/ai-factory/.env;
@@ -82,7 +90,21 @@ def api_request(method, url, token, payload=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Create a Gitea Issue with labels and blocking dependencies."
+        description="Create a Gitea Issue with labels and blocking dependencies.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Label modes (issues are created without labels unless one is given):\n"
+            "  --ready        ai-ready        full cycle (scout + architect),\n"
+            "                                 manual PR review by a human\n"
+            "  --simple       ai-simple       small isolated change (1-2 files),\n"
+            "                                 scout/architect skipped, manual PR review\n"
+            "  --auto         ai-auto         full cycle (scout + architect + tests +\n"
+            "                                 LLM reviewer), auto-merge into main\n"
+            "  --simple-auto  ai-simple-auto  small isolated change, auto-merge into main\n"
+            "\n"
+            "Other labels: --label NAME (repeatable), --labels a,b,c.\n"
+            "Dependencies: --depends-on 12,15 (blocking issues)."
+        ),
     )
     parser.add_argument("--repo", required=True, help="repository name, e.g. store")
     parser.add_argument("--title", required=True, help="issue title")
@@ -91,9 +113,36 @@ def main():
         help="markdown file with the description; if omitted, reads from stdin",
     )
     parser.add_argument(
+        "--ready",
+        action="store_true",
+        help="add label ai-ready: full cycle (scout + architect), manual PR review",
+    )
+    parser.add_argument(
+        "--simple",
+        action="store_true",
+        help="add label ai-simple: small isolated change, scout/architect skipped, manual PR review",
+    )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="add label ai-auto: full cycle with automatic merge into main",
+    )
+    parser.add_argument(
+        "--simple-auto",
+        action="store_true",
+        help="add label ai-simple-auto: small isolated change with automatic merge into main",
+    )
+    parser.add_argument(
+        "--label",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="arbitrary label name; repeatable",
+    )
+    parser.add_argument(
         "--labels",
-        default="ai-ready",
-        help="comma-separated label names (default: ai-ready)",
+        default="",
+        help="comma-separated label names (no labels by default)",
     )
     parser.add_argument(
         "--depends-on",
@@ -136,8 +185,28 @@ def main():
 
     repo_api = "%s/api/v1/repos/%s/%s" % (base_url, args.owner, args.repo)
 
+    # Collect requested label names: mode flags first, then --label/--labels.
+    wanted = []
+    for flag, name in (
+        ("ready", "ai-ready"),
+        ("simple", "ai-simple"),
+        ("auto", "ai-auto"),
+        ("simple_auto", "ai-simple-auto"),
+    ):
+        if getattr(args, flag):
+            wanted.append(name)
+    wanted.extend(args.label)
+    wanted.extend(name.strip() for name in args.labels.split(",") if name.strip())
+    # Deduplicate, preserving order.
+    seen = set()
+    unique = []
+    for name in wanted:
+        if name and name not in seen:
+            seen.add(name)
+            unique.append(name)
+    wanted = unique
+
     # Map requested label names to numeric ids.
-    wanted = [name.strip() for name in args.labels.split(",") if name.strip()]
     labels_payload = []
     if wanted:
         labels = api_request("GET", repo_api + "/labels", token)
