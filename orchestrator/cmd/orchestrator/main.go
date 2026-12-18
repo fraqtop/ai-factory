@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -88,6 +89,10 @@ const (
 	shutdownNotifyTimeout  = 10 * time.Second
 	dependencyCheckTimeout = 10 * time.Second
 
+	// idleRepoCheckTimeout bounds the best-effort repository checks (open PRs and
+	// blocked issues) in the idle notification so a slow Gitea never delays the push.
+	idleRepoCheckTimeout = 10 * time.Second
+
 	// architectWarnChars is the design length above which a warning is logged.
 	// The architect output is never truncated; the budget is enforced by the brief.
 	architectWarnChars = 8000
@@ -104,6 +109,14 @@ const (
 var (
 	ciPollInterval = 10 * time.Second
 	ciGracePeriod  = 90 * time.Second
+
+	// idleCheckInterval is how often runIdleMonitor checks the idle state. A var
+	// so tests can shorten it.
+	idleCheckInterval = 15 * time.Second
+
+	// telegramAPIBase is the Telegram Bot API root. A var so tests can point it
+	// at a mock server.
+	telegramAPIBase = "https://api.telegram.org"
 )
 
 // Label names and colours used across the pipeline.
@@ -194,6 +207,16 @@ type config struct {
 	MaxConcurrentTasks int
 	CITimeout          time.Duration
 	AgentTimeout       time.Duration
+
+	// Telegram idle notifications. The monitor only runs when the token, chat ID
+	// and a positive IdleNotifyTimeout are set; otherwise it is inert. Requests go
+	// to TelegramAPIBase — the direct Bot API or a self-hosted relay (Layero) —
+	// authenticated with X-Relay-Secret when TelegramRelaySecret is set.
+	TelegramBotToken    string
+	TelegramChatID      string
+	TelegramAPIBase     string
+	TelegramRelaySecret string
+	IdleNotifyTimeout   time.Duration
 }
 
 func loadConfig() config {
@@ -213,6 +236,7 @@ func loadConfig() config {
 	if agentTimeoutMin < 1 {
 		agentTimeoutMin = defaultAgentTimeoutMinutes
 	}
+	idleNotifyMin := getEnvInt("IDLE_NOTIFY_MINUTES", 0)
 	return config{
 		ListenAddr:         getEnv("LISTEN_ADDR", defaultListenAddr),
 		GiteaURL:           getEnv("GITEA_URL", ""),
@@ -230,6 +254,12 @@ func loadConfig() config {
 		MaxConcurrentTasks: maxTasks,
 		CITimeout:          time.Duration(ciTimeoutMin) * time.Minute,
 		AgentTimeout:       time.Duration(agentTimeoutMin) * time.Minute,
+
+		TelegramBotToken:    getEnv("TELEGRAM_BOT_TOKEN", ""),
+		TelegramChatID:      getEnv("TELEGRAM_CHAT_ID", ""),
+		TelegramAPIBase:     getEnv("TELEGRAM_API_BASE", telegramAPIBase),
+		TelegramRelaySecret: getEnv("TELEGRAM_RELAY_SECRET", ""),
+		IdleNotifyTimeout:   time.Duration(idleNotifyMin) * time.Minute,
 	}
 }
 
@@ -390,6 +420,22 @@ func main() {
 		srv.workersWg.Go(func() { srv.runWorker(ctx) })
 	}
 
+	// Idle notification: only when fully configured (token + chat ID + positive
+	// timeout); otherwise the monitor is inert and Telegram never affects the
+	// pipeline. It runs on reindexWg so shutdown joins it after the signal
+	// context is cancelled.
+	if cfg.TelegramBotToken != "" && cfg.TelegramChatID != "" && cfg.IdleNotifyTimeout > 0 {
+		srv.telegramClient = newTelegramClient()
+		srv.reindexWg.Go(func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("recovered panic in idle monitor", "error", fmt.Errorf("panic: %v", rec))
+				}
+			}()
+			srv.runIdleMonitor(ctx)
+		})
+	}
+
 	go func() {
 		slog.Info("orchestrator listening", "addr", cfg.ListenAddr, "gitea_url", cfg.GiteaURL)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -464,10 +510,11 @@ type orchestrator struct {
 	// draining is set when shutdown has started; the webhook returns 503 for
 	// new issue tasks and push re-indexes while it is true.
 	draining atomic.Bool
-	// processTask is the function each worker calls for a dequeued task. It is
+	// processTask is the function each worker calls for a dequeued task; it
+	// returns the task's outcome for the idle-notification session summary. It is
 	// set to o.runTask at startup; tests override it to observe queue behavior
 	// without a live Gitea.
-	processTask func(t task)
+	processTask func(t task) taskOutcome
 	// reindexFn re-indexes a repo's main branch on push. It is set to
 	// o.reindexMain at startup; tests override it to observe push handling
 	// without a live clone.
@@ -492,6 +539,110 @@ type orchestrator struct {
 	// abortTask, runTask and pauseIssue).
 	cancelsMu sync.Mutex
 	cancels   map[string]context.CancelFunc
+
+	// telegramClient sends idle notifications; nil when Telegram is not
+	// configured (missing token/chat ID or non-positive timeout).
+	telegramClient *http.Client
+
+	// idleMu guards the idle-tracking state below: idleSince/idleNotified and the
+	// sessionStats counters. The idle monitor reads activeWorkers/taskQueue under
+	// this lock too, so a worker finishing concurrently can never race the
+	// notification decision (see beginSession/finishTask/checkIdleAndNotify).
+	idleMu       sync.Mutex
+	idleSince    time.Time
+	idleNotified bool
+	sessionStats sessionStats
+}
+
+// taskOutcome classifies how a pipeline task ended, for the idle-notification
+// session summary. outcomeNone covers outcomes the summary does not count:
+// blocked-by-dependency, human-paused (ai-paused) and dropped-at-shutdown tasks.
+type taskOutcome int
+
+const (
+	outcomeNone       taskOutcome = iota
+	outcomeCompleted              // PR created or updated for human review
+	outcomeAutoMerged             // PR merged into main automatically (subset of completed)
+	outcomeNoChanges              // finished with ai-no-changes
+	outcomeFailed                 // finished with ai-failed
+)
+
+// sessionStats accumulates the current working session's task outcomes. It is
+// reset when a new task starts after an idle period (see beginSession).
+type sessionStats struct {
+	completed    int
+	autoMerged   int
+	noChanges    int
+	failed       int
+	touchedRepos map[string]struct{} // "owner/repo" keys worked on this session
+}
+
+// sessionSnapshot is a copy of sessionStats taken under idleMu so the
+// notification (including its best-effort Gitea checks) builds outside the lock.
+type sessionSnapshot struct {
+	completed  int
+	autoMerged int
+	noChanges  int
+	failed     int
+	repos      []string
+}
+
+func (s *sessionStats) snapshotLocked() sessionSnapshot {
+	snap := sessionSnapshot{
+		completed:  s.completed,
+		autoMerged: s.autoMerged,
+		noChanges:  s.noChanges,
+		failed:     s.failed,
+	}
+	for repo := range s.touchedRepos {
+		snap.repos = append(snap.repos, repo)
+	}
+	slices.Sort(snap.repos)
+	return snap
+}
+
+// beginSession marks the start of a task. If the factory was idle (a task ran
+// before and the idle clock was running, or a notification was already sent),
+// the previous session is over: reset its counters. Then clear the idle markers
+// so the monitor stays quiet while this task runs, and record the repo in the
+// session's touched set for the notification's repository checks.
+func (o *orchestrator) beginSession(t task) {
+	o.idleMu.Lock()
+	defer o.idleMu.Unlock()
+	if !o.idleSince.IsZero() || o.idleNotified {
+		o.sessionStats = sessionStats{}
+	}
+	o.idleSince = time.Time{}
+	o.idleNotified = false
+	if o.sessionStats.touchedRepos == nil {
+		o.sessionStats.touchedRepos = make(map[string]struct{})
+	}
+	o.sessionStats.touchedRepos[t.owner+"/"+t.repo] = struct{}{}
+}
+
+// finishTask folds a finished task's outcome into the session stats and, when no
+// worker is left and nothing is queued, starts the idle clock. The caller
+// decrements activeWorkers BEFORE this runs, so the == 0 check sees this worker
+// gone; with MaxConcurrentTasks > 1 two finishing workers can both reach the
+// check — the worst case is idleSince being stamped twice at ~the same instant,
+// which is harmless because idleNotified is only set by the monitor.
+func (o *orchestrator) finishTask(outcome taskOutcome) {
+	o.idleMu.Lock()
+	defer o.idleMu.Unlock()
+	switch outcome {
+	case outcomeCompleted:
+		o.sessionStats.completed++
+	case outcomeAutoMerged:
+		o.sessionStats.completed++
+		o.sessionStats.autoMerged++
+	case outcomeNoChanges:
+		o.sessionStats.noChanges++
+	case outcomeFailed:
+		o.sessionStats.failed++
+	}
+	if o.activeWorkers.Load() == 0 && len(o.taskQueue) == 0 {
+		o.idleSince = time.Now()
+	}
 }
 
 // setCancel records the cancel function of a running task under its key so the
@@ -778,9 +929,17 @@ func (o *orchestrator) runWorker(ctx context.Context) {
 				continue
 			}
 			o.activeWorkers.Add(1)
+			o.beginSession(t)
+			var outcome taskOutcome
 			func() {
-				defer o.activeWorkers.Add(-1)
-				o.processTask(t)
+				defer func() {
+					// Decrement first so finishTask's idle check (activeWorkers == 0
+					// && queue empty) sees this worker gone; see finishTask for the
+					// concurrent-finish reasoning.
+					o.activeWorkers.Add(-1)
+					o.finishTask(outcome)
+				}()
+				outcome = o.processTask(t)
 			}()
 		case <-ctx.Done():
 			return
@@ -792,8 +951,9 @@ func (o *orchestrator) runWorker(ctx context.Context) {
 // active-tasks gauge, releases its dedup key on completion, recovers from
 // panics, and runs the issue pipeline. The worker slot accounting
 // (activeWorkers) lives in runWorker, which wraps this call. runTask runs to
-// completion even if shutdown arrives mid-task.
-func (o *orchestrator) runTask(t task) {
+// completion even if shutdown arrives mid-task. It returns the task's outcome
+// for the idle-notification session summary; a recovered panic counts as failed.
+func (o *orchestrator) runTask(t task) (outcome taskOutcome) {
 	key := t.key
 	slog.Info("processing issue", "owner", t.owner, "repo", t.repo, "number", t.index, "title", t.title)
 	activeTasks.Inc()
@@ -801,6 +961,7 @@ func (o *orchestrator) runTask(t task) {
 	defer o.store.release(key)
 	defer func() {
 		if rec := recover(); rec != nil {
+			outcome = outcomeFailed
 			err := fmt.Errorf("panic: %v", rec)
 			slog.Error("recovered panic in pipeline", "key", key, "error", err)
 			if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
@@ -817,7 +978,8 @@ func (o *orchestrator) runTask(t task) {
 	defer o.delCancel(key)
 	defer cancel()
 
-	if err := o.processIssue(taskCtx, t); err != nil {
+	res, err := o.processIssue(taskCtx, t)
+	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			// Human pause: keep the workspace and branch on disk and mark the
 			// issue paused; a later ai-ready resumes it. Not a failure.
@@ -825,7 +987,7 @@ func (o *orchestrator) runTask(t task) {
 			if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
 				pauseIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index)
 			}
-			return
+			return outcomeNone
 		}
 		slog.Error("pipeline failed", "key", key, "error", err)
 		// Best-effort cleanup so a regular error (clone/push/Gitea failure)
@@ -833,7 +995,9 @@ func (o *orchestrator) runTask(t task) {
 		if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
 			failIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index, err)
 		}
+		return outcomeFailed
 	}
+	return res
 }
 
 // notifyQueued posts a best-effort comment telling the issue author the task is
@@ -895,6 +1059,179 @@ func (o *orchestrator) notifyDropped(owner, repo string, index int64) {
 		return
 	}
 	commentIssue(client, owner, repo, index, "⏹️ Оркестратор остановлен до начала задачи; задача снята с очереди. Снимите и заново поставьте лейбл ai-ready, ai-simple, ai-auto или ai-simple-auto для перезапуска.")
+}
+
+// ---- idle notification (Telegram) ----
+
+// telegramMessage is the Telegram Bot API sendMessage request body.
+type telegramMessage struct {
+	ChatID                string `json:"chat_id"`
+	Text                  string `json:"text"`
+	DisableWebPagePreview bool   `json:"disable_web_page_preview"`
+}
+
+// newTelegramClient builds the HTTP client for Telegram Bot API calls: a 15s
+// timeout. Requests go straight to the configured base — the direct Bot API or a
+// self-hosted relay; no local proxy is involved.
+func newTelegramClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second}
+}
+
+// sendTelegramMessage posts text to the configured chat via cfg.TelegramAPIBase
+// (falling back to telegramAPIBase when unset), trimming any trailing slash. When
+// cfg.TelegramRelaySecret is set it is sent as X-Relay-Secret so the relay can
+// authenticate the request. It never panics and its errors never carry the bot
+// token or the relay secret (maskTelegramSecret): a failed request surfaces the
+// URL, which embeds the token, so mask both.
+func sendTelegramMessage(client *http.Client, cfg config, text string) error {
+	if client == nil {
+		return errors.New("telegram client is not configured")
+	}
+	base := cmp.Or(cfg.TelegramAPIBase, telegramAPIBase)
+	apiURL := fmt.Sprintf("%s/bot%s/sendMessage", strings.TrimRight(base, "/"), cfg.TelegramBotToken)
+	body, err := json.Marshal(telegramMessage{
+		ChatID:                cfg.TelegramChatID,
+		Text:                  text,
+		DisableWebPagePreview: true,
+	})
+	if err != nil {
+		return fmt.Errorf("telegram encode message: %w", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, apiURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("telegram build request: %v", maskTelegramSecret(err.Error(), cfg))
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if cfg.TelegramRelaySecret != "" {
+		req.Header.Set("X-Relay-Secret", cfg.TelegramRelaySecret)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("telegram sendMessage: %v", maskTelegramSecret(err.Error(), cfg))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("telegram sendMessage: unexpected status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// maskTelegramSecret redacts the bot token and, when set, the relay secret from
+// error text so neither can leak into logs.
+func maskTelegramSecret(s string, cfg config) string {
+	return maskSecret(maskSecret(s, cfg.TelegramBotToken), cfg.TelegramRelaySecret)
+}
+
+// runIdleMonitor ticks every idleCheckInterval until ctx is done, checking the
+// idle state and sending at most one Telegram notification per idle period.
+func (o *orchestrator) runIdleMonitor(ctx context.Context) {
+	ticker := time.NewTicker(idleCheckInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			o.checkIdleAndNotify(ctx)
+		}
+	}
+}
+
+// checkIdleAndNotify sends one Telegram notification when the factory has been
+// idle for at least cfg.IdleNotifyTimeout: no worker is active, nothing is
+// queued, shutdown has not started, and the idle clock (set by finishTask once
+// the last task finished) is older than the timeout. idleNotified is set before
+// the network call so a slow send cannot double-fire; the session snapshot is
+// taken under idleMu and the message (including its best-effort Gitea checks)
+// builds outside the lock.
+func (o *orchestrator) checkIdleAndNotify(ctx context.Context) {
+	if o.telegramClient == nil {
+		return
+	}
+	o.idleMu.Lock()
+	if o.draining.Load() || o.activeWorkers.Load() > 0 || len(o.taskQueue) > 0 {
+		o.idleMu.Unlock()
+		return
+	}
+	if o.idleSince.IsZero() || o.idleNotified || time.Since(o.idleSince) < o.cfg.IdleNotifyTimeout {
+		o.idleMu.Unlock()
+		return
+	}
+	o.idleNotified = true
+	snap := o.sessionStats.snapshotLocked()
+	idleDuration := time.Since(o.idleSince)
+	o.idleMu.Unlock()
+
+	text := o.buildIdleMessage(ctx, snap, idleDuration)
+	if err := sendTelegramMessage(o.telegramClient, o.cfg, text); err != nil {
+		slog.Warn("telegram idle notification failed", "error", err)
+	}
+}
+
+// buildIdleMessage renders the idle notification: downtime in minutes, the
+// session summary counters, and — best-effort, bounded by idleRepoCheckTimeout —
+// the open ready-for-human PRs and ai-blocked issues of every repo touched this
+// session, so the message shows why the pipeline is waiting. Gitea errors never
+// block the push; the summary goes out regardless.
+func (o *orchestrator) buildIdleMessage(ctx context.Context, snap sessionSnapshot, idleDuration time.Duration) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "🏭 AI-фабрика простаивает %d мин.\n\n", int(idleDuration.Minutes()))
+	b.WriteString("Итоги сессии:\n")
+	fmt.Fprintf(&b, "✅ Выполнено: %d (авто-мерж: %d)\n", snap.completed, snap.autoMerged)
+	fmt.Fprintf(&b, "👀 На ручной проверке: %d\n", snap.completed-snap.autoMerged)
+	fmt.Fprintf(&b, "ℹ️ Без изменений: %d\n", snap.noChanges)
+	fmt.Fprintf(&b, "❌ С ошибкой: %d\n", snap.failed)
+
+	if len(snap.repos) == 0 {
+		return b.String()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, idleRepoCheckTimeout)
+	defer cancel()
+	client, err := codegitea.NewClient(o.cfg.GiteaURL,
+		codegitea.SetToken(o.cfg.GiteaToken),
+		codegitea.SetHTTPClient(&http.Client{Timeout: idleRepoCheckTimeout}))
+	if err != nil {
+		return b.String()
+	}
+	for _, repoKey := range snap.repos {
+		owner, repo, ok := strings.Cut(repoKey, "/")
+		if !ok || owner == "" || repo == "" {
+			continue
+		}
+		// Open PRs waiting for human review.
+		prs, _, perr := client.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{State: codegitea.StateOpen})
+		if perr == nil {
+			nums := make([]int64, 0)
+			for _, pr := range prs {
+				if prHasLabel(pr.Labels, labelReadyHuman) {
+					nums = append(nums, pr.Index)
+				}
+			}
+			if len(nums) > 0 {
+				fmt.Fprintf(&b, "\n🔍 PR %s ждут ревью\n", formatIssueRefs(nums))
+			}
+		}
+		// Issues still blocked by open dependencies.
+		blocked, berr := listBlockedIssues(checkCtx, o.cfg, owner, repo)
+		if berr == nil && len(blocked) > 0 {
+			nums := make([]int64, 0, len(blocked))
+			for _, bi := range blocked {
+				nums = append(nums, bi.number)
+			}
+			fmt.Fprintf(&b, "\n⏳ Заблокированы (ai-blocked): %s — ждут закрытия зависимостей\n", formatIssueRefs(nums))
+		}
+	}
+	return b.String()
+}
+
+// prHasLabel reports whether a PR carries the named label.
+func prHasLabel(labels []*codegitea.Label, name string) bool {
+	for _, l := range labels {
+		if l != nil && l.Name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func repositoryOwner(p webhookPayload) string {
@@ -978,7 +1315,7 @@ func selectCoderAgent(iteration int) string {
 // (isRevision, from the ai-revise label) reuse the existing ai/issue-N branch and
 // open PR: human review feedback seeds the coder loop and finalize updates the
 // existing PR instead of creating a new one.
-func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
+func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOutcome, err error) {
 	owner, repo, index := t.owner, t.repo, t.index
 	title, body := t.title, t.body
 	skipArchitect, autoMerge := t.skipArchitect, t.autoMerge
@@ -995,7 +1332,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 
 	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
 	if err != nil {
-		return fmt.Errorf("create gitea client: %w", err)
+		return outcomeNone, fmt.Errorf("create gitea client: %w", err)
 	}
 
 	// Revision tasks triggered from a pull_request webhook carry no issue
@@ -1003,7 +1340,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 	if title == "" {
 		issue, _, gerr := client.GetIssue(owner, repo, index)
 		if gerr != nil {
-			return fmt.Errorf("fetch source issue %d for revision: %w", index, gerr)
+			return outcomeNone, fmt.Errorf("fetch source issue %d for revision: %w", index, gerr)
 		}
 		title, body = issue.Title, issue.Body
 	}
@@ -1098,7 +1435,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		commentIssue(client, owner, repo, index, fmt.Sprintf("⏳ Задача заблокирована открытыми зависимостями (%s). Запустится автоматически после их закрытия.", formatIssueRefs(openDeps)))
 		outcomeRecorded = true
 		slog.Info("issue blocked by open dependencies", "issue", index, "deps", openDeps)
-		return nil
+		return outcomeNone, nil
 	}
 
 	branch := fmt.Sprintf("ai/issue-%d", index)
@@ -1114,10 +1451,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		if prIndex == 0 {
 			found, ferr := findOpenPullRequest(client, owner, repo, branch)
 			if ferr != nil {
-				return markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("не найден открытый Pull Request для ветки %s: %v", branch, ferr))
+				return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("не найден открытый Pull Request для ветки %s: %v", branch, ferr))
 			}
 			if found == 0 {
-				return markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("не найден открытый Pull Request для ветки %s", branch))
+				return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("не найден открытый Pull Request для ветки %s", branch))
 			}
 			prIndex = found
 		}
@@ -1137,7 +1474,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 	// 2. Prepare the workspace.
 	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, index)
 	if err != nil {
-		return fmt.Errorf("prepare workspace: %w", err)
+		return outcomeNone, fmt.Errorf("prepare workspace: %w", err)
 	}
 	slog.Info("workspace ready", "dir", ws)
 
@@ -1154,7 +1491,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 	// already carries changes from earlier iterations".
 	initialTree, err := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "HEAD^{tree}")
 	if err != nil {
-		return fmt.Errorf("git rev-parse HEAD^{tree} (task start): %w", err)
+		return outcomeNone, fmt.Errorf("git rev-parse HEAD^{tree} (task start): %w", err)
 	}
 
 	// 4. + 5. Scout, architect, then the coder/reviewer loop.
@@ -1178,10 +1515,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 				stageDuration.WithLabelValues("scout").Observe(time.Since(start).Seconds())
 				if scoutErr != nil {
 					if ctx.Err() != nil {
-						return ctx.Err()
+						return outcomeNone, ctx.Err()
 					}
 					slog.Error("scout stage failed", "iteration", iteration, "error", scoutErr)
-					return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("скаут", scoutErr))
+					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("скаут", scoutErr))
 				}
 				scoutContext = scoutOut
 				slog.Info("scout done", "iteration", iteration, "chars", len(scoutContext))
@@ -1196,10 +1533,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 				stageDuration.WithLabelValues("architect").Observe(time.Since(start).Seconds())
 				if err != nil {
 					if ctx.Err() != nil {
-						return ctx.Err()
+						return outcomeNone, ctx.Err()
 					}
 					slog.Error("architect stage failed", "iteration", iteration, "error", err)
-					return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("архитектор", err))
+					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("архитектор", err))
 				}
 				designPlan = out
 				if len(designPlan) > architectWarnChars {
@@ -1219,7 +1556,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		// against the previous iteration's commit.
 		baseTree, err := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "HEAD^{tree}")
 		if err != nil {
-			return fmt.Errorf("git rev-parse HEAD^{tree} (before coder): %w", err)
+			return outcomeNone, fmt.Errorf("git rev-parse HEAD^{tree} (before coder): %w", err)
 		}
 
 		coderAgent := selectCoderAgent(iteration)
@@ -1231,10 +1568,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		stageDuration.WithLabelValues("coder").Observe(time.Since(start).Seconds())
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return outcomeNone, ctx.Err()
 			}
 			slog.Error("coder stage failed", "iteration", iteration, "error", err)
-			return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("кодер", err))
+			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("кодер", err))
 		}
 		coderReport = out
 		slog.Info("coder done", "iteration", iteration, "chars", len(out))
@@ -1246,7 +1583,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		// commit that reverts the tree back to the base.
 		changed, headSHA, err := resolveCoderResult(ctx, o.cfg, ws, index, baseTree)
 		if err != nil {
-			return fmt.Errorf("resolve coder result: %w", err)
+			return outcomeNone, fmt.Errorf("resolve coder result: %w", err)
 		}
 		if !changed {
 			slog.Warn("coder produced no changes", "iteration", iteration)
@@ -1259,11 +1596,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 					slog.Info("coder finished without changes, requesting human review", "iteration", iteration)
 				}
 				if nerr := markNoChanges(ctx, client, o.cfg, owner, repo, index, coderReport, declared); nerr != nil {
-					return nerr
+					return outcomeNone, nerr
 				}
 				outcomeRecorded = true
 				tasksTotal.WithLabelValues(repo, "no_changes").Inc()
-				return nil
+				return outcomeNoChanges, nil
 			}
 			if strings.TrimSpace(coderReport) != "" {
 				commentIssue(client, owner, repo, index, formatCoderReportComment(coderReport))
@@ -1272,7 +1609,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 			if stalled {
 				reason = fmt.Sprintf("кодер не внёс новых изменений на итерации %d, хотя ветка %s уже содержит изменения — обратная связь CI/ревью не обработана", iteration, branch)
 			}
-			return markFailed(ctx, client, o.cfg, owner, repo, index, reason)
+			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, reason)
 		}
 
 		slog.Info("coder produced changes", "iteration", iteration, "sha", headSHA)
@@ -1284,7 +1621,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		if !passed {
 			slog.Warn("fast gate failed, skipping push and CI", "iteration", iteration)
 			if iteration >= o.cfg.MaxReviewLoops {
-				return markFailed(ctx, client, o.cfg, owner, repo, index,
+				return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index,
 					"исчерпаны попытки: код не прошёл локальную проверку gofmt/go vet")
 			}
 			commentIssue(client, owner, repo, index, fmt.Sprintf(
@@ -1294,7 +1631,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		}
 
 		if _, err := runGit(ctx, o.cfg.GiteaToken, ws, "push", "--force-with-lease", "-u", "origin", branch); err != nil {
-			return fmt.Errorf("git push: %w", err)
+			return outcomeNone, fmt.Errorf("git push: %w", err)
 		}
 
 		// 6. Wait for CI.
@@ -1341,10 +1678,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 		stageDuration.WithLabelValues("reviewer").Observe(time.Since(start).Seconds())
 		if revErr != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return outcomeNone, ctx.Err()
 			}
 			slog.Error("reviewer stage failed", "iteration", iteration, "error", revErr)
-			return markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("ревьюер", revErr))
+			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("ревьюер", revErr))
 		}
 		reviewerOutput = revOut
 		v := parseVerdict(revOut)
@@ -1364,7 +1701,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 					// Human paused during the gate wait (ai-paused cancels the task
 					// context): unwind as a pause instead of finalizing or failing.
 					slog.Info("CI gate interrupted by task cancellation", "iteration", iteration)
-					return ctx.Err()
+					return outcomeNone, ctx.Err()
 				}
 				switch gateOutcome {
 				case "success":
@@ -1380,7 +1717,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 					slog.Warn("CI failed at the final gate; sending changes back to coder",
 						"iteration", iteration)
 					if iteration >= o.cfg.MaxReviewLoops {
-						return markFailed(ctx, client, o.cfg, owner, repo, index,
+						return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index,
 							"CI не подтверждён на финальной проверке (исчерпаны итерации)")
 					}
 					commentIssue(client, owner, repo, index, fmt.Sprintf(
@@ -1393,20 +1730,24 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 					ciRuns.WithLabelValues(repo, "gate-timeout").Inc()
 					slog.Warn("CI unresolved at the final gate; failing task (fail-safe)",
 						"iteration", iteration, "gateTimeout", ciGateTimeout)
-					return markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf(
+					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf(
 						"CI не подтверждён: не завершился за %s (основной таймаут) и %s (финальная проверка)",
 						o.cfg.CITimeout, ciGateTimeout))
 				}
 			}
-			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex); ferr != nil {
-				return ferr
+			merged, ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex)
+			if ferr != nil {
+				return outcomeNone, ferr
 			}
 			outcomeRecorded = true
 			tasksTotal.WithLabelValues(repo, "success").Inc()
-			return nil
+			if merged {
+				return outcomeAutoMerged, nil
+			}
+			return outcomeCompleted, nil
 		case iteration >= o.cfg.MaxReviewLoops:
 			slog.Warn("review loops exhausted", "iteration", iteration, "verdict", v.String())
-			return markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
+			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
 		default:
 			slog.Warn("reviewer requested changes", "iteration", iteration, "verdict", v.String())
 			reviewLoops.WithLabelValues(repo).Inc()
@@ -1416,7 +1757,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 	}
 
 	// Should be unreachable; the loop handles exhaustion above.
-	return markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
+	return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
 }
 
 // finalize creates or updates the pull request and either tags it and the issue
@@ -1426,8 +1767,9 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
 // falls back to the human-review path instead of failing the task. Revision tasks
 // (prIndex > 0) update the existing PR's description instead of creating a
 // duplicate; when prIndex is unknown an open PR for the branch is looked up first
-// so a stray creation can never hit a 409 conflict.
-func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64) error {
+// so a stray creation can never hit a 409 conflict. It reports whether the PR was
+// merged into main, for the idle-notification session summary.
+func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64) (autoMerged bool, err error) {
 	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput)
 
 	if prIndex == 0 {
@@ -1443,7 +1785,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		// with the new coder/reviewer reports; Gitea picks the push up automatically.
 		pr, _, err := client.EditPullRequest(owner, repo, prIndex, codegitea.EditPullRequestOption{Body: &prBody})
 		if err != nil {
-			return fmt.Errorf("update pull request: %w", err)
+			return false, fmt.Errorf("update pull request: %w", err)
 		}
 		link = prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
 	} else {
@@ -1454,7 +1796,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 			Body:  prBody,
 		})
 		if err != nil {
-			return fmt.Errorf("create pull request: %w", err)
+			return false, fmt.Errorf("create pull request: %w", err)
 		}
 		prIndex = pr.Index
 		link = prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
@@ -1482,7 +1824,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 			commentIssue(client, owner, repo, index, mergeMsg)
 			removeWorkspace(o.cfg, repo, index)
 			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
-			return nil
+			return true, nil
 		}
 		if merr == nil {
 			// The SDK surfaces non-2xx merge responses as merged=false with a nil
@@ -1537,7 +1879,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 	removeWorkspace(o.cfg, repo, index)
 
 	slog.Info("pipeline complete", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
-	return nil
+	return false, nil
 }
 
 // ---- pull_request cleanup ----
@@ -2404,6 +2746,33 @@ func cloneRepoURL(cfg config, owner, repo string) (string, error) {
 	return uu.String(), nil
 }
 
+// bootstrapEmptyRepo gives a commit-less repository its first commit on main
+// and pushes it, so origin/main exists for the task branch, merge, diff and PR
+// steps that follow. A freshly created Gitea repo has no commits at all, which
+// makes every origin/main reference below fail; this seeds one empty commit.
+// It is a no-op when origin/main already resolves or when HEAD resolves at all
+// (the repo has commits — leave it alone).
+func bootstrapEmptyRepo(ctx context.Context, token, ws string) error {
+	if _, err := runGit(ctx, token, ws, "rev-parse", "--verify", "origin/main"); err == nil {
+		return nil
+	}
+	if _, err := runGit(ctx, token, ws, "rev-parse", "--verify", "HEAD"); err == nil {
+		return nil // repo has commits; not the empty-repo case
+	}
+	if _, err := runGit(ctx, token, ws, "checkout", "-B", "main"); err != nil {
+		return fmt.Errorf("bootstrap checkout main: %w", err)
+	}
+	if _, err := runGit(ctx, token, ws, "-c", "user.name="+identityName, "-c", "user.email="+identityEmail,
+		"commit", "--allow-empty", "-m", "chore: bootstrap empty repository"); err != nil {
+		return fmt.Errorf("bootstrap initial commit: %w", err)
+	}
+	if _, err := runGit(ctx, token, ws, "push", "-u", "origin", "main"); err != nil {
+		return fmt.Errorf("bootstrap push main: %w", err)
+	}
+	slog.Info("bootstrapped empty repository with initial commit on main", "dir", ws)
+	return nil
+}
+
 func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index int64) (string, error) {
 	ws := workspaceDir(cfg.WorkspacesDir, repo, index)
 	branch := fmt.Sprintf("ai/issue-%d", index)
@@ -2426,6 +2795,13 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 		if _, err := runGit(ctx, cfg.GiteaToken, ws, "fetch", "--prune", "origin"); err != nil {
 			return "", fmt.Errorf("fetch: %w", err)
 		}
+	}
+
+	// Empty-repo bootstrap: a freshly created Gitea repo has no commits, so
+	// origin/main does not exist and every step below (task branch from
+	// origin/main, merge, PR base) would fail. Seed one initial commit first.
+	if err := bootstrapEmptyRepo(ctx, cfg.GiteaToken, ws); err != nil {
+		return "", fmt.Errorf("bootstrap empty repo: %w", err)
 	}
 
 	// Check out the task branch without losing its accumulated commits: prefer

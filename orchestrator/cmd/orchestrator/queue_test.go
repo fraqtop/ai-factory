@@ -100,7 +100,7 @@ func TestQueueSerializesTasks(t *testing.T) {
 
 	var running, maxConcurrent atomic.Int64
 	order := make(chan string, 3)
-	o.processTask = func(t task) {
+	o.processTask = func(t task) taskOutcome {
 		r := running.Add(1)
 		for {
 			m := maxConcurrent.Load()
@@ -111,6 +111,7 @@ func TestQueueSerializesTasks(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		running.Add(-1)
 		order <- t.key
+		return outcomeNone
 	}
 
 	// Post 3 distinct issues; all must be accepted (202) and queued.
@@ -153,7 +154,7 @@ func TestQueueParallelUpToN(t *testing.T) {
 
 	var running, maxConcurrent atomic.Int64
 	release := make(chan struct{})
-	o.processTask = func(t task) {
+	o.processTask = func(t task) taskOutcome {
 		running.Add(1)
 		for {
 			m := maxConcurrent.Load()
@@ -163,6 +164,7 @@ func TestQueueParallelUpToN(t *testing.T) {
 		}
 		<-release // block so two workers stay concurrently in-flight
 		running.Add(-1)
+		return outcomeNone
 	}
 
 	const total = 4
@@ -257,11 +259,12 @@ func TestQueuedCommentPosted(t *testing.T) {
 
 		started7 := make(chan struct{})
 		release := make(chan struct{})
-		o.processTask = func(t task) {
+		o.processTask = func(t task) taskOutcome {
 			if t.index == 7 {
 				close(started7)
 			}
 			<-release
+			return outcomeNone
 		}
 
 		cancel := startWorker(o)
@@ -304,7 +307,7 @@ func TestQueuedCommentPosted(t *testing.T) {
 
 		o := newTestOrchestratorWithGitea(t, fake.URL)
 		o.cfg.MaxConcurrentTasks = 1
-		o.processTask = func(t task) {} // completes immediately, no block
+		o.processTask = func(t task) taskOutcome { return outcomeNone } // completes immediately, no block
 
 		cancel := startWorker(o)
 
@@ -368,12 +371,13 @@ func TestShutdownDrainsAndRejects(t *testing.T) {
 	var done atomic.Int64
 	started7 := make(chan struct{})
 	release := make(chan struct{})
-	o.processTask = func(t task) {
+	o.processTask = func(t task) taskOutcome {
 		if t.index == 7 {
 			close(started7)
 		}
 		<-release // block all tasks until released
 		done.Add(1)
+		return outcomeNone
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

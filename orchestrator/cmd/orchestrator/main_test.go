@@ -441,8 +441,10 @@ func TestProcessIssueDependencyGate(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"}); err != nil {
+	if outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"}); err != nil {
 		t.Fatalf("processIssue: %v", err)
+	} else if outcome != outcomeNone {
+		t.Errorf("blocked task outcome = %d, want outcomeNone", outcome)
 	}
 
 	fg.mu.Lock()
@@ -481,8 +483,10 @@ func TestProcessIssueDependencyGatePreservesSimple(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", skipArchitect: true}); err != nil {
+	if outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", skipArchitect: true}); err != nil {
 		t.Fatalf("processIssue: %v", err)
+	} else if outcome != outcomeNone {
+		t.Errorf("blocked task outcome = %d, want outcomeNone", outcome)
 	}
 
 	fg.mu.Lock()
@@ -509,8 +513,10 @@ func TestProcessIssueDependencyGatePreservesAuto(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", autoMerge: true}); err != nil {
+	if outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", autoMerge: true}); err != nil {
 		t.Fatalf("processIssue: %v", err)
+	} else if outcome != outcomeNone {
+		t.Errorf("blocked task outcome = %d, want outcomeNone", outcome)
 	}
 
 	fg.mu.Lock()
@@ -537,8 +543,10 @@ func TestProcessIssueDependencyGatePreservesSimpleAuto(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", skipArchitect: true, autoMerge: true}); err != nil {
+	if outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", skipArchitect: true, autoMerge: true}); err != nil {
 		t.Fatalf("processIssue: %v", err)
+	} else if outcome != outcomeNone {
+		t.Errorf("blocked task outcome = %d, want outcomeNone", outcome)
 	}
 
 	fg.mu.Lock()
@@ -838,6 +846,51 @@ func runTestGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
+// TestBootstrapEmptyRepo asserts the empty-repo bootstrap: a commit-less clone
+// gets one initial commit on main pushed to origin; a workspace that already
+// has commits is left untouched; the call is idempotent.
+func TestBootstrapEmptyRepo(t *testing.T) {
+	root := t.TempDir()
+	bare := filepath.Join(root, "origin.git")
+	ws := filepath.Join(root, "ws")
+	runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+	runTestGit(t, root, "clone", bare, ws)
+
+	ctx := t.Context()
+	if err := bootstrapEmptyRepo(ctx, "", ws); err != nil {
+		t.Fatalf("bootstrap empty repo: %v", err)
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", bare, "rev-list", "--count", "refs/heads/main").Output()
+	if err != nil {
+		t.Fatalf("bare repo must have refs/heads/main after bootstrap: %v", err)
+	}
+	if got := strings.TrimSpace(string(out)); got != "1" {
+		t.Errorf("commit count on origin/main = %q, want 1", got)
+	}
+	// Idempotent: a second call must not add another commit.
+	if err := bootstrapEmptyRepo(ctx, "", ws); err != nil {
+		t.Fatalf("second bootstrap: %v", err)
+	}
+	out, _ = exec.CommandContext(ctx, "git", "-C", bare, "rev-list", "--count", "refs/heads/main").Output()
+	if got := strings.TrimSpace(string(out)); got != "1" {
+		t.Errorf("commit count after second bootstrap = %q, want 1", got)
+	}
+
+	// A workspace that already has commits (nothing pushed) is untouched.
+	root2 := t.TempDir()
+	bare2 := filepath.Join(root2, "origin.git")
+	ws2 := filepath.Join(root2, "ws")
+	runTestGit(t, root2, "init", "--bare", "-b", "main", bare2)
+	runTestGit(t, root2, "clone", bare2, ws2)
+	runTestGit(t, ws2, "commit", "--allow-empty", "-m", "local only")
+	if err := bootstrapEmptyRepo(ctx, "", ws2); err != nil {
+		t.Fatalf("bootstrap with existing commits: %v", err)
+	}
+	if _, err := exec.CommandContext(ctx, "git", "-C", bare2, "rev-parse", "refs/heads/main").Output(); err == nil {
+		t.Error("bare repo must stay commit-less when the workspace already has commits")
+	}
+}
+
 // TestCollectReviewDiff asserts the diff collection: origin/main when present,
 // fallback to main...HEAD in isolated workspaces, and "" outside a repo.
 func TestCollectReviewDiff(t *testing.T) {
@@ -981,8 +1034,12 @@ func TestFinalizeAutoMergeSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0); err != nil {
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0)
+	if err != nil {
 		t.Fatalf("finalize: %v", err)
+	}
+	if !merged {
+		t.Error("finalize did not report auto-merge")
 	}
 
 	fg.mu.Lock()
@@ -1041,8 +1098,12 @@ func TestFinalizeAutoMergeFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0); err != nil {
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0)
+	if err != nil {
 		t.Fatalf("finalize must not fail on merge rejection: %v", err)
+	}
+	if merged {
+		t.Error("finalize reported auto-merge despite rejected merge")
 	}
 
 	fg.mu.Lock()
@@ -1091,8 +1152,12 @@ func TestFinalizeNoAutoMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, false, 0); err != nil {
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, false, 0)
+	if err != nil {
 		t.Fatalf("finalize: %v", err)
+	}
+	if merged {
+		t.Error("finalize reported auto-merge despite autoMerge=false")
 	}
 
 	fg.mu.Lock()
@@ -1343,8 +1408,12 @@ func TestFinalizeRevisionUpdatesExistingPR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, true, 42); err != nil {
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, true, 42)
+	if err != nil {
 		t.Fatalf("finalize revision: %v", err)
+	}
+	if merged {
+		t.Error("finalize revision reported auto-merge despite autoMerge=false")
 	}
 
 	fg.mu.Lock()
@@ -1386,8 +1455,12 @@ func TestFinalizeRevisionAutoMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, true, 42); err != nil {
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, true, 42)
+	if err != nil {
 		t.Fatalf("finalize revision auto-merge: %v", err)
+	}
+	if !merged {
+		t.Error("finalize revision did not report auto-merge")
 	}
 
 	fg.mu.Lock()
@@ -1406,5 +1479,235 @@ func TestFinalizeRevisionAutoMerge(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("revision merge comment missing: %v", fg.comments[7])
+	}
+}
+
+// ---- idle notification (Telegram) tests ----
+
+// telegramMock is a mock Telegram Bot API server capturing sendMessage calls.
+type telegramMock struct {
+	mu       sync.Mutex
+	messages []telegramMessage
+	paths    []string
+	secrets  []string
+}
+
+func (m *telegramMock) handler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg telegramMessage
+		if err := json.UnmarshalRead(r.Body, &msg); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		m.mu.Lock()
+		m.messages = append(m.messages, msg)
+		m.paths = append(m.paths, r.URL.Path)
+		m.secrets = append(m.secrets, r.Header.Get("X-Relay-Secret"))
+		m.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (m *telegramMock) count() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.messages)
+}
+
+func (m *telegramMock) last() telegramMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.messages) == 0 {
+		return telegramMessage{}
+	}
+	return m.messages[len(m.messages)-1]
+}
+
+func (m *telegramMock) path(i int) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if i >= len(m.paths) {
+		return ""
+	}
+	return m.paths[i]
+}
+
+func (m *telegramMock) secret(i int) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if i >= len(m.secrets) {
+		return ""
+	}
+	return m.secrets[i]
+}
+
+// newIdleTestOrchestrator returns an orchestrator wired to a mock Telegram
+// server with idle notification enabled (token, chat ID and timeout set).
+func newIdleTestOrchestrator(t *testing.T) (*orchestrator, *telegramMock) {
+	t.Helper()
+	mock := &telegramMock{}
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+
+	o := newTestOrchestrator(t)
+	o.cfg.TelegramBotToken = "TESTTOKEN"
+	o.cfg.TelegramChatID = "42"
+	o.cfg.TelegramAPIBase = srv.URL
+	o.cfg.IdleNotifyTimeout = time.Minute
+	o.telegramClient = newTelegramClient()
+	return o, mock
+}
+
+// rewindIdleClock stamps idleSince an hour into the past so the notify timeout
+// has elapsed deterministically, without sleeping.
+func rewindIdleClock(o *orchestrator) {
+	o.idleMu.Lock()
+	o.idleSince = time.Now().Add(-time.Hour)
+	o.idleMu.Unlock()
+}
+
+// TestIdleMonitorNoPushAtStartup asserts the monitor never pushes before the
+// first task: idleSince is zero at daemon start, so ticks stay quiet.
+func TestIdleMonitorNoPushAtStartup(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+
+	oldInterval := idleCheckInterval
+	idleCheckInterval = 2 * time.Millisecond
+	t.Cleanup(func() { idleCheckInterval = oldInterval })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		o.runIdleMonitor(ctx)
+	}()
+	time.Sleep(20 * time.Millisecond) // many ticks
+	cancel()
+	<-done
+
+	if n := mock.count(); n != 0 {
+		t.Errorf("messages sent before any task = %d, want 0", n)
+	}
+}
+
+// TestIdleMonitorSendsOnceAfterTimeout asserts that after a task completes and
+// the idle timeout elapses, exactly one message goes out with the session
+// summary; further ticks never duplicate it.
+func TestIdleMonitorSendsOnceAfterTimeout(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+
+	o.beginSession(task{key: "f/r#7", owner: "f", repo: "r", index: 7})
+	o.finishTask(outcomeCompleted)
+	rewindIdleClock(o)
+
+	o.checkIdleAndNotify(context.Background())
+	o.checkIdleAndNotify(context.Background()) // repeat tick: no duplicate
+	o.checkIdleAndNotify(context.Background())
+
+	if n := mock.count(); n != 1 {
+		t.Fatalf("messages sent = %d, want exactly 1", n)
+	}
+	msg := mock.last()
+	if msg.ChatID != "42" {
+		t.Errorf("chat_id = %q, want 42", msg.ChatID)
+	}
+	if !msg.DisableWebPagePreview {
+		t.Error("disable_web_page_preview not set")
+	}
+	for _, want := range []string{"Выполнено: 1", "авто-мерж: 0", "На ручной проверке: 1", "Без изменений: 0", "С ошибкой: 0"} {
+		if !strings.Contains(msg.Text, want) {
+			t.Errorf("message text missing %q:\n%s", want, msg.Text)
+		}
+	}
+	if p := mock.path(0); p != "/botTESTTOKEN/sendMessage" {
+		t.Errorf("request path = %q, want /botTESTTOKEN/sendMessage", p)
+	}
+}
+
+// TestIdleMonitorResetsSessionOnNewTask asserts a new task after an idle period
+// resets the session counters and the next idle push reports only the new
+// session's outcomes.
+func TestIdleMonitorResetsSessionOnNewTask(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+
+	// Session 1: one completed task, then idle -> first push.
+	o.beginSession(task{key: "f/r#7", owner: "f", repo: "r", index: 7})
+	o.finishTask(outcomeCompleted)
+	rewindIdleClock(o)
+	o.checkIdleAndNotify(context.Background())
+	if n := mock.count(); n != 1 {
+		t.Fatalf("first session messages = %d, want 1", n)
+	}
+
+	// Session 2: a new task resets the counters; after it finishes and goes
+	// idle again, the push must report only session 2.
+	o.beginSession(task{key: "f/r#8", owner: "f", repo: "r", index: 8})
+	o.finishTask(outcomeAutoMerged)
+	rewindIdleClock(o)
+	o.checkIdleAndNotify(context.Background())
+
+	if n := mock.count(); n != 2 {
+		t.Fatalf("messages sent = %d, want 2 (one per session)", n)
+	}
+	msg := mock.last()
+	if !strings.Contains(msg.Text, "Выполнено: 1") || !strings.Contains(msg.Text, "авто-мерж: 1") {
+		t.Errorf("second session summary wrong (counters not reset):\n%s", msg.Text)
+	}
+	if strings.Contains(msg.Text, "Выполнено: 2") {
+		t.Errorf("session counters accumulated across sessions:\n%s", msg.Text)
+	}
+}
+
+// TestTelegramRelayBaseAndSecret asserts a custom TELEGRAM_API_BASE (trailing
+// slash trimmed) receives the request and X-Relay-Secret is sent when configured,
+// omitted when empty.
+func TestTelegramRelayBaseAndSecret(t *testing.T) {
+	mock := &telegramMock{}
+	srv := httptest.NewServer(mock.handler())
+	t.Cleanup(srv.Close)
+
+	cfg := config{
+		TelegramBotToken:    "TESTTOKEN",
+		TelegramChatID:      "42",
+		TelegramAPIBase:     srv.URL + "/", // trailing slash must be trimmed
+		TelegramRelaySecret: "RELAYSECRET",
+	}
+	if err := sendTelegramMessage(newTelegramClient(), cfg, "hi"); err != nil {
+		t.Fatalf("send via relay: %v", err)
+	}
+	if p := mock.path(0); p != "/botTESTTOKEN/sendMessage" {
+		t.Errorf("path = %q, want /botTESTTOKEN/sendMessage", p)
+	}
+	if s := mock.secret(0); s != "RELAYSECRET" {
+		t.Errorf("X-Relay-Secret = %q, want RELAYSECRET", s)
+	}
+
+	// No secret configured: the header must be absent.
+	cfg2 := config{TelegramBotToken: "TESTTOKEN", TelegramChatID: "42", TelegramAPIBase: srv.URL}
+	if err := sendTelegramMessage(newTelegramClient(), cfg2, "hi"); err != nil {
+		t.Fatalf("send without secret: %v", err)
+	}
+	if s := mock.secret(1); s != "" {
+		t.Errorf("X-Relay-Secret = %q, want empty when not configured", s)
+	}
+}
+
+// TestSendTelegramMessageMasksToken asserts sendTelegramMessage errors never
+// carry the bot token: an unreachable API makes client.Do fail with the URL
+// (which embeds the token) in the error; the returned error must mask it.
+func TestSendTelegramMessageMasksToken(t *testing.T) {
+	cfg := config{TelegramBotToken: "SECRET123", TelegramChatID: "42"}
+	oldBase := telegramAPIBase
+	telegramAPIBase = "http://127.0.0.1:1"
+	t.Cleanup(func() { telegramAPIBase = oldBase })
+	err := sendTelegramMessage(newTelegramClient(), cfg, "hi")
+	if err == nil {
+		t.Fatal("sendTelegramMessage to unreachable API: want error, got nil")
+	}
+	if strings.Contains(err.Error(), "SECRET123") {
+		t.Errorf("error leaks the bot token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "***") {
+		t.Errorf("error does not carry the masked token marker: %v", err)
 	}
 }
