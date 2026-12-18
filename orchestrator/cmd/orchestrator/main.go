@@ -527,6 +527,15 @@ type orchestrator struct {
 	// reindexCancel cancels reindexCtx.
 	reindexCancel context.CancelFunc
 
+	// indexedMu guards lastIndexedSHA.
+	indexedMu sync.Mutex
+	// lastIndexedSHA records, per "owner/repo", the origin/main SHA at which the
+	// indexer last completed successfully (set by processIssue's indexing step and
+	// by reindexMain after merge-triggered re-indexes). A task whose workspace is
+	// already on that SHA skips the duplicate indexer run — no wasted CPU/RAM/disk
+	// on the node when main has not moved.
+	lastIndexedSHA map[string]string
+
 	// syncedRepos caches repos whose pipeline labels are already ensured, keyed
 	// "owner/repo". It is written by the startup sync (syncAllRepoLabels) and by
 	// webhook-driven ensureRepoLabelsOnce so repeated webhooks for a known repo
@@ -1478,12 +1487,9 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	}
 	slog.Info("workspace ready", "dir", ws)
 
-	// 3. Re-index the repository.
-	start := time.Now()
-	if err := runIndexer(ctx, o.cfg.IndexerBin, repo, ws); err != nil {
-		slog.Warn("indexing failed, continuing", "error", err)
-	}
-	stageDuration.WithLabelValues("indexer").Observe(time.Since(start).Seconds())
+	// 3. Re-index the repository — skipped when origin/main is unchanged since
+	// the last successful index (see indexWorkspaceIfNeeded).
+	o.indexWorkspaceIfNeeded(ctx, owner, repo, ws)
 
 	// Capture the tree the task branch starts from (origin/main as of
 	// prepareWorkspace) so a later no-diff iteration can tell "the task has no
@@ -1659,18 +1665,22 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				"iteration", iteration, "ciTimeout", o.cfg.CITimeout)
 			ciRuns.WithLabelValues(repo, "timeout").Inc()
 			commentIssue(client, owner, repo, index, fmt.Sprintf(
-				"⏳ CI не завершился за %s. Передаю задачу ревьюеру, но Pull Request будет создан только после подтверждения результата CI.",
+				"⏳ CI не завершился за %s. Pull Request будет создан только после подтверждения результата CI.",
 				o.cfg.CITimeout))
 		case "success":
 			slog.Info("CI passed")
 			ciRuns.WithLabelValues(repo, "success").Inc()
-			commentIssue(client, owner, repo, index, fmt.Sprintf("✅ CI прошёл. Запускаю ревьюера (итерация %d).", iteration))
+			commentIssue(client, owner, repo, index, "✅ CI прошёл.")
 		}
 
 		// Reviewer: hand it the issue context and a pre-collected diff so it can
 		// judge immediately instead of exploring the repository itself.
 		diffCtx := collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
 		revBrief := buildReviewerBrief(index, title, body, diffCtx, iteration)
+		// Post the stage transition unconditionally: CI may be absent, timed out
+		// or have failed to poll, and without this comment the task looks stalled
+		// until the reviewer's first heartbeat or verdict.
+		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Запускаю ревьюера (итерация %d).", iteration))
 		start = time.Now()
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
 			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief)
@@ -2275,11 +2285,65 @@ func (o *orchestrator) reindexMain(ctx context.Context, owner, repo string) {
 	if _, err := runGit(ctx, o.cfg.GiteaToken, tmpDir, "checkout", "-B", "main", "origin/main"); err != nil {
 		slog.Warn("re-index: checkout main (continuing with default branch)", "repo", repo, "error", err)
 	}
+	headSHA, _ := runGit(ctx, o.cfg.GiteaToken, tmpDir, "rev-parse", "HEAD")
 	if err := runIndexer(ctx, o.cfg.IndexerBin, repo, tmpDir); err != nil {
 		slog.Error("re-index: indexer failed", "repo", repo, "error", err)
 		return
 	}
+	// Record the indexed SHA so the next task on this repo skips a duplicate
+	// index run at pipeline start (see indexWorkspaceIfNeeded).
+	if headSHA != "" {
+		o.setLastIndexedSHA(owner, repo, headSHA)
+	}
 	slog.Info("re-index complete", "repo", repo)
+}
+
+// getLastIndexedSHA returns the origin/main SHA recorded for owner/repo at the
+// last successful index, or "" when the repo has never been indexed.
+func (o *orchestrator) getLastIndexedSHA(owner, repo string) string {
+	o.indexedMu.Lock()
+	defer o.indexedMu.Unlock()
+	return o.lastIndexedSHA[owner+"/"+repo]
+}
+
+// setLastIndexedSHA records sha as the origin/main SHA of the last successful
+// index for owner/repo. Empty shas are ignored; the map is lazily initialized.
+func (o *orchestrator) setLastIndexedSHA(owner, repo, sha string) {
+	if sha == "" {
+		return
+	}
+	o.indexedMu.Lock()
+	defer o.indexedMu.Unlock()
+	if o.lastIndexedSHA == nil {
+		o.lastIndexedSHA = make(map[string]string)
+	}
+	o.lastIndexedSHA[owner+"/"+repo] = sha
+}
+
+// indexWorkspaceIfNeeded runs the indexer for ws unless origin/main is unchanged
+// since the last successful index (processIssue step 3). Skipping avoids duplicate
+// indexer runs — and their ollama/bge-m3 load on the node — when main has not
+// moved, e.g. consecutive tasks or right after a push-triggered background
+// re-index. The skip is keyed on the origin/main SHA recorded by the last
+// successful run, which reindexMain also updates after merge-triggered re-indexes.
+func (o *orchestrator) indexWorkspaceIfNeeded(ctx context.Context, owner, repo, ws string) {
+	mainSHA, shaErr := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "origin/main")
+	if shaErr == nil && mainSHA != "" && o.getLastIndexedSHA(owner, repo) == mainSHA {
+		slog.Info("skipping indexing: origin/main unchanged since last index", "owner", owner, "repo", repo, "sha", mainSHA)
+		return
+	}
+	start := time.Now()
+	err := runIndexer(ctx, o.cfg.IndexerBin, repo, ws)
+	stageDuration.WithLabelValues("indexer").Observe(time.Since(start).Seconds())
+	if err != nil {
+		slog.Warn("indexing failed, continuing", "error", err)
+		return
+	}
+	// Only a successful run refreshes the cache: a failed index must not make the
+	// next task believe the repo is already indexed.
+	if mainSHA != "" {
+		o.setLastIndexedSHA(owner, repo, mainSHA)
+	}
 }
 
 // prWebhookClassify decides whether a pull_request webhook should trigger

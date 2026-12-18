@@ -1039,6 +1039,146 @@ func TestSyncBranchWithMainConflict(t *testing.T) {
 	}
 }
 
+// newFakeIndexer writes an executable script that appends its arguments to
+// markerPath and exits 0; it stands in for cmd/indexer in tests.
+func newFakeIndexer(t *testing.T, markerPath string) string {
+	t.Helper()
+	script := filepath.Join(t.TempDir(), "fake-indexer.sh")
+	content := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + markerPath + "\nexit 0\n"
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatalf("write fake indexer: %v", err)
+	}
+	return script
+}
+
+// gitOutput runs a git command in dir and returns its trimmed stdout.
+func gitOutput(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// serveGitRepo serves root over plain HTTP so git can clone owner/repo.git via
+// the dumb protocol (run git update-server-info on the repo first). It returns
+// the server URL.
+func serveGitRepo(t *testing.T, root string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.FileServer(http.Dir(root)))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// TestLastIndexedSHA asserts the per-repo SHA cache: lazy init, isolation
+// between owner/repo keys, empty shas ignored, and concurrent access safety.
+func TestLastIndexedSHA(t *testing.T) {
+	o := &orchestrator{}
+	if got := o.getLastIndexedSHA("f", "r"); got != "" {
+		t.Errorf("getLastIndexedSHA on fresh orchestrator = %q, want empty", got)
+	}
+	o.setLastIndexedSHA("f", "r", "sha-r")
+	o.setLastIndexedSHA("f", "other", "sha-other")
+	o.setLastIndexedSHA("g", "r", "sha-g")
+	if got := o.getLastIndexedSHA("f", "r"); got != "sha-r" {
+		t.Errorf("getLastIndexedSHA(f, r) = %q, want sha-r", got)
+	}
+	if got := o.getLastIndexedSHA("f", "other"); got != "sha-other" {
+		t.Errorf("getLastIndexedSHA(f, other) = %q, want sha-other (isolation)", got)
+	}
+	if got := o.getLastIndexedSHA("g", "r"); got != "sha-g" {
+		t.Errorf("getLastIndexedSHA(g, r) = %q, want sha-g (isolation)", got)
+	}
+	// Empty shas are ignored: the previous value survives.
+	o.setLastIndexedSHA("f", "r", "")
+	if got := o.getLastIndexedSHA("f", "r"); got != "sha-r" {
+		t.Errorf("getLastIndexedSHA after empty set = %q, want sha-r", got)
+	}
+	// Concurrent readers/writers must not race (meaningful under -race).
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Go(func() {
+			o.setLastIndexedSHA("f", "r", fmt.Sprintf("sha-%d", i))
+			_ = o.getLastIndexedSHA("f", "r")
+		})
+	}
+	wg.Wait()
+}
+
+// TestIndexSkipAfterReindex asserts the end-to-end skip scenario: after a
+// successful reindexMain on commit X, the processIssue indexing step skips the
+// indexer while origin/main is still X; a new commit Y in origin/main runs the
+// indexer again and refreshes the cache to Y.
+func TestIndexSkipAfterReindex(t *testing.T) {
+	root := t.TempDir()
+	ownerDir := filepath.Join(root, "f")
+	if err := os.MkdirAll(ownerDir, 0o755); err != nil {
+		t.Fatalf("mkdir owner dir: %v", err)
+	}
+	bare := filepath.Join(ownerDir, "r.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+
+	// Seed commit X on main and publish it for dumb-HTTP cloning.
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", bare, seed)
+	runTestGit(t, seed, "config", "user.name", "Test")
+	runTestGit(t, seed, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("X\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", ".")
+	runTestGit(t, seed, "commit", "-m", "X")
+	runTestGit(t, seed, "push", "origin", "main")
+	runTestGit(t, bare, "update-server-info")
+	shaX := gitOutput(t, bare, "rev-parse", "main")
+
+	marker := filepath.Join(root, "indexer-calls.log")
+	o := &orchestrator{cfg: config{
+		GiteaURL:   serveGitRepo(t, root),
+		IndexerBin: newFakeIndexer(t, marker),
+	}}
+
+	// reindexMain on X records shaX in the cache.
+	o.reindexMain(t.Context(), "f", "r")
+	if got := o.getLastIndexedSHA("f", "r"); got != shaX {
+		t.Fatalf("lastIndexedSHA after reindexMain = %q, want %q", got, shaX)
+	}
+	// Drop the reindexMain invocation from the marker: the assertions below count
+	// only processIssue-step runs.
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("remove marker: %v", err)
+	}
+
+	// Workspace on origin/main == X: the indexer must be skipped.
+	ws := filepath.Join(root, "ws")
+	runTestGit(t, root, "clone", bare, ws)
+	o.indexWorkspaceIfNeeded(t.Context(), "f", "r", ws)
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("indexer ran despite unchanged origin/main == %s", shaX)
+	}
+
+	// New commit Y on main: fetch, then the indexer must run and refresh to Y.
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("Y\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", ".")
+	runTestGit(t, seed, "commit", "-m", "Y")
+	runTestGit(t, seed, "push", "origin", "main")
+	shaY := gitOutput(t, bare, "rev-parse", "main")
+	runTestGit(t, ws, "fetch", "origin")
+
+	o.indexWorkspaceIfNeeded(t.Context(), "f", "r", ws)
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("indexer did not run after new origin/main commit: %v", err)
+	}
+	if got := o.getLastIndexedSHA("f", "r"); got != shaY {
+		t.Errorf("lastIndexedSHA after re-index = %q, want %q", got, shaY)
+	}
+}
+
 // TestCollectReviewDiff asserts the diff collection: origin/main when present,
 // fallback to main...HEAD in isolated workspaces, and "" outside a repo.
 func TestCollectReviewDiff(t *testing.T) {
