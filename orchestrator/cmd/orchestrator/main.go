@@ -1735,6 +1735,112 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						o.cfg.CITimeout, ciGateTimeout))
 				}
 			}
+
+			// Auto-rebase onto fresh origin/main before auto-merge: main may have
+			// moved while the agents worked, and merging a stale branch would fail
+			// (or silently regress). On conflict the task goes back to the coder
+			// with the markers left in the working tree; a fast-gate or CI failure
+			// after the rebase also returns to the coder. Only when the loop budget
+			// is exhausted does it fall through to finalize with autoMerge=false
+			// (ready-for-human). A sync error never kills the task: finalize's
+			// merge fallback hands the PR to a human if the merge cannot proceed.
+			if autoMerge {
+				rebased, conflictFiles, serr := syncBranchWithMain(ctx, o.cfg.GiteaToken, ws, branch)
+				if serr != nil {
+					slog.Warn("sync with origin/main failed; proceeding to finalize", "branch", branch, "error", serr)
+				}
+				switch {
+				case len(conflictFiles) > 0:
+					if iteration >= o.cfg.MaxReviewLoops {
+						slog.Warn("conflict with origin/main unresolved at the last iteration; handing PR to human review",
+							"iteration", iteration, "files", conflictFiles)
+						commentIssue(client, owner, repo, index, fmt.Sprintf(
+							"⚠️ Ветка main обновилась, конфликт в файлах (%s) не разрешён — итерации исчерпаны. Передаю PR на ручное ревью.",
+							strings.Join(conflictFiles, ", ")))
+						autoMerge = false
+					} else {
+						// Merge origin/main into the branch WITHOUT committing so the
+						// standard conflict markers land in the working tree for the
+						// coder. A conflict error here is expected: never abort — the
+						// markers must survive into the next iteration.
+						if _, merr := runGit(ctx, o.cfg.GiteaToken, ws, "merge", "--no-commit", "--no-ff", "origin/main"); merr != nil {
+							slog.Warn("git merge origin/main left conflicts in the working tree (expected)", "error", merr)
+						}
+						commentIssue(client, owner, repo, index, fmt.Sprintf(
+							"⚠️ Ветка main обновилась, возник конфликт в файлах (%s). Возвращаю кодеру для разрешения конфликта (итерация %d).",
+							strings.Join(conflictFiles, ", "), iteration+1))
+						feedback += fmt.Sprintf("\n[rebase-conflict] Branch main was updated while this task was running, causing merge conflicts in:\n- %s\nResolve all conflict markers (<<<<<<< / ======= / >>>>>>>) in the working tree while preserving both the main branch changes and this issue's implementation, then run go test and go vet.\n", strings.Join(conflictFiles, "\n- "))
+						continue
+					}
+				case rebased:
+					gateFeedback, passed := runFastGate(ctx, ws)
+					if !passed {
+						slog.Warn("fast gate failed after rebase onto origin/main", "iteration", iteration)
+						if iteration >= o.cfg.MaxReviewLoops {
+							autoMerge = false
+						} else {
+							commentIssue(client, owner, repo, index, fmt.Sprintf(
+								"⚡ Локальная проверка (gofmt / go vet) после ребейза на свежий main не пройдена — возвращаю кодеру (итерация %d).", iteration))
+							feedback += "\n[fast-gate-after-rebase]\n" + gateFeedback + "\n"
+							continue
+						}
+					}
+					if autoMerge {
+						if _, err := runGit(ctx, o.cfg.GiteaToken, ws, "push", "--force-with-lease", "-u", "origin", branch); err != nil {
+							return outcomeNone, fmt.Errorf("git push after rebase: %w", err)
+						}
+						headSHA, err = runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "HEAD")
+						if err != nil {
+							return outcomeNone, fmt.Errorf("git rev-parse HEAD (after rebase): %w", err)
+						}
+						commentIssue(client, owner, repo, index, "🔄 Ветка автоматически обновлена поверх свежего main (rebase). Проверяю CI перед авто-мержем.")
+						if outcome != "none" {
+							rebaseFb, rebaseOut, rcErr := pollCI(ctx, client, owner, repo, headSHA, o.cfg.CITimeout)
+							if rcErr != nil {
+								slog.Warn("CI polling after rebase failed", "error", rcErr)
+							}
+							if rebaseOut == "timeout" {
+								// The main poll ran out of budget while jobs were still
+								// running: give CI a final short window via the gate,
+								// mirroring the pre-finalize gate semantics.
+								gateOut, gateFb := checkCIGate(ctx, client, owner, repo, headSHA, ciGateTimeout)
+								if ctx.Err() != nil {
+									// Human paused during the gate wait (ai-paused cancels
+									// the task context): unwind as a pause instead of
+									// finalizing or failing.
+									slog.Info("CI gate after rebase interrupted by task cancellation", "iteration", iteration)
+									return outcomeNone, ctx.Err()
+								}
+								switch {
+								case gateOut == "failure":
+									rebaseFb, rebaseOut = gateFb, "failure"
+								case gateOut != "success" && gateOut != "none":
+									// Still unresolved at the final gate: fail-safe — hand
+									// the PR to a human instead of merging unconfirmed CI.
+									slog.Warn("CI unresolved after rebase at the final gate; handing PR to human review",
+										"iteration", iteration, "gateTimeout", ciGateTimeout)
+									commentIssue(client, owner, repo, index, fmt.Sprintf(
+										"⏳ CI после ребейза не подтверждён за %s (основной таймаут) и %s (финальная проверка). Передаю PR на ручное ревью.",
+										o.cfg.CITimeout, ciGateTimeout))
+									autoMerge = false
+								}
+							}
+							if rebaseOut == "failure" {
+								slog.Warn("CI failed after rebase onto origin/main", "iteration", iteration)
+								if iteration >= o.cfg.MaxReviewLoops {
+									autoMerge = false
+								} else {
+									commentIssue(client, owner, repo, index, fmt.Sprintf(
+										"⚠️ CI не прошёл после ребейза на свежий main. Возвращаю кодеру (итерация %d).", iteration))
+									feedback += rebaseFb
+									continue
+								}
+							}
+						}
+					}
+				}
+			}
+
 			merged, ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex)
 			if ferr != nil {
 				return outcomeNone, ferr
@@ -2949,6 +3055,46 @@ func maskSecret(s, token string) string {
 		return s
 	}
 	return strings.ReplaceAll(s, token, "***")
+}
+
+// syncBranchWithMain fetches origin and, when origin/main carries commits that
+// HEAD does not have, rebases the current branch onto it. It reports whether a
+// rebase happened and — when the rebase stopped on conflicts — the conflicting
+// files, with the rebase state cleanly aborted so the workspace stays usable.
+// A rebase failure that is not a conflict (e.g. a dirty tree) is returned as
+// err; behind==0 short-circuits without touching the branch.
+func syncBranchWithMain(ctx context.Context, token, ws, branch string) (rebased bool, conflictFiles []string, err error) {
+	// Safety abort: a previous iteration may have left an unfinished
+	// merge --no-commit (MERGE_HEAD) in the workspace for the coder to resolve;
+	// git rebase refuses to run while MERGE_HEAD exists. The error is ignored
+	// when no merge is in progress.
+	_, _ = runGit(ctx, token, ws, "merge", "--abort")
+	if _, ferr := runGit(ctx, token, ws, "fetch", "--prune", "origin"); ferr != nil {
+		return false, nil, fmt.Errorf("git fetch: %w", ferr)
+	}
+	behindStr, err := runGit(ctx, token, ws, "rev-list", "--count", "HEAD..origin/main")
+	if err != nil {
+		return false, nil, fmt.Errorf("git rev-list HEAD..origin/main: %w", err)
+	}
+	if strings.TrimSpace(behindStr) == "0" {
+		return false, nil, nil
+	}
+	if _, rebaseErr := runGit(ctx, token, ws, "rebase", "origin/main"); rebaseErr != nil {
+		unmerged, _ := runGit(ctx, token, ws, "diff", "--name-only", "--diff-filter=U")
+		for line := range strings.SplitSeq(unmerged, "\n") {
+			if f := strings.TrimSpace(line); f != "" {
+				conflictFiles = append(conflictFiles, f)
+			}
+		}
+		if _, aerr := runGit(ctx, token, ws, "rebase", "--abort"); aerr != nil {
+			slog.Warn("git rebase --abort failed", "branch", branch, "error", aerr)
+		}
+		if len(conflictFiles) > 0 {
+			return false, conflictFiles, nil
+		}
+		return false, nil, rebaseErr
+	}
+	return true, nil, nil
 }
 
 // resolveCoderResult inspects the working tree after a coder run and reports

@@ -891,6 +891,154 @@ func TestBootstrapEmptyRepo(t *testing.T) {
 	}
 }
 
+// newSyncTestRepo builds a bare origin with one commit on main plus a clone
+// whose task branch ai/issue-1 carries one commit touching a.txt. It returns
+// the bare path and the workspace path.
+func newSyncTestRepo(t *testing.T) (bare, ws string) {
+	t.Helper()
+	root := t.TempDir()
+	bare = filepath.Join(root, "origin.git")
+	ws = filepath.Join(root, "ws")
+	runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+	runTestGit(t, root, "clone", bare, ws)
+	runTestGit(t, ws, "config", "user.name", "Test")
+	runTestGit(t, ws, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write base file: %v", err)
+	}
+	runTestGit(t, ws, "add", ".")
+	runTestGit(t, ws, "commit", "-m", "initial")
+	runTestGit(t, ws, "push", "-u", "origin", "main")
+	runTestGit(t, ws, "checkout", "-b", "ai/issue-1")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("task\n"), 0o644); err != nil {
+		t.Fatalf("write task file: %v", err)
+	}
+	runTestGit(t, ws, "add", ".")
+	runTestGit(t, ws, "commit", "-m", "task commit")
+	return bare, ws
+}
+
+// pushMainCommit clones the bare origin into a scratch dir, applies fn to its
+// working tree, commits on main and pushes — moving origin/main behind the
+// task branch's back.
+func pushMainCommit(t *testing.T, bare string, fn func(dir string)) {
+	t.Helper()
+	root := t.TempDir()
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", bare, seed)
+	runTestGit(t, seed, "config", "user.name", "Test")
+	runTestGit(t, seed, "config", "user.email", "test@example.com")
+	fn(seed)
+	runTestGit(t, seed, "add", "-A")
+	runTestGit(t, seed, "commit", "-m", "main update")
+	runTestGit(t, seed, "push", "origin", "main")
+}
+
+// testGitOK reports whether a git command succeeds in dir (negative checks).
+func testGitOK(t *testing.T, dir string, args ...string) bool {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	return cmd.Run() == nil
+}
+
+// gitCount runs a git command in dir and parses its integer output.
+func gitCount(t *testing.T, dir string, args ...string) int {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("parse git output %q: %v", out, err)
+	}
+	return n
+}
+
+// TestSyncBranchWithMainUpToDate asserts the short-circuit: when origin/main
+// has no commits missing from HEAD, nothing is rebased and no error is raised.
+func TestSyncBranchWithMainUpToDate(t *testing.T) {
+	_, ws := newSyncTestRepo(t)
+	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1")
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if rebased {
+		t.Error("rebased = true, want false when origin/main has no new commits")
+	}
+	if files != nil {
+		t.Errorf("conflictFiles = %v, want nil", files)
+	}
+}
+
+// TestSyncBranchWithMainRebase asserts the happy path: a non-conflicting commit
+// on origin/main triggers a rebase that lands the task commits on top of the
+// fresh main, preserving the task's own change.
+func TestSyncBranchWithMainRebase(t *testing.T) {
+	bare, ws := newSyncTestRepo(t)
+	pushMainCommit(t, bare, func(dir string) {
+		if err := os.WriteFile(filepath.Join(dir, "other.txt"), []byte("main\n"), 0o644); err != nil {
+			t.Fatalf("write other file: %v", err)
+		}
+	})
+	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1")
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if !rebased {
+		t.Error("rebased = false, want true after a non-conflicting origin/main commit")
+	}
+	if files != nil {
+		t.Errorf("conflictFiles = %v, want nil", files)
+	}
+	if !testGitOK(t, ws, "merge-base", "--is-ancestor", "origin/main", "HEAD") {
+		t.Error("HEAD is not based on the fresh origin/main after rebase")
+	}
+	if n := gitCount(t, ws, "rev-list", "--count", "origin/main..HEAD"); n != 1 {
+		t.Errorf("commits on top of origin/main = %d, want 1", n)
+	}
+	data, err := os.ReadFile(filepath.Join(ws, "a.txt"))
+	if err != nil || strings.TrimSpace(string(data)) != "task" {
+		t.Errorf("a.txt after rebase = %q (err %v), want the task change preserved", data, err)
+	}
+}
+
+// TestSyncBranchWithMainConflict asserts the conflict path: a same-line change
+// on both sides reports the conflicting file and leaves the rebase state
+// cleanly aborted (no rebase in progress, clean working tree).
+func TestSyncBranchWithMainConflict(t *testing.T) {
+	bare, ws := newSyncTestRepo(t)
+	pushMainCommit(t, bare, func(dir string) {
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("main-change\n"), 0o644); err != nil {
+			t.Fatalf("write a.txt: %v", err)
+		}
+	})
+	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1")
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if rebased {
+		t.Error("rebased = true, want false on conflict")
+	}
+	if !slices.Equal(files, []string{"a.txt"}) {
+		t.Errorf("conflictFiles = %v, want [a.txt]", files)
+	}
+	if testGitOK(t, ws, "rev-parse", "--verify", "REBASE_HEAD") {
+		t.Error("rebase state still present after syncBranchWithMain")
+	}
+	status, err := runGit(t.Context(), "", ws, "status", "--porcelain")
+	if err != nil {
+		t.Fatalf("git status: %v", err)
+	}
+	if strings.TrimSpace(status) != "" {
+		t.Errorf("working tree not clean after aborted rebase: %q", status)
+	}
+}
+
 // TestCollectReviewDiff asserts the diff collection: origin/main when present,
 // fallback to main...HEAD in isolated workspaces, and "" outside a repo.
 func TestCollectReviewDiff(t *testing.T) {
