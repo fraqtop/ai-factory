@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	codegitea "code.gitea.io/sdk/gitea"
 )
 
 // TestSelectCoderAgent asserts the escalation ladder mapping: iteration 1 uses
@@ -119,10 +121,20 @@ func TestRunFastGateVetFailure(t *testing.T) {
 
 // ---- dependency gate tests ----
 
+// mergeCall records one POST /pulls/{index}/merge invocation as the SDK sends
+// it, so finalize tests can assert style, message and branch deletion.
+type mergeCall struct {
+	style        string
+	title        string
+	message      string
+	deleteBranch bool
+}
+
 // fakeGitea is a minimal in-memory Gitea API for dependency-gate tests. It
 // serves the endpoints the orchestrator touches: label list/add/remove, issue
-// comments, the dependencies endpoint and the open-issue list. Raw JSON strings
-// keep the fixtures readable; recorded calls are asserted after the fact.
+// comments, the dependencies endpoint, the open-issue list and (for finalize
+// tests) PR creation, merge and review requests. Raw JSON strings keep the
+// fixtures readable; recorded calls are asserted after the fact.
 type fakeGitea struct {
 	mu         sync.Mutex
 	labelsJSON string            // GET /labels response
@@ -132,14 +144,21 @@ type fakeGitea struct {
 	removed    map[int64][]int64 // issue -> label IDs removed via DELETE
 	comments   map[int64][]string
 	listHits   int // GET /issues list call count
+
+	failMerge      bool                  // merge endpoint answers 409 instead of merging
+	prsCreated     int                   // POST /pulls call count
+	merges         map[int64][]mergeCall // PR index -> recorded merge calls
+	reviewRequests map[int64][]string    // PR index -> requested reviewers
 }
 
 func newFakeGitea() *fakeGitea {
 	return &fakeGitea{
-		depsJSON: map[int64]string{},
-		added:    map[int64][]int64{},
-		removed:  map[int64][]int64{},
-		comments: map[int64][]string{},
+		depsJSON:       map[int64]string{},
+		added:          map[int64][]int64{},
+		removed:        map[int64][]int64{},
+		comments:       map[int64][]string{},
+		merges:         map[int64][]mergeCall{},
+		reviewRequests: map[int64][]string{},
 	}
 }
 
@@ -196,6 +215,46 @@ func (fg *fakeGitea) handler() http.Handler {
 			fg.comments[n] = append(fg.comments[n], c.Body)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"id":1}`)
+		case len(parts) == 1 && parts[0] == "pulls" && r.Method == http.MethodPost:
+			fg.prsCreated++
+			w.Header().Set("Content-Type", "application/json")
+			// The SDK parses PullRequest.Index from the "number" field.
+			fmt.Fprint(w, `{"number":42,"html_url":"http://fake.local/f/r/pulls/42"}`)
+		case len(parts) == 3 && parts[0] == "pulls" && parts[2] == "merge" && r.Method == http.MethodPost:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			var opt struct {
+				Do                     string `json:"Do"`
+				MergeTitleField        string `json:"MergeTitleField"`
+				MergeMessageField      string `json:"MergeMessageField"`
+				DeleteBranchAfterMerge *bool  `json:"delete_branch_after_merge"`
+			}
+			if err := json.UnmarshalRead(r.Body, &opt); err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			fg.merges[n] = append(fg.merges[n], mergeCall{
+				style:        opt.Do,
+				title:        opt.MergeTitleField,
+				message:      opt.MergeMessageField,
+				deleteBranch: opt.DeleteBranchAfterMerge != nil && *opt.DeleteBranchAfterMerge,
+			})
+			if fg.failMerge {
+				w.WriteHeader(http.StatusConflict)
+				fmt.Fprint(w, `{"message":"Unable to merge: branch has conflicts"}`)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		case len(parts) == 3 && parts[0] == "pulls" && parts[2] == "requested_reviewers" && r.Method == http.MethodPost:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			var opt struct {
+				Reviewers []string `json:"reviewers"`
+			}
+			if err := json.UnmarshalRead(r.Body, &opt); err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			fg.reviewRequests[n] = append(fg.reviewRequests[n], opt.Reviewers...)
+			w.WriteHeader(http.StatusAccepted)
 		default:
 			http.NotFound(w, r)
 		}
@@ -212,7 +271,9 @@ const allLabelsJSON = `[
 	{"id":5,"name":"ai-simple","color":"#bfd4f2"},
 	{"id":6,"name":"ai-no-changes","color":"#c5def5"},
 	{"id":7,"name":"ai-paused","color":"#d4c5f9"},
-	{"id":8,"name":"ai-blocked","color":"#e99695"}
+	{"id":8,"name":"ai-blocked","color":"#e99695"},
+	{"id":9,"name":"ai-auto","color":"#1a7f37"},
+	{"id":10,"name":"ai-simple-auto","color":"#8250df"}
 ]`
 
 // newDepTestOrchestrator builds an orchestrator pointed at a fake Gitea, with
@@ -264,7 +325,8 @@ func TestGetOpenDependencies(t *testing.T) {
 }
 
 // TestListBlockedIssues asserts client-side filtering by the ai-blocked label
-// name over the open-issue list, and that surviving trigger labels are reported.
+// name over the open-issue list, and that surviving trigger labels (including
+// ai-auto/ai-simple-auto) are reported.
 func TestListBlockedIssues(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/repos/f/r/issues" {
@@ -274,7 +336,9 @@ func TestListBlockedIssues(t *testing.T) {
 		fmt.Fprint(w, `[
 			{"number":20,"labels":[{"id":8,"name":"ai-blocked"},{"id":5,"name":"ai-simple"}]},
 			{"number":21,"labels":[{"id":8,"name":"ai-blocked"}]},
-			{"number":30,"labels":[{"id":1,"name":"ai-ready"}]}
+			{"number":30,"labels":[{"id":1,"name":"ai-ready"}]},
+			{"number":40,"labels":[{"id":8,"name":"ai-blocked"},{"id":9,"name":"ai-auto"}]},
+			{"number":41,"labels":[{"id":8,"name":"ai-blocked"},{"id":10,"name":"ai-simple-auto"}]}
 		]`)
 	}))
 	defer srv.Close()
@@ -283,14 +347,20 @@ func TestListBlockedIssues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listBlockedIssues: %v", err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("blocked issues = %v, want 2 entries (20, 21)", got)
+	if len(got) != 4 {
+		t.Fatalf("blocked issues = %v, want 4 entries (20, 21, 40, 41)", got)
 	}
-	if got[0].number != 20 || !got[0].hasSimple || got[0].hasReady {
-		t.Errorf("issue 20 = %+v, want number=20 hasSimple=true hasReady=false", got[0])
+	if got[0].number != 20 || !got[0].hasSimple || got[0].hasReady || got[0].hasAuto || got[0].hasSimpleAuto {
+		t.Errorf("issue 20 = %+v, want number=20 hasSimple=true, other triggers false", got[0])
 	}
-	if got[1].number != 21 || got[1].hasSimple || got[1].hasReady {
-		t.Errorf("issue 21 = %+v, want number=21 hasSimple=false hasReady=false", got[1])
+	if got[1].number != 21 || got[1].hasSimple || got[1].hasReady || got[1].hasAuto || got[1].hasSimpleAuto {
+		t.Errorf("issue 21 = %+v, want number=21 all triggers false", got[1])
+	}
+	if got[2].number != 40 || !got[2].hasAuto || got[2].hasReady || got[2].hasSimple || got[2].hasSimpleAuto {
+		t.Errorf("issue 40 = %+v, want number=40 hasAuto=true, other triggers false", got[2])
+	}
+	if got[3].number != 41 || !got[3].hasSimpleAuto || got[3].hasReady || got[3].hasSimple || got[3].hasAuto {
+		t.Errorf("issue 41 = %+v, want number=41 hasSimpleAuto=true, other triggers false", got[3])
 	}
 }
 
@@ -314,7 +384,7 @@ func TestProcessIssueDependencyGate(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", false); err != nil {
+	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", false, false); err != nil {
 		t.Fatalf("processIssue: %v", err)
 	}
 
@@ -354,7 +424,7 @@ func TestProcessIssueDependencyGatePreservesSimple(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", true); err != nil {
+	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", true, false); err != nil {
 		t.Fatalf("processIssue: %v", err)
 	}
 
@@ -371,22 +441,82 @@ func TestProcessIssueDependencyGatePreservesSimple(t *testing.T) {
 	}
 }
 
+// TestProcessIssueDependencyGatePreservesAuto asserts the gate re-adds ai-auto
+// (not ai-ready) when the task was queued with autoMerge=true, so the issue
+// keeps its full-pipeline + auto-merge routing through the block/unblock cycle.
+func TestProcessIssueDependencyGatePreservesAuto(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.depsJSON[7] = `[{"number":12,"state":"open"}]`
+	srv := httptest.NewServer(fg.handler())
+	defer srv.Close()
+
+	o := newDepTestOrchestrator(t, srv.URL)
+	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", false, true); err != nil {
+		t.Fatalf("processIssue: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if !slices.Contains(fg.added[7], 8) {
+		t.Errorf("ai-blocked (id 8) not added to issue 7; added = %v", fg.added[7])
+	}
+	if !slices.Contains(fg.added[7], 9) {
+		t.Errorf("ai-auto (id 9) not re-added to issue 7; added = %v", fg.added[7])
+	}
+	if slices.Contains(fg.added[7], 1) || slices.Contains(fg.added[7], 5) || slices.Contains(fg.added[7], 10) {
+		t.Errorf("wrong trigger re-added despite autoMerge; added = %v", fg.added[7])
+	}
+}
+
+// TestProcessIssueDependencyGatePreservesSimpleAuto asserts the gate re-adds
+// ai-simple-auto when the task was queued with skipArchitect=true and
+// autoMerge=true, so the issue keeps its coder-only + auto-merge routing.
+func TestProcessIssueDependencyGatePreservesSimpleAuto(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.depsJSON[7] = `[{"number":12,"state":"open"}]`
+	srv := httptest.NewServer(fg.handler())
+	defer srv.Close()
+
+	o := newDepTestOrchestrator(t, srv.URL)
+	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", true, true); err != nil {
+		t.Fatalf("processIssue: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if !slices.Contains(fg.added[7], 8) {
+		t.Errorf("ai-blocked (id 8) not added to issue 7; added = %v", fg.added[7])
+	}
+	if !slices.Contains(fg.added[7], 10) {
+		t.Errorf("ai-simple-auto (id 10) not re-added to issue 7; added = %v", fg.added[7])
+	}
+	if slices.Contains(fg.added[7], 1) || slices.Contains(fg.added[7], 5) || slices.Contains(fg.added[7], 9) {
+		t.Errorf("wrong trigger re-added despite skipArchitect+autoMerge; added = %v", fg.added[7])
+	}
+}
+
 // TestUnblockDependents asserts only issues whose blockers are all closed get
 // re-queued (ai-blocked off, comment); a legacy blocked issue without a
 // surviving trigger label also gets ai-ready, while an issue whose trigger
-// label was preserved by the gate keeps it and gets no ai-ready. Still-blocked
-// issues are left untouched.
+// label was preserved by the gate (ai-simple, ai-auto or ai-simple-auto) keeps
+// it and gets no ai-ready. Still-blocked issues are left untouched.
 func TestUnblockDependents(t *testing.T) {
 	fg := newFakeGitea()
 	fg.labelsJSON = allLabelsJSON
 	fg.issuesJSON = `[
 		{"number":20,"labels":[{"id":8,"name":"ai-blocked"}]},
 		{"number":21,"labels":[{"id":8,"name":"ai-blocked"}]},
-		{"number":22,"labels":[{"id":8,"name":"ai-blocked"},{"id":5,"name":"ai-simple"}]}
+		{"number":22,"labels":[{"id":8,"name":"ai-blocked"},{"id":5,"name":"ai-simple"}]},
+		{"number":23,"labels":[{"id":8,"name":"ai-blocked"},{"id":9,"name":"ai-auto"}]},
+		{"number":24,"labels":[{"id":8,"name":"ai-blocked"},{"id":10,"name":"ai-simple-auto"}]}
 	]`
 	fg.depsJSON[20] = `[{"number":12,"state":"open"}]` // still blocked
 	fg.depsJSON[21] = `[]`                             // unblocked, legacy (no trigger label)
-	fg.depsJSON[22] = `[]`                             // unblocked, trigger preserved
+	fg.depsJSON[22] = `[]`                             // unblocked, ai-simple preserved
+	fg.depsJSON[23] = `[]`                             // unblocked, ai-auto preserved
+	fg.depsJSON[24] = `[]`                             // unblocked, ai-simple-auto preserved
 	srv := httptest.NewServer(fg.handler())
 	defer srv.Close()
 
@@ -404,14 +534,16 @@ func TestUnblockDependents(t *testing.T) {
 	if len(fg.comments[21]) != 1 || !strings.Contains(fg.comments[21][0], "Все блокирующие задачи закрыты") {
 		t.Errorf("unblock comment missing/wrong for issue 21: %v", fg.comments[21])
 	}
-	if !slices.Contains(fg.removed[22], 8) {
-		t.Errorf("ai-blocked not removed from issue 22; removed = %v", fg.removed[22])
-	}
-	if slices.Contains(fg.added[22], 1) {
-		t.Errorf("ai-ready added to issue 22 despite preserved ai-simple; added = %v", fg.added[22])
-	}
-	if len(fg.comments[22]) != 1 || !strings.Contains(fg.comments[22][0], "Все блокирующие задачи закрыты") {
-		t.Errorf("unblock comment missing/wrong for issue 22: %v", fg.comments[22])
+	for _, num := range []int64{22, 23, 24} {
+		if !slices.Contains(fg.removed[num], 8) {
+			t.Errorf("ai-blocked not removed from issue %d; removed = %v", num, fg.removed[num])
+		}
+		if slices.Contains(fg.added[num], 1) {
+			t.Errorf("ai-ready added to issue %d despite preserved trigger label; added = %v", num, fg.added[num])
+		}
+		if len(fg.comments[num]) != 1 || !strings.Contains(fg.comments[num][0], "Все блокирующие задачи закрыты") {
+			t.Errorf("unblock comment missing/wrong for issue %d: %v", num, fg.comments[num])
+		}
 	}
 	if len(fg.removed[20]) != 0 || len(fg.added[20]) != 0 || len(fg.comments[20]) != 0 {
 		t.Errorf("still-blocked issue 20 touched: removed=%v added=%v comments=%v", fg.removed[20], fg.added[20], fg.comments[20])
@@ -763,5 +895,167 @@ func TestBuildReviewerBriefEmptyDiff(t *testing.T) {
 	brief := buildReviewerBrief(3, "T", "B", "   ", 1)
 	if !strings.Contains(brief, "No pre-collected diff is available") {
 		t.Error("empty diffContext must produce the fallback note")
+	}
+}
+
+// newFinalizeTestOrchestrator builds an orchestrator wired to a fakeGitea
+// server for finalize tests: human reviewer set (distinct from the bot) so the
+// review-request path is exercised, workspace dir in a temp folder.
+func newFinalizeTestOrchestrator(t *testing.T, fg *fakeGitea) (*orchestrator, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(fg.handler())
+	t.Cleanup(srv.Close)
+	o := newDepTestOrchestrator(t, srv.URL)
+	o.cfg.HumanReviewer = "human"
+	o.botUser = "bot"
+	return o, srv
+}
+
+// TestFinalizeAutoMergeSuccess asserts the auto-merge path: PR created, merged
+// with squash style carrying "Closes #N" and branch deletion, ai-in-progress
+// removed, auto-merge comment posted — and NO ready-for-human label, no review
+// request and no plain link comment (the task never reaches human review).
+func TestFinalizeAutoMergeSuccess(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if fg.prsCreated != 1 {
+		t.Errorf("prsCreated = %d, want 1", fg.prsCreated)
+	}
+	calls := fg.merges[42]
+	if len(calls) != 1 {
+		t.Fatalf("merge calls = %d, want 1", len(calls))
+	}
+	mc := calls[0]
+	if mc.style != "squash" {
+		t.Errorf("merge style = %q, want squash", mc.style)
+	}
+	if mc.title != "feat: title (#7)" {
+		t.Errorf("merge title = %q, want %q", mc.title, "feat: title (#7)")
+	}
+	if mc.message != "Closes #7" {
+		t.Errorf("merge message = %q, want %q", mc.message, "Closes #7")
+	}
+	if !mc.deleteBranch {
+		t.Error("delete_branch_after_merge not set")
+	}
+	if slices.Contains(fg.added[7], 3) || slices.Contains(fg.added[42], 3) {
+		t.Errorf("ready-for-human added despite auto-merge: issue=%v pr=%v", fg.added[7], fg.added[42])
+	}
+	if len(fg.reviewRequests[42]) != 0 {
+		t.Errorf("review requests = %v, want none on auto-merge", fg.reviewRequests[42])
+	}
+	if !slices.Contains(fg.removed[7], 2) {
+		t.Errorf("ai-in-progress (id 2) not removed from issue 7; removed = %v", fg.removed[7])
+	}
+	found := false
+	for _, c := range fg.comments[7] {
+		if strings.Contains(c, "слит в main") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("auto-merge comment missing: %v", fg.comments[7])
+	}
+}
+
+// TestFinalizeAutoMergeFallback asserts that a rejected merge (409, e.g. a
+// conflict on main) does NOT fail the task: finalize falls back to the standard
+// human-review path — ready-for-human on PR and issue, review request, fallback
+// comment — and posts no auto-merge success comment.
+func TestFinalizeAutoMergeFallback(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.failMerge = true
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true); err != nil {
+		t.Fatalf("finalize must not fail on merge rejection: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if len(fg.merges[42]) != 1 {
+		t.Errorf("merge calls = %d, want 1 attempt", len(fg.merges[42]))
+	}
+	if !slices.Contains(fg.added[7], 3) {
+		t.Errorf("ready-for-human (id 3) not added to issue 7 on fallback; added = %v", fg.added[7])
+	}
+	if !slices.Contains(fg.added[42], 3) {
+		t.Errorf("ready-for-human (id 3) not added to PR 42 on fallback; added = %v", fg.added[42])
+	}
+	if !slices.Contains(fg.reviewRequests[42], "human") {
+		t.Errorf("review request for human missing on fallback: %v", fg.reviewRequests[42])
+	}
+	if !slices.Contains(fg.removed[7], 2) {
+		t.Errorf("ai-in-progress (id 2) not removed from issue 7; removed = %v", fg.removed[7])
+	}
+	fallback, success := false, false
+	for _, c := range fg.comments[7] {
+		if strings.Contains(c, "не удался") {
+			fallback = true
+		}
+		if strings.Contains(c, "слит в main") {
+			success = true
+		}
+	}
+	if !fallback {
+		t.Errorf("fallback comment missing: %v", fg.comments[7])
+	}
+	if success {
+		t.Error("auto-merge success comment posted despite rejected merge")
+	}
+}
+
+// TestFinalizeNoAutoMerge asserts the standard path is untouched when
+// autoMerge=false: no merge call, ready-for-human on PR and issue, review
+// request, plain link comment.
+func TestFinalizeNoAutoMerge(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if len(fg.merges[42]) != 0 {
+		t.Errorf("merge called despite autoMerge=false: %v", fg.merges[42])
+	}
+	if !slices.Contains(fg.added[7], 3) || !slices.Contains(fg.added[42], 3) {
+		t.Errorf("ready-for-human missing: issue=%v pr=%v", fg.added[7], fg.added[42])
+	}
+	if !slices.Contains(fg.reviewRequests[42], "human") {
+		t.Errorf("review request for human missing: %v", fg.reviewRequests[42])
+	}
+	found := false
+	for _, c := range fg.comments[7] {
+		if strings.Contains(c, "Pull Request создан") && !strings.Contains(c, "слит") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("plain link comment missing: %v", fg.comments[7])
 	}
 }

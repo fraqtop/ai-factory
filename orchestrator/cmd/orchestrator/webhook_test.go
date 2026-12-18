@@ -452,3 +452,81 @@ func TestWebhookIgnoresBlockedIssue(t *testing.T) {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 }
+
+// TestWebhookIgnoresBlockedIssueWithAuto asserts the same ai-blocked guard
+// covers issues whose preserved trigger is ai-auto: the re-add webhook must not
+// re-queue the task while it is blocked.
+func TestWebhookIgnoresBlockedIssueWithAuto(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 8, "name": "ai-blocked"}, {"id": 9, "name": "ai-auto"}]`)
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("blocked ai-auto issue: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if n := len(o.taskQueue); n != 0 {
+		t.Errorf("len(taskQueue) = %d, want 0", n)
+	}
+}
+
+// TestWebhookTriggerLabelsMapToTaskFlags asserts each of the four trigger labels
+// queues a task with the right routing flags: ai-ready (full pipeline, human
+// review), ai-simple (coder-only), ai-auto (full pipeline + auto-merge) and
+// ai-simple-auto (coder-only + auto-merge).
+func TestWebhookTriggerLabelsMapToTaskFlags(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		labels        string
+		wantSkip      bool
+		wantAutoMerge bool
+	}{
+		{"ai-ready", `[{"id": 1, "name": "ai-ready"}]`, false, false},
+		{"ai-simple", `[{"id": 5, "name": "ai-simple"}]`, true, false},
+		{"ai-auto", `[{"id": 9, "name": "ai-auto"}]`, false, true},
+		{"ai-simple-auto", `[{"id": 10, "name": "ai-simple-auto"}]`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newTestOrchestrator(t)
+			body := issueLabelsPayload("fraq", "demo", 7, tc.labels)
+			rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+			}
+			task := drainTask(t, o)
+			if task.skipArchitect != tc.wantSkip || task.autoMerge != tc.wantAutoMerge {
+				t.Errorf("task flags = (skipArchitect=%v, autoMerge=%v), want (%v, %v)",
+					task.skipArchitect, task.autoMerge, tc.wantSkip, tc.wantAutoMerge)
+			}
+		})
+	}
+}
+
+// TestWebhookPausedWithAutoLabelResumes asserts ai-paused together with a
+// trigger label (ai-auto here) is a resume: the task is queued with its auto
+// flags instead of being treated as a pause.
+func TestWebhookPausedWithAutoLabelResumes(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 7, "name": "ai-paused"}, {"id": 9, "name": "ai-auto"}]`)
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("paused+ai-auto resume: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if !task.autoMerge || task.skipArchitect {
+		t.Errorf("resumed task flags = (skipArchitect=%v, autoMerge=%v), want (false, true)",
+			task.skipArchitect, task.autoMerge)
+	}
+}
+
+// TestWebhookPausedWithoutTriggerAborts asserts ai-paused with none of the four
+// trigger labels is a pause: acked 200 and nothing queued.
+func TestWebhookPausedWithoutTriggerAborts(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 7, "name": "ai-paused"}]`)
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pause without trigger: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if n := len(o.taskQueue); n != 0 {
+		t.Errorf("len(taskQueue) = %d, want 0", n)
+	}
+}

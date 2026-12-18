@@ -128,6 +128,14 @@ const (
 	colorAISimple = "#1d76db"
 	descAISimple  = "Trigger the pipeline straight to the coder, skipping the architect step."
 
+	labelAIAuto = "ai-auto"
+	colorAIAuto = "#1a7f37"
+	descAIAuto  = "Trigger the full AI pipeline and auto-merge the PR into main after CI and reviewer approval."
+
+	labelAISimpleAuto = "ai-simple-auto"
+	colorAISimpleAuto = "#8250df"
+	descAISimpleAuto  = "Trigger the pipeline straight to the coder (skipping scout/architect) and auto-merge into main."
+
 	labelAINoChanges = "ai-no-changes"
 	colorAINoChanges = "#0969da"
 	descAINoChanges  = "Coder produced no changes; the task may already be done and needs human review."
@@ -474,13 +482,16 @@ func (o *orchestrator) abortTask(key string) bool {
 }
 
 // task is a single pipeline unit dequeued by a worker. key is the dedup key
-// "owner/repo#N"; skipArchitect is set for ai-simple issues.
+// "owner/repo#N"; skipArchitect is set for ai-simple/ai-simple-auto issues,
+// autoMerge for ai-auto/ai-simple-auto issues (PR merged into main after CI
+// and reviewer approval instead of ready-for-human).
 type task struct {
 	key           string
 	owner, repo   string
 	index         int64
 	title, body   string
 	skipArchitect bool
+	autoMerge     bool
 }
 
 func (o *orchestrator) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -559,10 +570,11 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Gitea's native label event uses action "label_updated" (GitHub-style
 	// "labeled" never arrives) and carries no top-level label field: the issue
-	// object holds the resulting label set. Trigger when ai-ready OR ai-simple is
-	// present and ai-in-progress is not; the orchestrator adds ai-in-progress
-	// first and then best-effort removes BOTH trigger labels at pipeline start,
-	// so its own label transitions stay guarded and never re-trigger processing.
+	// object holds the resulting label set. Trigger when any of the four trigger
+	// labels (ai-ready, ai-simple, ai-auto, ai-simple-auto) is present and
+	// ai-in-progress is not; the orchestrator adds ai-in-progress first and then
+	// best-effort removes ALL trigger labels at pipeline start, so its own label
+	// transitions stay guarded and never re-trigger processing.
 	if payload.Action != "label_updated" {
 		slog.Info("webhook ignored: not a label update", "action", payload.Action)
 		w.WriteHeader(http.StatusOK)
@@ -575,6 +587,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
 
 	hasReady, hasInProgress, hasSimple, hasPaused, hasBlocked := false, false, false, false, false
+	hasAuto, hasSimpleAuto := false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -583,6 +596,10 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasInProgress = true
 		case labelAISimple:
 			hasSimple = true
+		case labelAIAuto:
+			hasAuto = true
+		case labelAISimpleAuto:
+			hasSimpleAuto = true
 		case labelAIPaused:
 			hasPaused = true
 		case labelAIBlocked:
@@ -590,13 +607,13 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Manual pause: ai-paused without a trigger label aborts the in-flight task
+	// Manual pause: ai-paused without ANY trigger label aborts the in-flight task
 	// (its context is cancelled; runTask then marks the issue paused instead of
 	// failed). Ack and return so the task is not re-queued while ai-paused sits
-	// on it. ai-paused together with ai-ready or ai-simple is a resume: it falls
-	// through to the normal queueing path, and processIssue takes ai-paused off
-	// at start.
-	if hasPaused && !hasReady && !hasSimple {
+	// on it. ai-paused together with any of the four trigger labels is a resume:
+	// it falls through to the normal queueing path, and processIssue takes
+	// ai-paused off at start.
+	if hasPaused && !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto {
 		if o.abortTask(key) {
 			slog.Info("task paused via webhook", "key", key)
 		}
@@ -616,8 +633,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !hasReady && !hasSimple {
-		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple) on issue", "issue", payload.Issue.Number)
+	if !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto {
+		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple/ai-auto/ai-simple-auto) on issue", "issue", payload.Issue.Number)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -657,7 +674,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		index:         index,
 		title:         payload.Issue.Title,
 		body:          payload.Issue.Body,
-		skipArchitect: hasSimple,
+		skipArchitect: hasSimple || hasSimpleAuto,
+		autoMerge:     hasAuto || hasSimpleAuto,
 	}
 	select {
 	case o.taskQueue <- t:
@@ -738,7 +756,7 @@ func (o *orchestrator) runTask(t task) {
 	defer o.delCancel(key)
 	defer cancel()
 
-	if err := o.processIssue(taskCtx, t.owner, t.repo, t.index, t.title, t.body, t.skipArchitect); err != nil {
+	if err := o.processIssue(taskCtx, t.owner, t.repo, t.index, t.title, t.body, t.skipArchitect, t.autoMerge); err != nil {
 		if errors.Is(err, context.Canceled) {
 			// Human pause: keep the workspace and branch on disk and mark the
 			// issue paused; a later ai-ready resumes it. Not a failure.
@@ -815,7 +833,7 @@ func (o *orchestrator) notifyDropped(owner, repo string, index int64) {
 		slog.Warn("notifyDropped: create gitea client", "error", err)
 		return
 	}
-	commentIssue(client, owner, repo, index, "⏹️ Оркестратор остановлен до начала задачи; задача снята с очереди. Снимите и заново поставьте лейбл ai-ready или ai-simple для перезапуска.")
+	commentIssue(client, owner, repo, index, "⏹️ Оркестратор остановлен до начала задачи; задача снята с очереди. Снимите и заново поставьте лейбл ai-ready, ai-simple, ai-auto или ai-simple-auto для перезапуска.")
 }
 
 func repositoryOwner(p webhookPayload) string {
@@ -896,7 +914,7 @@ func selectCoderAgent(iteration int) string {
 // processIssue runs the full pipeline for a single issue. Terminal, expected
 // outcomes (no coder changes, loops exhausted) are handled in-band with comments
 // and labels and return nil; only unexpected errors are returned.
-func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, index int64, title, body string, skipArchitect bool) (err error) {
+func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, index int64, title, body string, skipArchitect, autoMerge bool) (err error) {
 	outcomeRecorded := false
 	defer func() {
 		// A cancelled context means a human paused the task via ai-paused: it is
@@ -912,13 +930,15 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	}
 
 	// 1. Ensure labels exist and transition the issue state.
-	labelIDs := make(map[string]int64, 8)
+	labelIDs := make(map[string]int64, 10)
 	for _, l := range []struct{ name, color, desc string }{
 		{labelAIReady, colorAIReady, descAIReady},
 		{labelAIInProgress, colorAIInProgress, descAIInProgress},
 		{labelReadyHuman, colorReadyHuman, descReadyHuman},
 		{labelAIFailed, colorAIFailed, descAIFailed},
 		{labelAISimple, colorAISimple, descAISimple},
+		{labelAIAuto, colorAIAuto, descAIAuto},
+		{labelAISimpleAuto, colorAISimpleAuto, descAISimpleAuto},
 		{labelAINoChanges, colorAINoChanges, descAINoChanges},
 		{labelAIPaused, colorAIPaused, descAIPaused},
 		{labelAIBlocked, colorAIBlocked, descAIBlocked},
@@ -940,18 +960,16 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			slog.Warn("add ai-in-progress label", "error", err)
 		}
 	}
-	if readyID := labelIDs[labelAIReady]; readyID > 0 {
-		if err := removeIssueLabel(ctx, client, owner, repo, index, readyID); err != nil {
-			slog.Warn("remove ai-ready label", "error", err)
-		}
-	}
-	// Remove ai-simple too: it is a trigger label, so like ai-ready it must be
-	// cleared at pipeline start. Otherwise finalize() removing ai-in-progress at
-	// completion would leave ai-simple on the issue (with no ai-in-progress) and
-	// re-trigger the pipeline forever.
-	if simpleID := labelIDs[labelAISimple]; simpleID > 0 {
-		if err := removeIssueLabel(ctx, client, owner, repo, index, simpleID); err != nil {
-			slog.Warn("remove ai-simple label", "error", err)
+	// Remove ALL trigger labels (ai-ready, ai-simple, ai-auto, ai-simple-auto):
+	// they are triggers, so like ai-ready they must be cleared at pipeline start.
+	// Otherwise finalize() removing ai-in-progress at completion would leave a
+	// trigger label on the issue (with no ai-in-progress) and re-trigger the
+	// pipeline forever.
+	for _, name := range []string{labelAIReady, labelAISimple, labelAIAuto, labelAISimpleAuto} {
+		if id := labelIDs[name]; id > 0 {
+			if err := removeIssueLabel(ctx, client, owner, repo, index, id); err != nil {
+				slog.Warn("remove trigger label", "label", name, "error", err)
+			}
 		}
 	}
 	// Remove ai-paused too: resuming means the user put ai-ready back (possibly
@@ -985,14 +1003,20 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			}
 		}
 		// Preserve the original trigger label so the issue keeps its routing
-		// (ai-simple skips scout/architect) through the block/unblock cycle:
-		// unblockDependents only removes ai-blocked, and the resulting webhook
-		// re-queues the task with the preserved label. ai-blocked is added
-		// first, so the webhook for this re-add hits the ai-blocked guard in
-		// handleWebhook instead of re-queueing the task (no block loop).
+		// (ai-simple/ai-simple-auto skip scout/architect; ai-auto/ai-simple-auto
+		// auto-merge) through the block/unblock cycle: unblockDependents only
+		// removes ai-blocked, and the resulting webhook re-queues the task with
+		// the preserved label. ai-blocked is added first, so the webhook for this
+		// re-add hits the ai-blocked guard in handleWebhook instead of re-queueing
+		// the task (no block loop).
 		triggerID := labelIDs[labelAIReady]
-		if skipArchitect {
+		switch {
+		case skipArchitect && autoMerge:
+			triggerID = labelIDs[labelAISimpleAuto]
+		case skipArchitect:
 			triggerID = labelIDs[labelAISimple]
+		case autoMerge:
+			triggerID = labelIDs[labelAIAuto]
 		}
 		if triggerID > 0 {
 			if err := addIssueLabel(ctx, client, owner, repo, index, triggerID); err != nil {
@@ -1042,7 +1066,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		if iteration == 1 {
 			if skipArchitect {
 				slog.Info("architect skipped", "issue", index)
-				commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple: шаги скаута и архитектора пропущены.")
+				commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple/ai-simple-auto: шаги скаута и архитектора пропущены.")
 				designPlan = ""
 			} else {
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
@@ -1274,7 +1298,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 						o.cfg.CITimeout, ciGateTimeout))
 				}
 			}
-			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput); ferr != nil {
+			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge); ferr != nil {
 				return ferr
 			}
 			outcomeRecorded = true
@@ -1295,9 +1319,12 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	return markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
 }
 
-// finalize creates the pull request, tags it and the issue with ready-for-human,
-// requests human review and links the PR back to the issue.
-func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string) error {
+// finalize creates the pull request and either tags it and the issue with
+// ready-for-human for human review (autoMerge == false) or merges it straight
+// into main after CI and reviewer approval (autoMerge == true). A failed
+// auto-merge (e.g. a conflict that appeared on main while the agents worked)
+// falls back to the human-review path instead of failing the task.
+func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool) error {
 	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput)
 
 	pr, _, err := client.CreatePullRequest(owner, repo, codegitea.CreatePullRequestOption{
@@ -1310,6 +1337,42 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		return fmt.Errorf("create pull request: %w", err)
 	}
 	prIndex := pr.Index
+	link := prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
+
+	if autoMerge {
+		deleteBranch := true
+		// Squash keeps main history to one clean commit. "Closes #N" in the merge
+		// message (the PR body carries it too) makes Gitea close the issue on
+		// merge, which fires the issues "closed" webhook that unblocks dependents;
+		// DeleteBranchAfterMerge removes the branch, and cleanupClosedPR already
+		// tolerates the 404 when the pull_request: closed webhook races it.
+		merged, mresp, merr := client.MergePullRequest(owner, repo, prIndex, codegitea.MergePullRequestOption{
+			Style:                  codegitea.MergeStyleSquash,
+			Title:                  fmt.Sprintf("feat: %s (#%d)", title, index),
+			Message:                fmt.Sprintf("Closes #%d", index),
+			DeleteBranchAfterMerge: &deleteBranch,
+		})
+		if merr == nil && merged {
+			removeInProgressLabel(ctx, client, owner, repo, index)
+			commentIssue(client, owner, repo, index, fmt.Sprintf("🔀 Автоматический Pull Request создан и слит в main: %s", link))
+			removeWorkspace(o.cfg, repo, index)
+			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
+			return nil
+		}
+		if merr == nil {
+			// The SDK surfaces non-2xx merge responses as merged=false with a nil
+			// error (getStatusCode does not map statuses), so build the message.
+			if mresp != nil {
+				merr = fmt.Errorf("merge rejected with status %d", mresp.StatusCode)
+			} else {
+				merr = errors.New("merge returned no confirmation")
+			}
+		}
+		// Auto-merge failed: do not fail the task — hand PR and issue to the
+		// standard human-review path below.
+		slog.Warn("auto-merge failed; falling back to human review", "owner", owner, "repo", repo, "issue", index, "pr", prIndex, "error", merr)
+		commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ Авто-мерж Pull Request не удался (%v). Передаю PR на ручное ревью: %s", merr, link))
+	}
 
 	readyID, _ := ensureLabel(ctx, client, owner, repo, labelReadyHuman, colorReadyHuman, descReadyHuman)
 	if readyID > 0 {
@@ -1332,11 +1395,12 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		slog.Info("review request skipped: reviewer is the PR author (same Gitea account)", "reviewer", o.cfg.HumanReviewer)
 	}
 
-	link := prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
-	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
-		Body: fmt.Sprintf("🔀 Автоматический Pull Request создан: %s", link),
-	}); err != nil {
-		slog.Warn("link PR comment failed", "error", err)
+	if !autoMerge {
+		if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
+			Body: fmt.Sprintf("🔀 Автоматический Pull Request создан: %s", link),
+		}); err != nil {
+			slog.Warn("link PR comment failed", "error", err)
+		}
 	}
 
 	// The task is done: drop the workspace. Best-effort — a missing directory is
@@ -1624,9 +1688,11 @@ func getOpenDependencies(ctx context.Context, cfg config, owner, repo string, in
 // original trigger through the block cycle, so unblockDependents only needs to
 // supply a trigger label when none survived.
 type blockedIssue struct {
-	number    int64
-	hasReady  bool
-	hasSimple bool
+	number        int64
+	hasReady      bool
+	hasSimple     bool
+	hasAuto       bool
+	hasSimpleAuto bool
 }
 
 // listBlockedIssues returns the open issues in the repo carrying the ai-blocked
@@ -1672,6 +1738,10 @@ func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]b
 				bi.hasReady = true
 			case labelAISimple:
 				bi.hasSimple = true
+			case labelAIAuto:
+				bi.hasAuto = true
+			case labelAISimpleAuto:
+				bi.hasSimpleAuto = true
 			}
 		}
 		if isBlocked {
@@ -1694,11 +1764,11 @@ func formatIssueRefs(nums []int64) string {
 // are all closed now. Driven by the issues "closed" webhook; runs on reindexWg
 // so shutdown waits for it and cancels its context on exit. Re-queueing happens
 // by removing ai-blocked: the dependency gate preserved the issue's original
-// trigger label (ai-ready or ai-simple) while it was blocked, so the resulting
-// label_updated webhook enqueues the task through the normal path with the
-// original routing (and re-runs the dependency gate). Issues blocked before
-// that preservation existed carry no trigger label; they get ai-ready as a
-// fallback.
+// trigger label (ai-ready, ai-simple, ai-auto or ai-simple-auto) while it was
+// blocked, so the resulting label_updated webhook enqueues the task through the
+// normal path with the original routing (and re-runs the dependency gate).
+// Issues blocked before that preservation existed carry no trigger label; they
+// get ai-ready as a fallback.
 func (o *orchestrator) unblockDependents(ctx context.Context, owner, repo string) {
 	blocked, err := listBlockedIssues(ctx, o.cfg, owner, repo)
 	if err != nil {
@@ -1725,9 +1795,12 @@ func (o *orchestrator) unblockDependents(ctx context.Context, owner, repo string
 				slog.Warn("unblock dependents: remove ai-blocked", "issue", bi.number, "error", err)
 			}
 		}
-		if !bi.hasReady && !bi.hasSimple && readyID > 0 {
+		if !bi.hasReady && !bi.hasSimple && !bi.hasAuto && !bi.hasSimpleAuto && readyID > 0 {
 			// Legacy blocked issue without a preserved trigger label: ai-ready
-			// re-queues it through the normal webhook path.
+			// re-queues it through the normal webhook path. If any of the four
+			// triggers survived (including ai-auto/ai-simple-auto), removing
+			// ai-blocked alone fires label_updated and the task restarts with its
+			// original routing and auto-merge.
 			if err := addIssueLabel(ctx, client, owner, repo, bi.number, readyID); err != nil {
 				slog.Warn("unblock dependents: add ai-ready", "issue", bi.number, "error", err)
 			}
@@ -2641,7 +2714,7 @@ func pauseIssue(ctx context.Context, client *codegitea.Client, cfg config, owner
 		slog.Warn("add ai-paused label", "error", err)
 	}
 
-	commentIssue(client, owner, repo, index, "⏸️ Задача поставлена на паузу. Воркспейс и ветка сохранены; поставьте ai-ready для продолжения.")
+	commentIssue(client, owner, repo, index, "⏸️ Задача поставлена на паузу. Воркспейс и ветка сохранены; для продолжения верните исходную триггер-метку (ai-ready / ai-simple / ai-auto / ai-simple-auto).")
 }
 
 // ---- briefs / bodies ----
