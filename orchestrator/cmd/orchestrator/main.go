@@ -136,6 +136,10 @@ const (
 	colorAISimpleAuto = "#8250df"
 	descAISimpleAuto  = "Trigger the pipeline straight to the coder (skipping scout/architect) and auto-merge into main."
 
+	labelAIRevise = "ai-revise"
+	colorAIRevise = "#e36209"
+	descAIRevise  = "Send an open PR back to the AI coder to address human review comments."
+
 	labelAINoChanges = "ai-no-changes"
 	colorAINoChanges = "#0969da"
 	descAINoChanges  = "Coder produced no changes; the task may already be done and needs human review."
@@ -163,6 +167,7 @@ var pipelineLabels = []labelSpec{
 	{labelAISimple, colorAISimple, descAISimple},
 	{labelAIAuto, colorAIAuto, descAIAuto},
 	{labelAISimpleAuto, colorAISimpleAuto, descAISimpleAuto},
+	{labelAIRevise, colorAIRevise, descAIRevise},
 	{labelAIInProgress, colorAIInProgress, descAIInProgress},
 	{labelReadyHuman, colorReadyHuman, descReadyHuman},
 	{labelAIFailed, colorAIFailed, descAIFailed},
@@ -269,7 +274,10 @@ type webhookPayload struct {
 type pullRequestPayload struct {
 	Action      string `json:"action"`
 	PullRequest struct {
-		Merged bool `json:"merged"`
+		Merged bool       `json:"merged"`
+		Number int        `json:"number"`
+		State  string     `json:"state"`
+		Labels []labelRef `json:"labels"`
 		Head   struct {
 			Ref string `json:"ref"`
 		} `json:"head"`
@@ -523,7 +531,10 @@ func (o *orchestrator) abortTask(key string) bool {
 // task is a single pipeline unit dequeued by a worker. key is the dedup key
 // "owner/repo#N"; skipArchitect is set for ai-simple/ai-simple-auto issues,
 // autoMerge for ai-auto/ai-simple-auto issues (PR merged into main after CI
-// and reviewer approval instead of ready-for-human).
+// and reviewer approval instead of ready-for-human). isRevision marks an
+// ai-revise task: an open PR is sent back to the coder with the human's review
+// comments; prIndex is the open PR number when known from the webhook (0 when
+// the label landed on the issue and processIssue must resolve it).
 type task struct {
 	key           string
 	owner, repo   string
@@ -531,6 +542,8 @@ type task struct {
 	title, body   string
 	skipArchitect bool
 	autoMerge     bool
+	isRevision    bool
+	prIndex       int64
 }
 
 func (o *orchestrator) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -615,11 +628,11 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	// Gitea's native label event uses action "label_updated" (GitHub-style
 	// "labeled" never arrives) and carries no top-level label field: the issue
-	// object holds the resulting label set. Trigger when any of the four trigger
-	// labels (ai-ready, ai-simple, ai-auto, ai-simple-auto) is present and
-	// ai-in-progress is not; the orchestrator adds ai-in-progress first and then
-	// best-effort removes ALL trigger labels at pipeline start, so its own label
-	// transitions stay guarded and never re-trigger processing.
+	// object holds the resulting label set. Trigger when any of the trigger
+	// labels (ai-ready, ai-simple, ai-auto, ai-simple-auto, ai-revise) is present
+	// and ai-in-progress is not; the orchestrator adds ai-in-progress first and
+	// then best-effort removes ALL trigger labels at pipeline start, so its own
+	// label transitions stay guarded and never re-trigger processing.
 	if payload.Action != "label_updated" {
 		slog.Info("webhook ignored: not a label update", "action", payload.Action)
 		w.WriteHeader(http.StatusOK)
@@ -632,7 +645,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
 
 	hasReady, hasInProgress, hasSimple, hasPaused, hasBlocked := false, false, false, false, false
-	hasAuto, hasSimpleAuto := false, false
+	hasAuto, hasSimpleAuto, hasRevise := false, false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -645,6 +658,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasAuto = true
 		case labelAISimpleAuto:
 			hasSimpleAuto = true
+		case labelAIRevise:
+			hasRevise = true
 		case labelAIPaused:
 			hasPaused = true
 		case labelAIBlocked:
@@ -655,10 +670,10 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// Manual pause: ai-paused without ANY trigger label aborts the in-flight task
 	// (its context is cancelled; runTask then marks the issue paused instead of
 	// failed). Ack and return so the task is not re-queued while ai-paused sits
-	// on it. ai-paused together with any of the four trigger labels is a resume:
-	// it falls through to the normal queueing path, and processIssue takes
-	// ai-paused off at start.
-	if hasPaused && !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto {
+	// on it. ai-paused together with any of the five trigger labels (including
+	// ai-revise) is a resume: it falls through to the normal queueing path, and
+	// processIssue takes ai-paused off at start.
+	if hasPaused && !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto && !hasRevise {
 		if o.abortTask(key) {
 			slog.Info("task paused via webhook", "key", key)
 		}
@@ -678,8 +693,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto {
-		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple/ai-auto/ai-simple-auto) on issue", "issue", payload.Issue.Number)
+	if !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto && !hasRevise {
+		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple/ai-auto/ai-simple-auto/ai-revise) on issue", "issue", payload.Issue.Number)
 		w.WriteHeader(http.StatusOK)
 		return
 	}
@@ -719,8 +734,9 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		index:         index,
 		title:         payload.Issue.Title,
 		body:          payload.Issue.Body,
-		skipArchitect: hasSimple || hasSimpleAuto,
+		skipArchitect: hasSimple || hasSimpleAuto || hasRevise,
 		autoMerge:     hasAuto || hasSimpleAuto,
+		isRevision:    hasRevise,
 	}
 	select {
 	case o.taskQueue <- t:
@@ -801,7 +817,7 @@ func (o *orchestrator) runTask(t task) {
 	defer o.delCancel(key)
 	defer cancel()
 
-	if err := o.processIssue(taskCtx, t.owner, t.repo, t.index, t.title, t.body, t.skipArchitect, t.autoMerge); err != nil {
+	if err := o.processIssue(taskCtx, t); err != nil {
 		if errors.Is(err, context.Canceled) {
 			// Human pause: keep the workspace and branch on disk and mark the
 			// issue paused; a later ai-ready resumes it. Not a failure.
@@ -956,10 +972,18 @@ func selectCoderAgent(iteration int) string {
 	}
 }
 
-// processIssue runs the full pipeline for a single issue. Terminal, expected
+// processIssue runs the full pipeline for a single task. Terminal, expected
 // outcomes (no coder changes, loops exhausted) are handled in-band with comments
-// and labels and return nil; only unexpected errors are returned.
-func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, index int64, title, body string, skipArchitect, autoMerge bool) (err error) {
+// and labels and return nil; only unexpected errors are returned. Revision tasks
+// (isRevision, from the ai-revise label) reuse the existing ai/issue-N branch and
+// open PR: human review feedback seeds the coder loop and finalize updates the
+// existing PR instead of creating a new one.
+func (o *orchestrator) processIssue(ctx context.Context, t task) (err error) {
+	owner, repo, index := t.owner, t.repo, t.index
+	title, body := t.title, t.body
+	skipArchitect, autoMerge := t.skipArchitect, t.autoMerge
+	isRevision, prIndex := t.isRevision, t.prIndex
+
 	outcomeRecorded := false
 	defer func() {
 		// A cancelled context means a human paused the task via ai-paused: it is
@@ -974,6 +998,16 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		return fmt.Errorf("create gitea client: %w", err)
 	}
 
+	// Revision tasks triggered from a pull_request webhook carry no issue
+	// title/body: fetch the source issue so the coder brief keeps its context.
+	if title == "" {
+		issue, _, gerr := client.GetIssue(owner, repo, index)
+		if gerr != nil {
+			return fmt.Errorf("fetch source issue %d for revision: %w", index, gerr)
+		}
+		title, body = issue.Title, issue.Body
+	}
+
 	// 1. Ensure labels exist and transition the issue state.
 	labelIDs := o.ensureRepoLabels(ctx, client, owner, repo)
 
@@ -986,15 +1020,27 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 			slog.Warn("add ai-in-progress label", "error", err)
 		}
 	}
-	// Remove ALL trigger labels (ai-ready, ai-simple, ai-auto, ai-simple-auto):
-	// they are triggers, so like ai-ready they must be cleared at pipeline start.
-	// Otherwise finalize() removing ai-in-progress at completion would leave a
-	// trigger label on the issue (with no ai-in-progress) and re-trigger the
-	// pipeline forever.
-	for _, name := range []string{labelAIReady, labelAISimple, labelAIAuto, labelAISimpleAuto} {
+	// Remove ALL trigger labels (ai-ready, ai-simple, ai-auto, ai-simple-auto,
+	// ai-revise): they are triggers, so like ai-ready they must be cleared at
+	// pipeline start. Otherwise finalize() removing ai-in-progress at completion
+	// would leave a trigger label on the issue (with no ai-in-progress) and
+	// re-trigger the pipeline forever.
+	for _, name := range []string{labelAIReady, labelAISimple, labelAIAuto, labelAISimpleAuto, labelAIRevise} {
 		if id := labelIDs[name]; id > 0 {
 			if err := removeIssueLabel(ctx, client, owner, repo, index, id); err != nil {
 				slog.Warn("remove trigger label", "label", name, "error", err)
+			}
+		}
+	}
+	// ready-for-human is stale once work starts again (a revision sends the PR
+	// back through CI/reviewer): take it off the issue and, when known, the PR.
+	if readyID := labelIDs[labelReadyHuman]; readyID > 0 {
+		if err := removeIssueLabel(ctx, client, owner, repo, index, readyID); err != nil {
+			slog.Warn("remove ready-for-human label from issue", "error", err)
+		}
+		if prIndex > 0 {
+			if err := removeIssueLabel(ctx, client, owner, repo, prIndex, readyID); err != nil {
+				slog.Warn("remove ready-for-human label from PR", "pr", prIndex, "error", err)
 			}
 		}
 	}
@@ -1055,6 +1101,33 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		return nil
 	}
 
+	branch := fmt.Sprintf("ai/issue-%d", index)
+	var designPlan, scoutContext, coderReport, reviewerOutput, feedback string
+
+	// ai-revise: resolve the open PR (the webhook may carry only the issue
+	// number), collect the human's review comments and seed them as the coder's
+	// initial feedback before entering the iteration loop. The branch already
+	// carries the previous session's commits, so initialTree differs from
+	// origin/main and the existing stalledOnEarlierChanges logic covers a coder
+	// iteration that makes no progress.
+	if isRevision {
+		if prIndex == 0 {
+			found, ferr := findOpenPullRequest(client, owner, repo, branch)
+			if ferr != nil {
+				return markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("не найден открытый Pull Request для ветки %s: %v", branch, ferr))
+			}
+			if found == 0 {
+				return markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("не найден открытый Pull Request для ветки %s", branch))
+			}
+			prIndex = found
+		}
+		humanFeedback, n := o.collectHumanFeedback(client, owner, repo, index, prIndex)
+		if strings.TrimSpace(humanFeedback) != "" {
+			feedback = "[human-review]\n" + humanFeedback + "\n"
+		}
+		commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Доработка по метке ai-revise: подхвачено %d замечаний/ревью человека (PR #%d). Запускаю кодера.", n, prIndex))
+	}
+
 	if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
 		Body: fmt.Sprintf("🤖 Оркестратор начал работу над задачей #%d", index),
 	}); err != nil {
@@ -1075,9 +1148,6 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	}
 	stageDuration.WithLabelValues("indexer").Observe(time.Since(start).Seconds())
 
-	branch := fmt.Sprintf("ai/issue-%d", index)
-	var designPlan, scoutContext, coderReport, reviewerOutput, feedback string
-
 	// Capture the tree the task branch starts from (origin/main as of
 	// prepareWorkspace) so a later no-diff iteration can tell "the task has no
 	// changes at all" from "this iteration made no progress on a branch that
@@ -1092,7 +1162,11 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 		if iteration == 1 {
 			if skipArchitect {
 				slog.Info("architect skipped", "issue", index)
-				commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple/ai-simple-auto: шаги скаута и архитектора пропущены.")
+				if isRevision {
+					commentIssue(client, owner, repo, index, "🔁 Доработка: шаги скаута и архитектора пропущены — работаю в существующей ветке.")
+				} else {
+					commentIssue(client, owner, repo, index, "⏭️ Задача помечена ai-simple/ai-simple-auto: шаги скаута и архитектора пропущены.")
+				}
 				designPlan = ""
 			} else {
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
@@ -1324,7 +1398,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 						o.cfg.CITimeout, ciGateTimeout))
 				}
 			}
-			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge); ferr != nil {
+			if ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex); ferr != nil {
 				return ferr
 			}
 			outcomeRecorded = true
@@ -1345,25 +1419,46 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	return markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
 }
 
-// finalize creates the pull request and either tags it and the issue with
-// ready-for-human for human review (autoMerge == false) or merges it straight
+// finalize creates or updates the pull request and either tags it and the issue
+// with ready-for-human for human review (autoMerge == false) or merges it straight
 // into main after CI and reviewer approval (autoMerge == true). A failed
 // auto-merge (e.g. a conflict that appeared on main while the agents worked)
-// falls back to the human-review path instead of failing the task.
-func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool) error {
+// falls back to the human-review path instead of failing the task. Revision tasks
+// (prIndex > 0) update the existing PR's description instead of creating a
+// duplicate; when prIndex is unknown an open PR for the branch is looked up first
+// so a stray creation can never hit a 409 conflict.
+func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64) error {
 	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput)
 
-	pr, _, err := client.CreatePullRequest(owner, repo, codegitea.CreatePullRequestOption{
-		Head:  branch,
-		Base:  "main",
-		Title: fmt.Sprintf("feat: %s (#%d)", title, index),
-		Body:  prBody,
-	})
-	if err != nil {
-		return fmt.Errorf("create pull request: %w", err)
+	if prIndex == 0 {
+		if found, ferr := findOpenPullRequest(client, owner, repo, branch); ferr == nil && found > 0 {
+			slog.Info("open PR for branch already exists; reusing it instead of creating a duplicate", "branch", branch, "pr", found)
+			prIndex = found
+		}
 	}
-	prIndex := pr.Index
-	link := prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
+
+	var link string
+	if prIndex > 0 {
+		// The branch is already pushed and the PR exists: refresh its description
+		// with the new coder/reviewer reports; Gitea picks the push up automatically.
+		pr, _, err := client.EditPullRequest(owner, repo, prIndex, codegitea.EditPullRequestOption{Body: &prBody})
+		if err != nil {
+			return fmt.Errorf("update pull request: %w", err)
+		}
+		link = prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
+	} else {
+		pr, _, err := client.CreatePullRequest(owner, repo, codegitea.CreatePullRequestOption{
+			Head:  branch,
+			Base:  "main",
+			Title: fmt.Sprintf("feat: %s (#%d)", title, index),
+			Body:  prBody,
+		})
+		if err != nil {
+			return fmt.Errorf("create pull request: %w", err)
+		}
+		prIndex = pr.Index
+		link = prHTMLURL(o.cfg.GiteaURL, owner, repo, prIndex, pr.HTMLURL)
+	}
 
 	if autoMerge {
 		deleteBranch := true
@@ -1380,7 +1475,11 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		})
 		if merr == nil && merged {
 			removeInProgressLabel(ctx, client, owner, repo, index)
-			commentIssue(client, owner, repo, index, fmt.Sprintf("🔀 Автоматический Pull Request создан и слит в main: %s", link))
+			mergeMsg := fmt.Sprintf("🔀 Автоматический Pull Request создан и слит в main: %s", link)
+			if isRevision {
+				mergeMsg = fmt.Sprintf("🔁 Доработка завершена, Pull Request слит в main: %s", link)
+			}
+			commentIssue(client, owner, repo, index, mergeMsg)
 			removeWorkspace(o.cfg, repo, index)
 			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
 			return nil
@@ -1422,8 +1521,12 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 	}
 
 	if !autoMerge {
+		linkMsg := fmt.Sprintf("🔀 Автоматический Pull Request создан: %s", link)
+		if isRevision {
+			linkMsg = fmt.Sprintf("🔄 Pull Request обновлён по замечаниям ревью: %s", link)
+		}
 		if _, _, err := client.CreateIssueComment(owner, repo, index, codegitea.CreateIssueCommentOption{
-			Body: fmt.Sprintf("🔀 Автоматический Pull Request создан: %s", link),
+			Body: linkMsg,
 		}); err != nil {
 			slog.Warn("link PR comment failed", "error", err)
 		}
@@ -1512,9 +1615,10 @@ func (o *orchestrator) handlePush(w http.ResponseWriter, body []byte) {
 
 // handlePullRequest handles Gitea "pull_request" webhooks. It parses and classifies
 // the event synchronously (returning the appropriate HTTP status), then performs
-// the asynchronous cleanup in a goroutine so the webhook ack is prompt. PR events
-// never touch the issues pipeline: they do not label issues and never call
-// failIssue.
+// the asynchronous cleanup in a goroutine so the webhook ack is prompt. Closed-PR
+// events never touch the issues pipeline; the only exception is "label_updated"
+// carrying ai-revise, which queues a revision task back to the coder (see
+// handlePRLabelUpdated).
 func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
 	var payload pullRequestPayload
 	if err := json.UnmarshalRead(bytes.NewReader(body), &payload); err != nil {
@@ -1528,6 +1632,11 @@ func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
 
 	// First PR event from a repo created after daemon start: sync its labels once.
 	o.ensureRepoLabelsOnce(owner, repo)
+
+	if payload.Action == "label_updated" {
+		o.handlePRLabelUpdated(w, payload, owner, repo)
+		return
+	}
 
 	index, ok, err := prWebhookClassify(payload.Action, payload.PullRequest.Head.Ref)
 	if err != nil {
@@ -1559,6 +1668,88 @@ func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
 		}()
 		o.cleanupClosedPR(o.reindexCtx, owner, repo, index, payload.PullRequest.Head.Ref, payload.PullRequest.Merged)
 	})
+}
+
+// handlePRLabelUpdated queues a revision task when the ai-revise label lands on
+// an open ai/issue-N pull request: a human left review comments and wants the PR
+// sent back to the coder. The task keeps the existing branch (index parsed from
+// the head ref), carries the PR number for finalize, skips scout/architect and
+// auto-merges when ai-auto/ai-simple-auto sits on the PR alongside ai-revise.
+// Everything else is acknowledged with 200 and ignored.
+func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullRequestPayload, owner, repo string) {
+	issueIndex, ok, perr := parseAiIssueBranch(payload.PullRequest.Head.Ref)
+	if perr != nil || !ok {
+		slog.Info("pull_request label webhook ignored: not an ai task branch", "ref", payload.PullRequest.Head.Ref, "error", perr)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	hasRevise, hasInProgress := false, false
+	hasAuto, hasSimpleAuto := false, false
+	for _, l := range payload.PullRequest.Labels {
+		switch l.Name {
+		case labelAIRevise:
+			hasRevise = true
+		case labelAIInProgress:
+			hasInProgress = true
+		case labelAIAuto:
+			hasAuto = true
+		case labelAISimpleAuto:
+			hasSimpleAuto = true
+		}
+	}
+	if !hasRevise || hasInProgress {
+		slog.Info("pull_request label webhook ignored: ai-revise not set (or PR in progress)", "pr", payload.PullRequest.Number, "ref", payload.PullRequest.Head.Ref)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	// Only an open PR can be sent back for revision; a closed/merged one has
+	// nothing to update. An empty state (payloads without it) is tolerated.
+	if payload.PullRequest.State != "" && payload.PullRequest.State != "open" {
+		slog.Info("pull_request label webhook ignored: PR not open", "pr", payload.PullRequest.Number, "state", payload.PullRequest.State)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	if owner == "" || repo == "" {
+		slog.Warn("pull_request missing repository/owner", "owner", owner, "repo", repo)
+		http.Error(w, "missing repository", http.StatusBadRequest)
+		return
+	}
+
+	key := fmt.Sprintf("%s/%s#%d", owner, repo, issueIndex)
+	if o.draining.Load() {
+		slog.Info("rejecting revision task: orchestrator shutting down", "key", key)
+		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	if !o.store.try(key) {
+		slog.Info("revision already being processed", "key", key)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	t := task{
+		key:           key,
+		owner:         owner,
+		repo:          repo,
+		index:         issueIndex,
+		skipArchitect: true,
+		isRevision:    true,
+		autoMerge:     hasAuto || hasSimpleAuto,
+		prIndex:       int64(payload.PullRequest.Number),
+	}
+	select {
+	case o.taskQueue <- t:
+	default:
+		// Queue is full: release dedup so the task can be retried later and
+		// signal backpressure with 503.
+		o.store.release(key)
+		http.Error(w, "queue full", http.StatusServiceUnavailable)
+		return
+	}
+	slog.Info("queuing revision", "owner", owner, "repo", repo, "issue", issueIndex, "pr", payload.PullRequest.Number)
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // cleanupClosedPR removes the workspace and remote branch for a closed ai task
@@ -1674,6 +1865,22 @@ func parseAiIssueBranch(headRef string) (index int64, ok bool, err error) {
 		return 0, false, fmt.Errorf("parse issue number from %q: %w", headRef, aerr)
 	}
 	return int64(n), true, nil
+}
+
+// findOpenPullRequest returns the index of the open pull request whose head ref
+// is branch, or 0 when none exists. A list failure is returned as an error so
+// callers can decide between failing and proceeding.
+func findOpenPullRequest(client *codegitea.Client, owner, repo, branch string) (int64, error) {
+	prs, _, err := client.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{State: codegitea.StateOpen})
+	if err != nil {
+		return 0, fmt.Errorf("list open pull requests: %w", err)
+	}
+	for _, pr := range prs {
+		if pr != nil && pr.Head.Ref == branch {
+			return pr.Index, nil
+		}
+	}
+	return 0, nil
 }
 
 // ---- issue dependencies ----
@@ -2004,6 +2211,134 @@ func runWithHeartbeat(ctx context.Context, client *codegitea.Client, owner, repo
 		}
 	}()
 	return fn()
+}
+
+// ---- human feedback (ai-revise) ----
+
+// orchestratorCommentPrefixes are the emoji prefixes of every service comment
+// the orchestrator posts. They are filtered out when collecting human feedback
+// so bot chatter never reaches the coder.
+var orchestratorCommentPrefixes = []string{
+	"🤖", "📋", "⏹️", "⏳", "⏭️", "🔎", "🏗️", "💻", "⚡", "⚠️", "ℹ️", "✅", "🔍", "❌", "🔁", "🔀", "📝", "🚫", "⏸️", "🔓",
+}
+
+// isOrchestratorComment reports whether body starts with one of the
+// orchestrator's service-comment emoji prefixes.
+func isOrchestratorComment(body string) bool {
+	trimmed := strings.TrimSpace(body)
+	for _, p := range orchestratorCommentPrefixes {
+		if strings.HasPrefix(trimmed, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectHumanFeedback gathers the human's review comments for a revision:
+// PR reviews with their inline code comments, plus discussion comments on the
+// PR and the source issue. Bot and orchestrator service comments are filtered
+// out. It returns the assembled feedback block (empty when nothing was found)
+// and the number of entries collected, so the start comment can report it.
+func (o *orchestrator) collectHumanFeedback(client *codegitea.Client, owner, repo string, issueIndex, prIndex int64) (string, int) {
+	var reviewEntries, discussionEntries []string
+
+	if prIndex > 0 {
+		reviews, _, err := client.ListPullReviews(owner, repo, prIndex, codegitea.ListPullReviewsOptions{})
+		if err != nil {
+			slog.Warn("list pull reviews", "owner", owner, "repo", repo, "pr", prIndex, "error", err)
+		}
+		for _, r := range reviews {
+			if r == nil {
+				continue
+			}
+			if r.Reviewer != nil && strings.EqualFold(r.Reviewer.UserName, o.botUser) {
+				continue
+			}
+			if b := strings.TrimSpace(r.Body); b != "" {
+				reviewEntries = append(reviewEntries, b)
+			}
+			comments, _, cerr := client.ListPullReviewComments(owner, repo, prIndex, r.ID)
+			if cerr != nil {
+				slog.Warn("list pull review comments", "pr", prIndex, "review", r.ID, "error", cerr)
+				continue
+			}
+			for _, c := range comments {
+				if c == nil {
+					continue
+				}
+				if c.Reviewer != nil && strings.EqualFold(c.Reviewer.UserName, o.botUser) {
+					continue
+				}
+				b := strings.TrimSpace(c.Body)
+				if b == "" {
+					continue
+				}
+				loc := c.Path
+				if c.LineNum > 0 {
+					loc = fmt.Sprintf("%s:%d", c.Path, c.LineNum)
+				}
+				reviewEntries = append(reviewEntries, fmt.Sprintf("%s — %s", loc, b))
+			}
+		}
+	}
+
+	for _, idx := range []int64{prIndex, issueIndex} {
+		if idx <= 0 {
+			continue
+		}
+		comments, _, err := client.ListIssueComments(owner, repo, idx, codegitea.ListIssueCommentOptions{})
+		if err != nil {
+			slog.Warn("list issue comments", "owner", owner, "repo", repo, "index", idx, "error", err)
+			continue
+		}
+		for _, c := range comments {
+			if c == nil {
+				continue
+			}
+			b := strings.TrimSpace(c.Body)
+			if b == "" {
+				continue
+			}
+			if c.Poster != nil && strings.EqualFold(c.Poster.UserName, o.botUser) {
+				continue
+			}
+			if isOrchestratorComment(b) {
+				continue
+			}
+			discussionEntries = append(discussionEntries, b)
+		}
+	}
+
+	count := len(reviewEntries) + len(discussionEntries)
+	if count == 0 {
+		return "", 0
+	}
+
+	var b strings.Builder
+	if len(reviewEntries) > 0 {
+		b.WriteString("## PR Review & Inline Comments\n\n")
+		for i, e := range reviewEntries {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(e)
+			b.WriteString("\n")
+		}
+	}
+	if len(discussionEntries) > 0 {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("## Discussion Comments\n\n")
+		for i, e := range discussionEntries {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(e)
+			b.WriteString("\n")
+		}
+	}
+	return b.String(), count
 }
 
 // ---- workspace / git ----
@@ -2996,7 +3331,7 @@ func buildPRBody(index int64, title, body, designPlan, coderReport, reviewerOutp
 
 func codeBlock(s string) string {
 	if strings.TrimSpace(s) == "" {
-		return "_не получ_"
+		return "_не получено_"
 	}
 	return "```\n" + s + "\n```"
 }

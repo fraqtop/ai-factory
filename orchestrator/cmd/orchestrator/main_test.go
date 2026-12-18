@@ -149,16 +149,29 @@ type fakeGitea struct {
 	prsCreated     int                   // POST /pulls call count
 	merges         map[int64][]mergeCall // PR index -> recorded merge calls
 	reviewRequests map[int64][]string    // PR index -> requested reviewers
+
+	pullsJSON          string                     // GET /pulls (list) response
+	edits              map[int64]string           // PR index -> body sent via PATCH
+	issueJSON          map[int64]string           // issue number -> GET /issues/{n} response
+	issueCommentsJSON  map[int64]string           // issue/PR number -> GET comments response
+	reviewsJSON        map[int64]string           // PR index -> GET reviews response
+	reviewCommentsJSON map[int64]map[int64]string // PR index -> review ID -> inline comments
 }
 
 func newFakeGitea() *fakeGitea {
 	return &fakeGitea{
-		depsJSON:       map[int64]string{},
-		added:          map[int64][]int64{},
-		removed:        map[int64][]int64{},
-		comments:       map[int64][]string{},
-		merges:         map[int64][]mergeCall{},
-		reviewRequests: map[int64][]string{},
+		depsJSON:           map[int64]string{},
+		added:              map[int64][]int64{},
+		removed:            map[int64][]int64{},
+		comments:           map[int64][]string{},
+		merges:             map[int64][]mergeCall{},
+		reviewRequests:     map[int64][]string{},
+		pullsJSON:          "[]",
+		edits:              map[int64]string{},
+		issueJSON:          map[int64]string{},
+		issueCommentsJSON:  map[int64]string{},
+		reviewsJSON:        map[int64]string{},
+		reviewCommentsJSON: map[int64]map[int64]string{},
 	}
 }
 
@@ -215,6 +228,40 @@ func (fg *fakeGitea) handler() http.Handler {
 			fg.comments[n] = append(fg.comments[n], c.Body)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, `{"id":1}`)
+		case len(parts) == 2 && parts[0] == "issues" && r.Method == http.MethodGet:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, orEmptyArray(fg.issueJSON[n]))
+		case len(parts) == 3 && parts[0] == "issues" && parts[2] == "comments" && r.Method == http.MethodGet:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, orEmptyArray(fg.issueCommentsJSON[n]))
+		case len(parts) == 1 && parts[0] == "pulls" && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, fg.pullsJSON)
+		case len(parts) == 2 && parts[0] == "pulls" && r.Method == http.MethodPatch:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			var opt struct {
+				Body *string `json:"body"`
+			}
+			if err := json.UnmarshalRead(r.Body, &opt); err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			if opt.Body != nil {
+				fg.edits[n] = *opt.Body
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"number":42,"html_url":"http://fake.local/f/r/pulls/42"}`)
+		case len(parts) == 3 && parts[0] == "pulls" && parts[2] == "reviews" && r.Method == http.MethodGet:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, orEmptyArray(fg.reviewsJSON[n]))
+		case len(parts) == 5 && parts[0] == "pulls" && parts[2] == "reviews" && parts[4] == "comments" && r.Method == http.MethodGet:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			id, _ := strconv.ParseInt(parts[3], 10, 64)
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, orEmptyArray(fg.reviewCommentsJSON[n][id]))
 		case len(parts) == 1 && parts[0] == "pulls" && r.Method == http.MethodPost:
 			fg.prsCreated++
 			w.Header().Set("Content-Type", "application/json")
@@ -261,6 +308,15 @@ func (fg *fakeGitea) handler() http.Handler {
 	})
 }
 
+// orEmptyArray returns "[]" for an empty fixture string so list endpoints
+// always answer with valid JSON.
+func orEmptyArray(s string) string {
+	if s == "" {
+		return "[]"
+	}
+	return s
+}
+
 // allLabelsJSON lists every orchestrator label with stable IDs so ensureLabel
 // never has to create one.
 const allLabelsJSON = `[
@@ -273,7 +329,8 @@ const allLabelsJSON = `[
 	{"id":7,"name":"ai-paused","color":"#d4c5f9"},
 	{"id":8,"name":"ai-blocked","color":"#e99695"},
 	{"id":9,"name":"ai-auto","color":"#1a7f37"},
-	{"id":10,"name":"ai-simple-auto","color":"#8250df"}
+	{"id":10,"name":"ai-simple-auto","color":"#8250df"},
+	{"id":11,"name":"ai-revise","color":"#e36209"}
 ]`
 
 // newDepTestOrchestrator builds an orchestrator pointed at a fake Gitea, with
@@ -384,7 +441,7 @@ func TestProcessIssueDependencyGate(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", false, false); err != nil {
+	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"}); err != nil {
 		t.Fatalf("processIssue: %v", err)
 	}
 
@@ -424,7 +481,7 @@ func TestProcessIssueDependencyGatePreservesSimple(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", true, false); err != nil {
+	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", skipArchitect: true}); err != nil {
 		t.Fatalf("processIssue: %v", err)
 	}
 
@@ -452,7 +509,7 @@ func TestProcessIssueDependencyGatePreservesAuto(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", false, true); err != nil {
+	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", autoMerge: true}); err != nil {
 		t.Fatalf("processIssue: %v", err)
 	}
 
@@ -480,7 +537,7 @@ func TestProcessIssueDependencyGatePreservesSimpleAuto(t *testing.T) {
 	defer srv.Close()
 
 	o := newDepTestOrchestrator(t, srv.URL)
-	if err := o.processIssue(context.Background(), "f", "r", 7, "title", "body", true, true); err != nil {
+	if err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body", skipArchitect: true, autoMerge: true}); err != nil {
 		t.Fatalf("processIssue: %v", err)
 	}
 
@@ -924,7 +981,7 @@ func TestFinalizeAutoMergeSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true); err != nil {
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0); err != nil {
 		t.Fatalf("finalize: %v", err)
 	}
 
@@ -984,7 +1041,7 @@ func TestFinalizeAutoMergeFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true); err != nil {
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0); err != nil {
 		t.Fatalf("finalize must not fail on merge rejection: %v", err)
 	}
 
@@ -1034,7 +1091,7 @@ func TestFinalizeNoAutoMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false); err != nil {
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, false, 0); err != nil {
 		t.Fatalf("finalize: %v", err)
 	}
 
@@ -1205,5 +1262,149 @@ func TestEnsureRepoLabelsOnceWebhook(t *testing.T) {
 
 	if after := snapshot(); len(after["fraq/demo"]) != len(got["fraq/demo"]) {
 		t.Errorf("repeat webhook re-synced: %d creations, want %d", len(after["fraq/demo"]), len(got["fraq/demo"]))
+	}
+}
+
+// TestCollectHumanFeedback asserts the revision feedback collector gathers human
+// reviews, inline comments (as "path:line — body") and discussion comments from
+// both PR and issue, filtering bot-authored and orchestrator-prefixed entries.
+func TestCollectHumanFeedback(t *testing.T) {
+	fg := newFakeGitea()
+	fg.reviewsJSON[42] = `[{"id":100,"user":{"login":"human"},"body":"Поправь обработку ошибок"}]`
+	fg.reviewCommentsJSON[42] = map[int64]string{100: `[
+		{"body":"Здесь паника","path":"main.go","position":42},
+		{"body":"бот-замечание","path":"x.go","position":1,"user":{"login":"bot"}}
+	]`}
+	fg.issueCommentsJSON[42] = `[
+		{"user":{"login":"human"},"body":"PR discussion note"},
+		{"user":{"login":"bot"},"body":"🤖 Оркестратор начал работу"}
+	]`
+	fg.issueCommentsJSON[7] = `[{"user":{"login":"human"},"body":"Issue note"}]`
+	srv := httptest.NewServer(fg.handler())
+	defer srv.Close()
+
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+
+	feedback, n := o.collectHumanFeedback(client, "f", "r", 7, 42)
+	if n != 4 {
+		t.Errorf("collected count = %d, want 4 (review + inline + PR note + issue note)", n)
+	}
+	for _, want := range []string{
+		"Поправь обработку ошибок",
+		"main.go:42 — Здесь паника",
+		"PR discussion note",
+		"Issue note",
+		"## PR Review & Inline Comments",
+		"## Discussion Comments",
+	} {
+		if !strings.Contains(feedback, want) {
+			t.Errorf("feedback missing %q:\n%s", want, feedback)
+		}
+	}
+	for _, unwanted := range []string{"бот-замечание", "Оркестратор начал работу"} {
+		if strings.Contains(feedback, unwanted) {
+			t.Errorf("feedback contains bot entry %q:\n%s", unwanted, feedback)
+		}
+	}
+}
+
+// TestCollectHumanFeedbackEmpty asserts a PR with no human activity yields an
+// empty feedback block and zero count.
+func TestCollectHumanFeedbackEmpty(t *testing.T) {
+	fg := newFakeGitea()
+	srv := httptest.NewServer(fg.handler())
+	defer srv.Close()
+
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	feedback, n := o.collectHumanFeedback(client, "f", "r", 7, 42)
+	if feedback != "" || n != 0 {
+		t.Errorf("empty feedback = (%q, %d), want (\"\", 0)", feedback, n)
+	}
+}
+
+// TestFinalizeRevisionUpdatesExistingPR asserts a revision task (prIndex > 0)
+// updates the existing PR description instead of creating a duplicate: no POST
+// /pulls, PATCH recorded with the new body, ready-for-human on PR and issue,
+// review request, ai-in-progress removed and the "обновлён" comment posted.
+func TestFinalizeRevisionUpdatesExistingPR(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, true, 42); err != nil {
+		t.Fatalf("finalize revision: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if fg.prsCreated != 0 {
+		t.Errorf("prsCreated = %d, want 0 (revision must not create a PR)", fg.prsCreated)
+	}
+	if !strings.Contains(fg.edits[42], "report") {
+		t.Errorf("PR body edit missing coder report: %q", fg.edits[42])
+	}
+	if !slices.Contains(fg.added[7], 3) || !slices.Contains(fg.added[42], 3) {
+		t.Errorf("ready-for-human missing: issue=%v pr=%v", fg.added[7], fg.added[42])
+	}
+	if !slices.Contains(fg.reviewRequests[42], "human") {
+		t.Errorf("review request for human missing: %v", fg.reviewRequests[42])
+	}
+	if !slices.Contains(fg.removed[7], 2) {
+		t.Errorf("ai-in-progress (id 2) not removed from issue 7; removed = %v", fg.removed[7])
+	}
+	found := false
+	for _, c := range fg.comments[7] {
+		if strings.Contains(c, "Pull Request обновлён") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("revision link comment missing: %v", fg.comments[7])
+	}
+}
+
+// TestFinalizeRevisionAutoMerge asserts a revision with autoMerge merges the
+// existing PR (no creation) and posts the revision merge message.
+func TestFinalizeRevisionAutoMerge(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, true, 42); err != nil {
+		t.Fatalf("finalize revision auto-merge: %v", err)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if fg.prsCreated != 0 {
+		t.Errorf("prsCreated = %d, want 0 (revision must not create a PR)", fg.prsCreated)
+	}
+	if len(fg.merges[42]) != 1 {
+		t.Fatalf("merge calls = %d, want 1 on PR 42", len(fg.merges[42]))
+	}
+	found := false
+	for _, c := range fg.comments[7] {
+		if strings.Contains(c, "Доработка завершена") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("revision merge comment missing: %v", fg.comments[7])
 	}
 }

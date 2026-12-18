@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -525,6 +526,93 @@ func TestWebhookPausedWithoutTriggerAborts(t *testing.T) {
 	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pause without trigger: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if n := len(o.taskQueue); n != 0 {
+		t.Errorf("len(taskQueue) = %d, want 0", n)
+	}
+}
+
+// prLabelUpdatedPayload builds a signed-friendly "label_updated" pull_request
+// payload carrying an arbitrary label set on PR #prNumber of branch headRef.
+func prLabelUpdatedPayload(prNumber int, headRef string, labels string) string {
+	return fmt.Sprintf(`{
+		"action": "label_updated",
+		"pull_request": {"number": %d, "state": "open", "labels": %s, "head": {"ref": %q}},
+		"repository": {"name": "demo", "owner": {"login": "fraq"}}
+	}`, prNumber, labels, headRef)
+}
+
+// TestPRLabelUpdatedQueuesRevision asserts ai-revise on an open ai/issue-N PR
+// queues a revision task: issue index parsed from the head ref, PR number kept
+// for finalize, scout/architect skipped.
+func TestPRLabelUpdatedQueuesRevision(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := prLabelUpdatedPayload(42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}]`)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if task.key != "fraq/demo#7" || task.index != 7 || task.prIndex != 42 {
+		t.Errorf("task identity = (key=%q, index=%d, prIndex=%d), want (fraq/demo#7, 7, 42)", task.key, task.index, task.prIndex)
+	}
+	if !task.isRevision || !task.skipArchitect || task.autoMerge {
+		t.Errorf("task flags = (isRevision=%v, skipArchitect=%v, autoMerge=%v), want (true, true, false)",
+			task.isRevision, task.skipArchitect, task.autoMerge)
+	}
+}
+
+// TestPRLabelUpdatedReviseWithAuto asserts ai-revise alongside ai-auto on the
+// PR keeps the auto-merge routing for the revision run.
+func TestPRLabelUpdatedReviseWithAuto(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := prLabelUpdatedPayload(42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}, {"id": 9, "name": "ai-auto"}]`)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-revise+ai-auto on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if !task.isRevision || !task.autoMerge {
+		t.Errorf("task flags = (isRevision=%v, autoMerge=%v), want (true, true)", task.isRevision, task.autoMerge)
+	}
+}
+
+// TestPRLabelUpdatedIgnored asserts label_updated events without ai-revise (or
+// with it guarded off) are acked 200 and never queue: no revise label, PR still
+// in progress, closed PR, non-ai branch.
+func TestPRLabelUpdatedIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		number int
+		ref    string
+		labels string
+	}{
+		{"no revise label", 42, "ai/issue-7", `[{"id": 3, "name": "ready-for-human"}]`},
+		{"in progress", 42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}, {"id": 2, "name": "ai-in-progress"}]`},
+		{"non-ai branch", 42, "feature/x", `[{"id": 11, "name": "ai-revise"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newTestOrchestrator(t)
+			body := prLabelUpdatedPayload(tc.number, tc.ref, tc.labels)
+			rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("got %d, want 200 (ignored)", rec.Code)
+			}
+			if n := len(o.taskQueue); n != 0 {
+				t.Errorf("len(taskQueue) = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// TestPRLabelUpdatedClosedIgnored asserts ai-revise on a closed PR is acked 200
+// without queueing: there is nothing to update.
+func TestPRLabelUpdatedClosedIgnored(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := strings.Replace(prLabelUpdatedPayload(42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}]`), `"state": "open"`, `"state": "closed"`, 1)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ai-revise on closed PR: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
 	if n := len(o.taskQueue); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
