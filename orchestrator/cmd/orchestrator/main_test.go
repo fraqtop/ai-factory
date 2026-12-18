@@ -1059,3 +1059,151 @@ func TestFinalizeNoAutoMerge(t *testing.T) {
 		t.Errorf("plain link comment missing: %v", fg.comments[7])
 	}
 }
+
+// ---- pipeline label sync ----
+
+// newLabelSyncGitea builds a fake Gitea serving the SDK version probe and an
+// empty label list for every repo; every label creation is recorded as
+// "owner/repo" -> label name. repos serves /api/v1/user/repos.
+func newLabelSyncGitea(t *testing.T, repos http.HandlerFunc) (*httptest.Server, func() map[string][]string) {
+	t.Helper()
+	var mu sync.Mutex
+	created := map[string][]string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/version":
+			fmt.Fprint(w, `{"version":"1.22.0"}`)
+		case r.URL.Path == "/api/v1/user/repos":
+			repos(w, r)
+		case strings.HasSuffix(r.URL.Path, "/labels") && r.Method == http.MethodGet:
+			fmt.Fprint(w, `[]`)
+		case strings.HasSuffix(r.URL.Path, "/labels") && r.Method == http.MethodPost:
+			var opt struct {
+				Name string `json:"name"`
+			}
+			if err := json.UnmarshalRead(r.Body, &opt); err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			repo := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"), "/labels")
+			mu.Lock()
+			created[repo] = append(created[repo], opt.Name)
+			mu.Unlock()
+			fmt.Fprintf(w, `{"id":1,"name":%q}`, opt.Name)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	snapshot := func() map[string][]string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make(map[string][]string, len(created))
+		for k, v := range created {
+			out[k] = slices.Clone(v)
+		}
+		return out
+	}
+	return srv, snapshot
+}
+
+// TestSyncAllRepoLabels asserts the startup sync creates every pipeline label in
+// each repo returned by /api/v1/user/repos, caches the repo keys and skips the
+// whole sync for a placeholder token.
+func TestSyncAllRepoLabels(t *testing.T) {
+	repos := func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `[{"name":"r1","owner":{"login":"fraq"}},{"name":"r2","owner":{"login":"org"}}]`)
+	}
+	srv, snapshot := newLabelSyncGitea(t, repos)
+
+	o := &orchestrator{cfg: config{GiteaURL: srv.URL, GiteaToken: "tok"}}
+	o.syncAllRepoLabels(context.Background())
+
+	got := snapshot()
+	for _, repo := range []string{"fraq/r1", "org/r2"} {
+		if len(got[repo]) != len(pipelineLabels) {
+			t.Errorf("%s: created %d labels, want %d (%v)", repo, len(got[repo]), len(pipelineLabels), got[repo])
+		}
+		for _, l := range pipelineLabels {
+			if !slices.Contains(got[repo], l.name) {
+				t.Errorf("%s: label %q not created", repo, l.name)
+			}
+		}
+		if _, ok := o.syncedRepos.Load(repo); !ok {
+			t.Errorf("%s: missing from syncedRepos cache", repo)
+		}
+	}
+
+	// A placeholder token must skip the sync entirely: no further requests.
+	ph := &orchestrator{cfg: config{GiteaURL: srv.URL, GiteaToken: "<GITEA_API_TOKEN>"}}
+	ph.syncAllRepoLabels(context.Background())
+	if after := snapshot(); len(after) != len(got) || !slices.Equal(got["fraq/r1"], after["fraq/r1"]) {
+		t.Errorf("placeholder token triggered extra label requests: %v", after)
+	}
+}
+
+// TestSyncAllRepoLabelsPaginates asserts the startup sync walks every page of
+// /api/v1/user/repos instead of stopping at the first one.
+func TestSyncAllRepoLabelsPaginates(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("[")
+	for i := range 50 { // exactly one full page: forces a second request
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, `{"name":"r%d","owner":{"login":"fraq"}}`, i)
+	}
+	b.WriteString("]")
+	page1 := b.String()
+
+	repos := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("page") == "2" {
+			fmt.Fprint(w, `[{"name":"r50","owner":{"login":"fraq"}}]`)
+			return
+		}
+		fmt.Fprint(w, page1)
+	}
+	srv, snapshot := newLabelSyncGitea(t, repos)
+
+	o := &orchestrator{cfg: config{GiteaURL: srv.URL, GiteaToken: "tok"}}
+	o.syncAllRepoLabels(context.Background())
+
+	got := snapshot()
+	if len(got) != 51 {
+		t.Errorf("synced %d repos, want 51 (both pages)", len(got))
+	}
+	if len(got["fraq/r50"]) != len(pipelineLabels) {
+		t.Errorf("fraq/r50 (page 2): created %d labels, want %d", len(got["fraq/r50"]), len(pipelineLabels))
+	}
+}
+
+// TestEnsureRepoLabelsOnceWebhook asserts the first issues webhook for a repo
+// syncs its pipeline labels even on action "opened", and that repeated webhooks
+// for the same owner/repo issue no further label requests.
+func TestEnsureRepoLabelsOnceWebhook(t *testing.T) {
+	repos := func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `[]`) }
+	srv, snapshot := newLabelSyncGitea(t, repos)
+
+	o := newDepTestOrchestrator(t, srv.URL)
+	body := `{"action":"opened","issue":{"number":1,"title":"t","body":"","labels":[]},"repository":{"name":"demo","owner":{"username":"fraq"}}}`
+	rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("opened webhook: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	o.reindexWg.Wait()
+
+	got := snapshot()
+	if len(got["fraq/demo"]) != len(pipelineLabels) {
+		t.Fatalf("first webhook: created %d labels, want %d (%v)", len(got["fraq/demo"]), len(pipelineLabels), got["fraq/demo"])
+	}
+
+	rec = postWebhook(o, "issues", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("repeat webhook: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	o.reindexWg.Wait()
+
+	if after := snapshot(); len(after["fraq/demo"]) != len(got["fraq/demo"]) {
+		t.Errorf("repeat webhook re-synced: %d creations, want %d", len(after["fraq/demo"]), len(got["fraq/demo"]))
+	}
+}

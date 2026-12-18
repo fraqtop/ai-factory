@@ -149,6 +149,28 @@ const (
 	descAIBlocked  = "Task is blocked by open dependency issues; will auto-start when resolved."
 )
 
+// labelSpec describes one pipeline label: its name, colour and description.
+type labelSpec struct {
+	name, color, desc string
+}
+
+// pipelineLabels is the single catalogue of every pipeline label the
+// orchestrator manages. It is ensured in every repo at daemon start
+// (syncAllRepoLabels) and on the first webhook from a repo created after start
+// (ensureRepoLabelsOnce), so no label ever has to be created by hand in the UI.
+var pipelineLabels = []labelSpec{
+	{labelAIReady, colorAIReady, descAIReady},
+	{labelAISimple, colorAISimple, descAISimple},
+	{labelAIAuto, colorAIAuto, descAIAuto},
+	{labelAISimpleAuto, colorAISimpleAuto, descAISimpleAuto},
+	{labelAIInProgress, colorAIInProgress, descAIInProgress},
+	{labelReadyHuman, colorReadyHuman, descReadyHuman},
+	{labelAIFailed, colorAIFailed, descAIFailed},
+	{labelAINoChanges, colorAINoChanges, descAINoChanges},
+	{labelAIPaused, colorAIPaused, descAIPaused},
+	{labelAIBlocked, colorAIBlocked, descAIBlocked},
+}
+
 // config holds the daemon configuration, read from the environment.
 type config struct {
 	ListenAddr         string
@@ -345,6 +367,17 @@ func main() {
 	// instead of being orphaned when the process exits.
 	srv.reindexCtx, srv.reindexCancel = context.WithCancel(context.Background())
 	defer srv.reindexCancel()
+	// Ensure the pipeline labels exist in every repo visible to the token at
+	// start. Runs in the background so startup is never blocked by a slow Gitea;
+	// reindexCtx cancels it on shutdown and reindexWg.Wait() below joins it.
+	srv.reindexWg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("recovered panic in startup label sync", "error", fmt.Errorf("panic: %v", rec))
+			}
+		}()
+		srv.syncAllRepoLabels(srv.reindexCtx)
+	})
 	for range cfg.MaxConcurrentTasks {
 		srv.workersWg.Go(func() { srv.runWorker(ctx) })
 	}
@@ -438,6 +471,12 @@ type orchestrator struct {
 	reindexCtx context.Context
 	// reindexCancel cancels reindexCtx.
 	reindexCancel context.CancelFunc
+
+	// syncedRepos caches repos whose pipeline labels are already ensured, keyed
+	// "owner/repo". It is written by the startup sync (syncAllRepoLabels) and by
+	// webhook-driven ensureRepoLabelsOnce so repeated webhooks for a known repo
+	// never re-issue label requests.
+	syncedRepos sync.Map
 
 	// cancelsMu guards cancels; cancels maps a running task's key
 	// ("owner/repo#N") to its context cancel function so the webhook can abort
@@ -539,6 +578,12 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad payload", http.StatusBadRequest)
 		return
 	}
+
+	// Any issues event (even "opened", before any label exists) from a repo
+	// created after daemon start is the first signal that the repo exists: make
+	// sure its pipeline labels are synced. Cached per repo, so later webhooks
+	// are no-ops and the webhook itself never waits on Gitea API calls.
+	o.ensureRepoLabelsOnce(repositoryOwner(payload), payload.Repository.Name)
 
 	// Issue closed (typically its PR merged with "Closes #N"): any ai-blocked
 	// issues in this repo may have just become unblocked. Ack immediately and do
@@ -930,26 +975,7 @@ func (o *orchestrator) processIssue(ctx context.Context, owner, repo string, ind
 	}
 
 	// 1. Ensure labels exist and transition the issue state.
-	labelIDs := make(map[string]int64, 10)
-	for _, l := range []struct{ name, color, desc string }{
-		{labelAIReady, colorAIReady, descAIReady},
-		{labelAIInProgress, colorAIInProgress, descAIInProgress},
-		{labelReadyHuman, colorReadyHuman, descReadyHuman},
-		{labelAIFailed, colorAIFailed, descAIFailed},
-		{labelAISimple, colorAISimple, descAISimple},
-		{labelAIAuto, colorAIAuto, descAIAuto},
-		{labelAISimpleAuto, colorAISimpleAuto, descAISimpleAuto},
-		{labelAINoChanges, colorAINoChanges, descAINoChanges},
-		{labelAIPaused, colorAIPaused, descAIPaused},
-		{labelAIBlocked, colorAIBlocked, descAIBlocked},
-	} {
-		id, err := ensureLabel(ctx, client, owner, repo, l.name, l.color, l.desc)
-		if err != nil {
-			slog.Warn("ensure label", "label", l.name, "error", err)
-			continue
-		}
-		labelIDs[l.name] = id
-	}
+	labelIDs := o.ensureRepoLabels(ctx, client, owner, repo)
 
 	// Add ai-in-progress first so that every orchestrator-originated label
 	// transition during processing is covered by the handleWebhook in-progress
@@ -1453,6 +1479,9 @@ func (o *orchestrator) handlePush(w http.ResponseWriter, body []byte) {
 		return
 	}
 
+	// First push from a repo created after daemon start: sync its labels once.
+	o.ensureRepoLabelsOnce(owner, repo)
+
 	if o.draining.Load() {
 		slog.Info("rejecting re-index: orchestrator shutting down", "owner", owner, "repo", repo)
 		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
@@ -1496,6 +1525,9 @@ func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
 
 	repo := payload.Repository.Name
 	owner := resolveOwner(payload.Repository.Owner.Login, payload.Repository.Owner.Username, payload.Repository.Owner.Name)
+
+	// First PR event from a repo created after daemon start: sync its labels once.
+	o.ensureRepoLabelsOnce(owner, repo)
 
 	index, ok, err := prWebhookClassify(payload.Action, payload.PullRequest.Head.Ref)
 	if err != nil {
@@ -1847,6 +1879,100 @@ func addIssueLabel(ctx context.Context, client *codegitea.Client, owner, repo st
 func removeIssueLabel(ctx context.Context, client *codegitea.Client, owner, repo string, index, labelID int64) error {
 	_, err := client.DeleteIssueLabel(owner, repo, index, labelID)
 	return err
+}
+
+// ensureRepoLabels ensures every pipeline label exists in owner/repo and
+// returns a name -> ID map of the labels that resolved. Per-label failures are
+// logged and skipped so one bad label never blocks the rest.
+func (o *orchestrator) ensureRepoLabels(ctx context.Context, client *codegitea.Client, owner, repo string) map[string]int64 {
+	labelIDs := make(map[string]int64, len(pipelineLabels))
+	for _, l := range pipelineLabels {
+		id, err := ensureLabel(ctx, client, owner, repo, l.name, l.color, l.desc)
+		if err != nil {
+			slog.Warn("ensure label", "label", l.name, "error", err)
+			continue
+		}
+		labelIDs[l.name] = id
+	}
+	return labelIDs
+}
+
+// syncAllRepoLabels ensures the pipeline labels exist in every repo visible to
+// the configured token. It runs at daemon start in a background goroutine and
+// aborts promptly once ctx is cancelled (shutdown). Repos are listed with
+// pagination so the sync never stops at the first page.
+func (o *orchestrator) syncAllRepoLabels(ctx context.Context) {
+	if o.cfg.GiteaToken == "" || strings.Contains(o.cfg.GiteaToken, "<GITEA_API_TOKEN>") {
+		return
+	}
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
+	if err != nil {
+		slog.Warn("startup label sync: create gitea client", "error", err)
+		return
+	}
+	const pageSize = 50
+	for page := 1; ; page++ {
+		if ctx.Err() != nil {
+			return
+		}
+		repos, _, err := client.ListMyRepos(codegitea.ListReposOptions{
+			ListOptions: codegitea.ListOptions{Page: page, PageSize: pageSize},
+		})
+		if err != nil {
+			slog.Warn("startup label sync: list repos", "error", err)
+			return
+		}
+		for _, r := range repos {
+			if ctx.Err() != nil {
+				return
+			}
+			if r == nil || r.Owner == nil || r.Owner.UserName == "" || r.Name == "" {
+				continue
+			}
+			o.ensureRepoLabels(ctx, client, r.Owner.UserName, r.Name)
+			o.syncedRepos.Store(r.Owner.UserName+"/"+r.Name, true)
+		}
+		if len(repos) < pageSize {
+			return
+		}
+	}
+}
+
+// ensureRepoLabelsOnce ensures the pipeline labels for owner/repo at most once
+// per repo: the first webhook from a repo created after daemon start triggers
+// the sync, later webhooks hit the cache and do nothing. The sync runs in a
+// background goroutine tracked by reindexWg; if no label resolved (bad token,
+// unreachable Gitea) the cache entry is dropped so the next webhook retries.
+func (o *orchestrator) ensureRepoLabelsOnce(owner, repo string) {
+	if owner == "" || repo == "" || o.draining.Load() {
+		return
+	}
+	key := owner + "/" + repo
+	if _, loaded := o.syncedRepos.LoadOrStore(key, true); loaded {
+		return
+	}
+	ctx := o.reindexCtx
+	if ctx == nil { // test orchestrators may be built without one
+		ctx = context.Background()
+	}
+	o.reindexWg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("recovered panic in label sync", "repo", key, "error", fmt.Errorf("panic: %v", rec))
+				o.syncedRepos.Delete(key)
+			}
+		}()
+		client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
+		if err != nil {
+			slog.Warn("label sync: create gitea client", "repo", key, "error", err)
+			o.syncedRepos.Delete(key)
+			return
+		}
+		if ids := o.ensureRepoLabels(ctx, client, owner, repo); len(ids) == 0 {
+			slog.Warn("label sync: no labels resolved", "repo", key)
+			o.syncedRepos.Delete(key)
+		}
+	})
 }
 
 // ---- progress comments ----
