@@ -1,0 +1,213 @@
+{
+  "uid": "ai-factory",
+  "title": "AI Factory",
+  "tags": ["ai-factory", "orchestrator"],
+  "timezone": "browser",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-24h",
+    "to": "now"
+  },
+  "__inputs": [],
+  "__requires": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "bargauge",
+      "title": "Суммарное время работы по этапам за выбранный период",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "sum by (stage) (increase(ai_factory_stage_duration_seconds_sum[$__range]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "bargauge",
+      "title": "Количество запусков каждого этапа за период",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "sum by (stage) (increase(ai_factory_stage_duration_seconds_count[$__range]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "bargauge",
+      "title": "Средняя длительность этапа за период",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "sum by (stage) (increase(ai_factory_stage_duration_seconds_sum[$__range])) / clamp_min(sum by (stage) (increase(ai_factory_stage_duration_seconds_count[$__range])), 1)",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "p95 длительности этапов",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "axisColorMode": "text",
+            "axisGridShow": true,
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "showPoints": "auto",
+            "spanNulls": true,
+            "stacking": { "mode": "none", "group": "A" }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true, "calcs": [] },
+        "tooltip": { "mode": "multi", "sort": "desc" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "histogram_quantile(0.95, sum by (stage, le) (rate(ai_factory_stage_duration_seconds_bucket[$__range])))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "bargauge",
+      "title": "Задачи по статусам за период",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "sum by (status) (increase(ai_factory_tasks_total[$__range]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "bargauge",
+      "title": "Прогоны CI по результатам",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "sum by (result) (increase(ai_factory_ci_runs_total[$__range]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Активные задачи в реальном времени",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "ai_factory_active_tasks",
+          "refId": "A"
+        }
+      ]
+    }
+  ]
+}

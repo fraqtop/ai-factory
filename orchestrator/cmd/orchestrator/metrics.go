@@ -26,7 +26,7 @@ var (
 		prometheus.HistogramOpts{
 			Name:    "ai_factory_stage_duration_seconds",
 			Help:    "Duration of pipeline stages in seconds.",
-			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600},
+			Buckets: []float64{5, 15, 30, 60, 120, 300, 600, 900, 1200, 1800, 2700, 3600},
 		},
 		[]string{"stage"},
 	)

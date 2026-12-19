@@ -69,5 +69,6 @@
 - HTTP-хендлеры тестируются напрямую (`o.handleNodeNotifyOff(rec, httptest.NewRequest(...))`) — mux-обвязка не нужна; образец — webhook_test.go:70.
 - Фейковый opencode для тестов `runAgent`: скрипт `#!/bin/sh` с `case "$a" in architect|scout) exit 1 ;; esac`, 0o755, через `o.cfg.OpenCodeBin` (образец — `TestRunOpencodeTimeout` в agent_test.go).
 - Наблюдаемость: Нода 3 = `192.168.137.2` (Tempo/Prometheus/Grafana, см. PLAN.md); `GITEA_RUNNER_NAME=node3-ubuntu-runner` (docker-compose.yml:48). Это инфраструктурные ноды CI/мониторинга, НЕ воркеры оркестратора.
+- Grafana: дашборды провижинятся из `observability/grafana/provisioning/dashboards/` (`provider.yaml` + `json/ai-factory.json`, Prometheus uid `eg75n6qxv4q2oe`); бакеты `stageDuration` расширены до 3600с (metrics.go).
 - Демон запускает opencode (`runOpencode`, agents.go) и индексатор (`runIndexer`, gitea.go) в собственной группе процессов (`Setpgid`); при отмене/таймауте `cmd.Cancel` убивает всю группу SIGKILL (`syscall.Kill(-pid)`), `WaitDelay=3s` — дочерние `--standalone` серверы, `go test`/vitest/MCP-дети не переживают паузу задачи и не осираются.
 - Код демона разложен по 7 файлам пакета main (см. «Раскладка»); перед правками искать по именам функций grep'ом, номера строк не указывать — они плывут.
