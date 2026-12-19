@@ -65,6 +65,8 @@ services:
       - ./prom-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
+      # Приём метрик по HTTP POST /api/v1/write из k3d-кластера `store` (Нода 2).
+      - '--web.enable-remote-write-receiver'
       - '--storage.tsdb.retention.time=3d'
     deploy:
       resources:
@@ -82,7 +84,27 @@ services:
       - GF_SECURITY_ADMIN_PASSWORD=${GF_SECURITY_ADMIN_PASSWORD}
     volumes:
       - ./grafana-data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
     deploy:
       resources:
         limits:
           memory: 384M
+
+  tempo:
+    image: grafana/tempo:2.7.2
+    container_name: factory-tempo
+    restart: always
+    # Строгий бюджет RAM Ноды 3 (см. PLAN.md).
+    mem_limit: 256m
+    ports:
+      - "4317:4317" # OTLP gRPC
+      - "4318:4318" # OTLP HTTP
+      - "3200:3200" # Tempo HTTP API / UI
+    volumes:
+      - ./observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo-data:/var/tempo
+    command:
+      - '-config.file=/etc/tempo/tempo.yaml'
+
+volumes:
+  tempo-data:

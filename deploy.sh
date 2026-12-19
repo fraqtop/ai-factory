@@ -229,7 +229,7 @@ mkdir -p "$ROOT/workspaces"
 log "Запуск контейнеров"
 cd "$ROOT"
 RUNNER_TOKEN="$(grep -E '^GITEA_RUNNER_REGISTRATION_TOKEN=' .env | cut -d= -f2- || true)"
-services="postgres gitea prometheus grafana"
+services="postgres gitea prometheus grafana tempo"
 if [ -n "$RUNNER_TOKEN" ] && [ "$RUNNER_TOKEN" != "change-me" ]; then
   services="$services runner"
 else

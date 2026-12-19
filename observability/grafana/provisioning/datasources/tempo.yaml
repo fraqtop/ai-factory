@@ -1,0 +1,23 @@
+# Провижининг datasource Tempo для factory-grafana.
+# Монтируется в контейнер как /etc/grafana/provisioning (см. docker-compose.yml).
+apiVersion: 1
+
+datasources:
+  - name: Tempo
+    uid: tempo
+    type: tempo
+    access: proxy
+    url: http://factory-tempo:3200
+    isDefault: false
+    jsonData:
+      httpMethod: POST
+      # Привязка к Prometheus для tracesToMetrics / service graph.
+      # uid взят из существующего datasource Prometheus этой инсталляции Grafana;
+      # при сбросе grafana-data uid нужно обновить (или пересоздать datasource).
+      tracesToMetrics:
+        datasourceUid: eg75n6qxv4q2oe
+        tags:
+          - tag: service
+            key: service
+      nodeGraph:
+        enabled: true

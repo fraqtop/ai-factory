@@ -1,0 +1,32 @@
+# Tempo: приём OTLP-трейсов из k3d-кластера `store` (Нода 2) и запросы из Grafana.
+# Бюджет RAM — 256m (mem_limit в docker-compose.yml), поэтому конфиг минимальный:
+# metrics_generator отключён, чтобы не выходить за бюджет памяти Ноды 3.
+
+server:
+  http_listen_address: 0.0.0.0
+  http_listen_port: 3200
+
+distributor:
+  receivers:
+    otlp:
+      protocols:
+        grpc:
+          endpoint: "0.0.0.0:4317"
+        http:
+          endpoint: "0.0.0.0:4318"
+
+ingester:
+  # Блок закрывается каждые 5 минут: трейсы быстрее становятся доступны в запросах.
+  max_block_duration: 5m
+
+compactor:
+  compaction:
+    block_retention: 24h
+
+storage:
+  trace:
+    backend: local
+    wal:
+      path: /var/tempo/wal
+    local:
+      path: /var/tempo/blocks
