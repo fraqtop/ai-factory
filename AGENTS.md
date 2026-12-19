@@ -1,0 +1,64 @@
+# ai-factory — знания о проекте
+
+Постоянная карта проекта для агентов: чтобы сессии не исследовали репозиторий с нуля.
+Обновлять по мере изменения фактов. Номера строк плывут — проверять grep'ом по именам функций.
+
+## Что это
+
+Локальная «AI-фабрика»: Gitea + стек наблюдаемости (docker compose: Prometheus, Grafana, Tempo) + Go-демон-оркестратор, который превращает issues в Gitea в код через пайплайн opencode-агентов.
+
+## Раскладка
+
+- `orchestrator/` — Go-модуль (`orchestrator/go.mod`):
+  - `cmd/orchestrator/main.go` (~4000 строк) — весь демон: HTTP, очередь задач, воркеры, пайплайн, Telegram-клиент.
+  - `cmd/indexer`, `cmd/mcp-search`, `cmd/eval-search` — вспомогательные утилиты (индексация кода, MCP-сервер поиска, eval-харнесс поиска).
+  - `internal/codesearch/` — библиотека кодового поиска.
+  - Тесты `*_test.go` рядом с `main.go`: `webhook_test.go`, `push_test.go`, `queue_test.go`, `drop_test.go`, `verdict_test.go`, `ci_gate_test.go` и др.
+- Корень: `deploy.sh` (установка systemd-юнита и стека), `docker-compose.yml` (Gitea, Prometheus, Grafana, Tempo), `observability/`, `orchestrator.env` (конфиг, gitignored), `workspaces/` (ворктрии задач), `PLAN.md` (текущее ТЗ), `README.md`, `ai-factory.sh`.
+- `AGENTS.md.bak` — старые правила workflow для интерактивных сессий (architect→coder→reviewer, брифы coder'у только на английском). Не активны, пока не перенесены сюда.
+
+## Демон-оркестратор (`orchestrator/cmd/orchestrator/main.go`)
+
+- Однопроцессный демон на одном хосте. systemd user-юнит `ai-orchestrator.service`: `EnvironmentFile=${ROOT}/orchestrator.env`, `Restart=always`, `TimeoutStopSec=7200` (deploy.sh:271–297).
+- `main()`: HTTP mux — `POST /webhook/gitea` (main.go:380), `/metrics`; очередь задач + N воркеров (`MAX_CONCURRENT_TASKS=1`, последовательная обработка — «avoid overloading the 8 GB / GPU box», main.go:69–72); лог `"orchestrator listening"` при старте (main.go:440).
+- Пайплайн на задачу: scout → architect → coder → reviewer через `opencode run --agent <role>`; роли из env `SCOUT_AGENT/ARCHITECT_AGENT/REVIEWER_AGENT/FALLBACK_AGENT`; лестница эскалации coder'а `coder/coder-mid/coder-heavy` (main.go:60–64).
+- Конфиг: `loadConfig()` (main.go:222).
+- `runWithHeartbeat` (main.go:2713) — постит прогресс агента комментарием в issue Gitea. Это НЕ heartbeat машины.
+- Shutdown: drain → отмена re-index → `dropQueuedTasks` (комментарий на каждую отброшенную задачу, main.go:476) → `"orchestrator stopped"`.
+
+## Уведомления
+
+- Telegram — через Layero-релей, НЕ напрямую api.telegram.org. Env в `orchestrator.env`: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_API_BASE=https://tg-relay-orlw.layero.app`, `TELEGRAM_RELAY_SECRET`, `IDLE_NOTIFY_MINUTES=5`.
+- Клиент включается только если token+chatID+idle-timeout > 0 (main.go:427). `sendTelegramMessage` (main.go:1095) шлёт заголовок `X-Relay-Secret` и маскирует секреты.
+- Вызовы `sendTelegramMessage`: idle-монитор (`runIdleMonitor`/`checkIdleAndNotify`/`buildIdleMessage`) и пуши о смене нод (`pushTelegram`, см. раздел ниже).
+- В Gitea: `notifyQueued` (main.go:1025), `notifyDropped` (main.go:1059) — комментарии в issue, не Telegram.
+
+## Уведомления о смене нод (Mac/RTX)
+
+Пайплайн задачи физически распределён: Mac ведёт architect/reviewer, RTX — scout, лестницу coder и fallback. При каждом реальном переходе этапа оркестратор пушит в Telegram (асинхронно, не блокируя пайплайн).
+
+- Маппинг ролей: `nodeForRole` (main.go ~1210) — architect/reviewer → `nodeMac`; scout/coder-лестница/fallback → `nodeRTX`.
+- `nodeTracker` (main.go ~1258): `moveTo(node, stage, freeNode)` пушит только при смене `currentNode` (дедуп: повторный coder на RTX после fast-gate молчит), `fallbackSwitch(primary, fallback)` пушит `⚠️ [RTX Fallback] …` и переводит current на RTX, `finish()` (defer в `processIssue`) пушит `⚪ … Обе ноды свободны.` — НО только когда фабрика реально простаивает: при непустой очереди (`len(o.taskQueue) > 0`) или другом активном воркере (`activeWorkers > 1`, свой слот ещё удерживается) пуш подавляется, иначе он мгновенно теряет актуальность при старте следующей задачи.
+- Точки вызова в `processIssue`: `nt.moveTo` перед scout/architect/coder/reviewer; все четыре `runAgent` получают `nt.fallbackSwitch` как колбэк `onNodeSwitch` — срабатывает в момент реального переключения на fallback-агента на другой ноде (внутри run-замыкания, не после завершения).
+- `pushTelegram` (main.go ~1225): гейт `telegramClient == nil || !nodeNotifyEnabled.Load()`, асинхронный через `o.reindexWg.Go` + `recover()`.
+- Форматы (PLAN.md): `🔀 [%s] %s/%s #%d (%s) → этап: %s. Нода %s свободна.`; без freeNode — `⚪ %s/%s #%d (%s) — %s. Обе ноды свободны.`; fallback — `⚠️ [RTX Fallback] %s/%s #%d: Mac недоступен, этап %s переключён на RTX.`
+- Горячий тумблер: HTTP `GET /notify/nodes` → `on`/`off`; `/notify/nodes/on` и `/notify/nodes/off` (GET+POST) — переключают `nodeNotifyEnabled` (atomic.Bool) и пишут/удаляют файл-флаг. Env: `NODE_NOTIFY_DEFAULT` (по умолчанию true), `NODE_NOTIFY_FLAG_FILE` (по умолчанию `<WORKSPACES_DIR>/.node-notify-disabled`); состояние выключенного переживает рестарт.
+- Shell: `ai-notify-on/off/status` в `ai-factory.sh` (curl на 127.0.0.1:8090); задокументированы в README.md (раздел «Shell-команды»).
+
+## Машины и «переключение» RTX ↔ Mac
+
+- Демон по-прежнему single-box: нет failover/lease/`os.Hostname()`, юнит запускается на одной машине. НО в коде появилась карта нод для уведомлений: `nodeMac`/`nodeRTX` + `nodeForRole` (architect/reviewer → Mac; scout/coder/fallback → RTX) — это только маркировка пушей, реальной координации между машинами нет.
+- «Работа переезжает с RTX-ноутбука на Mac» = ручная остановка/запуск юнита на другой машине. Состояние локальное (`WORKSPACES_DIR`, in-memory дедуп/статистика сессий); in-flight задача гибнет вместе со старой машиной, queued-задачи отбрасываются при shutdown.
+- Если юнит запущен на обеих машинах одновременно — два демона конкурируют за одни и те же вебхуки Gitea; ничего не мешает (для честного dual-machine нужен lock/lease).
+- Точки хука для пуша «смена машины»: старт main.go:439–445, shutdown main.go:447–484.
+
+## Конвенции и грабли
+
+- `orchestrator.env` gitignored (`*.env` в .gitignore). На стороне Mac нужна своя копия env и исходящий доступ к Layero-релею (прямой api.telegram.org здесь намеренно избегают — вероятно, сетевые ограничения).
+- Тесты: `telegramAPIBase` — var (main.go:117–119), чтобы тесты указывали на mock-сервер; образец — `webhook_test.go`, `push_test.go`.
+- Тестовые хелперы (`main_test.go`): `telegramMock` — `count()`, `last()`, `text(i)`, `path(i)`, `secret(i)`; `newIdleTestOrchestrator(t)` возвращает оркестратор с подключённым mock-Telegram (token `TESTTOKEN`, chat `42`); `newTestOrchestrator(t)` (webhook_test.go:34) — минимальный, GiteaURL недоступен, реиндекс no-op.
+- Асинхронные пуши (`reindexWg.Go`): в тестах `newTestOrchestrator`/`newIdleTestOrchestrator` не запускают других горутин на `reindexWg`, поэтому `o.reindexWg.Wait()` даёт детерминированную точку проверки. Порядок прибытия сообщений НЕ является контрактом — сравнивать через `slices.Sort` + `slices.Equal` (множество), не по индексам.
+- HTTP-хендлеры тестируются напрямую (`o.handleNodeNotifyOff(rec, httptest.NewRequest(...))`) — mux-обвязка не нужна; образец — webhook_test.go:70.
+- Фейковый opencode для тестов `runAgent`: скрипт `#!/bin/sh` с `case "$a" in architect|scout) exit 1 ;; esac`, 0o755, через `o.cfg.OpenCodeBin` (образец — `TestRunOpencodeTimeout` в agent_test.go).
+- Наблюдаемость: Нода 3 = `192.168.137.2` (Tempo/Prometheus/Grafana, см. PLAN.md); `GITEA_RUNNER_NAME=node3-ubuntu-runner` (docker-compose.yml:48). Это инфраструктурные ноды CI/мониторинга, НЕ воркеры оркестратора.
+- main.go — монолитный файл; перед правками искать по именам функций, не по номерам строк.

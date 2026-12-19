@@ -217,6 +217,13 @@ type config struct {
 	TelegramAPIBase     string
 	TelegramRelaySecret string
 	IdleNotifyTimeout   time.Duration
+
+	// Node-switch notifications (Mac/RTX). NodeNotifyDefault is the state the
+	// daemon starts with when the flag file is absent; NodeNotifyFlagFile is
+	// the on-disk marker written by POST /notify/nodes/off and removed by
+	// POST /notify/nodes/on, so the toggle survives restarts.
+	NodeNotifyDefault  bool
+	NodeNotifyFlagFile string
 }
 
 func loadConfig() config {
@@ -237,6 +244,7 @@ func loadConfig() config {
 		agentTimeoutMin = defaultAgentTimeoutMinutes
 	}
 	idleNotifyMin := getEnvInt("IDLE_NOTIFY_MINUTES", 0)
+	workspacesDir := getEnv("WORKSPACES_DIR", defaultWorkspacesDir)
 	return config{
 		ListenAddr:         getEnv("LISTEN_ADDR", defaultListenAddr),
 		GiteaURL:           getEnv("GITEA_URL", ""),
@@ -249,7 +257,7 @@ func loadConfig() config {
 		ArchitectAgent:     getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
 		ReviewerAgent:      getEnv("REVIEWER_AGENT", defaultReviewerAgent),
 		FallbackAgent:      getEnv("FALLBACK_AGENT", defaultFallbackAgent),
-		WorkspacesDir:      getEnv("WORKSPACES_DIR", defaultWorkspacesDir),
+		WorkspacesDir:      workspacesDir,
 		MaxReviewLoops:     maxLoops,
 		MaxConcurrentTasks: maxTasks,
 		CITimeout:          time.Duration(ciTimeoutMin) * time.Minute,
@@ -260,6 +268,9 @@ func loadConfig() config {
 		TelegramAPIBase:     getEnv("TELEGRAM_API_BASE", telegramAPIBase),
 		TelegramRelaySecret: getEnv("TELEGRAM_RELAY_SECRET", ""),
 		IdleNotifyTimeout:   time.Duration(idleNotifyMin) * time.Minute,
+
+		NodeNotifyDefault:  getEnvBool("NODE_NOTIFY_DEFAULT", true),
+		NodeNotifyFlagFile: getEnv("NODE_NOTIFY_FLAG_FILE", filepath.Join(workspacesDir, ".node-notify-disabled")),
 	}
 }
 
@@ -274,6 +285,15 @@ func getEnvInt(key string, def int) int {
 	if v := os.Getenv(key); v != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 			return n
+		}
+	}
+	return def
+}
+
+func getEnvBool(key string, def bool) bool {
+	if v := os.Getenv(key); v != "" {
+		if b, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			return b
 		}
 	}
 	return def
@@ -375,9 +395,19 @@ func main() {
 	if srv.botUser != "" {
 		slog.Info("authenticated as Gitea user", "user", srv.botUser)
 	}
+	// Node-switch notifications start enabled only when the default says so and
+	// no off-marker is on disk (written by POST /notify/nodes/off).
+	if cfg.NodeNotifyDefault {
+		if _, err := os.Stat(cfg.NodeNotifyFlagFile); errors.Is(err, fs.ErrNotExist) {
+			srv.nodeNotifyEnabled.Store(true)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", srv.handleHealth)
 	mux.HandleFunc("POST /webhook/gitea", srv.handleWebhook)
+	mux.HandleFunc("GET /notify/nodes", srv.handleNodeNotifyStatus)
+	mux.HandleFunc("/notify/nodes/on", srv.handleNodeNotifyOn)
+	mux.HandleFunc("/notify/nodes/off", srv.handleNodeNotifyOff)
 	mux.Handle("/metrics", promhttp.Handler())
 
 	httpSrv := &http.Server{
@@ -553,6 +583,11 @@ type orchestrator struct {
 	// configured (missing token/chat ID or non-positive timeout).
 	telegramClient *http.Client
 
+	// nodeNotifyEnabled gates the Mac/RTX node-switch notifications. It is
+	// toggled at runtime by POST /notify/nodes/{on,off} and persisted through
+	// cfg.NodeNotifyFlagFile so the choice survives restarts.
+	nodeNotifyEnabled atomic.Bool
+
 	// idleMu guards the idle-tracking state below: idleSince/idleNotified and the
 	// sessionStats counters. The idle monitor reads activeWorkers/taskQueue under
 	// this lock too, so a worker finishing concurrently can never race the
@@ -710,6 +745,37 @@ func (o *orchestrator) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte("ok"))
+}
+
+// handleNodeNotifyStatus reports the current node-notification state as plain
+// text "on" or "off".
+func (o *orchestrator) handleNodeNotifyStatus(w http.ResponseWriter, _ *http.Request) {
+	state := "off"
+	if o.nodeNotifyEnabled.Load() {
+		state = "on"
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprint(w, state)
+}
+
+// handleNodeNotifyOn enables node-switch notifications and removes the off
+// marker so the choice survives restarts. Accepts GET as well for browser use.
+func (o *orchestrator) handleNodeNotifyOn(w http.ResponseWriter, _ *http.Request) {
+	o.nodeNotifyEnabled.Store(true)
+	if err := os.Remove(o.cfg.NodeNotifyFlagFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		slog.Warn("remove node-notify flag file", "file", o.cfg.NodeNotifyFlagFile, "error", err)
+	}
+	_, _ = fmt.Fprint(w, "node notifications: on")
+}
+
+// handleNodeNotifyOff disables node-switch notifications and writes the off
+// marker so the choice survives restarts. Accepts GET as well for browser use.
+func (o *orchestrator) handleNodeNotifyOff(w http.ResponseWriter, _ *http.Request) {
+	o.nodeNotifyEnabled.Store(false)
+	if err := os.WriteFile(o.cfg.NodeNotifyFlagFile, []byte("off\n"), 0o644); err != nil {
+		slog.Warn("write node-notify flag file", "file", o.cfg.NodeNotifyFlagFile, "error", err)
+	}
+	_, _ = fmt.Fprint(w, "node notifications: off")
 }
 
 func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -1131,6 +1197,109 @@ func maskTelegramSecret(s string, cfg config) string {
 	return maskSecret(maskSecret(s, cfg.TelegramBotToken), cfg.TelegramRelaySecret)
 }
 
+// nodeMac and nodeRTX are the two machine names used in node-switch
+// notifications: Node 1 (Mac M2 Max) and Node 2 (RTX 3080).
+const (
+	nodeMac = "Mac"
+	nodeRTX = "RTX"
+)
+
+// nodeForRole maps a pipeline agent role to the machine it runs on: Mac hosts
+// architect/reviewer, RTX hosts scout, the coder ladder and the fallback.
+// Unknown roles map to themselves.
+func nodeForRole(role string) string {
+	switch role {
+	case defaultArchitectAgent, defaultReviewerAgent:
+		return nodeMac
+	case defaultScoutAgent, defaultCoderAgent, coderAgentMid, coderAgentHeavy, defaultFallbackAgent:
+		return nodeRTX
+	default:
+		return role
+	}
+}
+
+// pushTelegram sends text to the configured chat asynchronously on reindexWg
+// (joined at shutdown), skipping entirely when Telegram is not configured or
+// node notifications are toggled off. It never blocks the caller and a panic
+// in the send is recovered, so a notification can never take the daemon down.
+func (o *orchestrator) pushTelegram(text string) {
+	if o.telegramClient == nil || !o.nodeNotifyEnabled.Load() {
+		return
+	}
+	o.reindexWg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("recovered panic in telegram push", "error", fmt.Errorf("panic: %v", rec))
+			}
+		}()
+		if err := sendTelegramMessage(o.telegramClient, o.cfg, text); err != nil {
+			slog.Warn("telegram node notification failed", "error", err)
+		}
+	})
+}
+
+// notifyNodeSwitch pushes a compact notification that the task moved to
+// targetNode for stage, freeing freeNode. An empty freeNode means the agent
+// stages are done and both nodes are free.
+func (o *orchestrator) notifyNodeSwitch(owner, repo string, index int64, title, targetNode, stage, freeNode string) {
+	var msg string
+	if freeNode != "" {
+		msg = fmt.Sprintf("🔀 [%s] %s/%s #%d (%s) → этап: %s. Нода %s свободна.", targetNode, owner, repo, index, title, stage, freeNode)
+	} else {
+		msg = fmt.Sprintf("⚪ %s/%s #%d (%s) — %s. Обе ноды свободны.", owner, repo, index, title, stage)
+	}
+	o.pushTelegram(msg)
+}
+
+// nodeTracker follows which node a task's pipeline currently runs on and pushes
+// notifications only on actual node transitions: a stage restarting on the same
+// node (fast-gate or CI feedback loops) stays silent. All mutations happen on
+// the task's own goroutine, so no locking is needed.
+type nodeTracker struct {
+	o       *orchestrator
+	owner   string
+	repo    string
+	index   int64
+	title   string
+	current string
+}
+
+// moveTo records that the pipeline moved to node for stage and notifies when
+// that is a real transition (node differs from the current one).
+func (n *nodeTracker) moveTo(node, stage, freeNode string) {
+	if n.current == node {
+		return
+	}
+	n.current = node
+	n.o.notifyNodeSwitch(n.owner, n.repo, n.index, n.title, node, stage, freeNode)
+}
+
+// fallbackSwitch records that a stage moved from its primary node to the
+// fallback agent's node (e.g. architect on Mac falling back to RTX) and pushes
+// the warning notification.
+func (n *nodeTracker) fallbackSwitch(primary, fallbackAgent string) {
+	n.current = nodeForRole(fallbackAgent)
+	n.o.pushTelegram(fmt.Sprintf("⚠️ [RTX Fallback] %s/%s #%d: Mac недоступен, этап %s переключён на RTX.", n.owner, n.repo, n.index, primary))
+}
+
+// finish announces at task end that the agent stages are done and both nodes
+// are free. It is a no-op when the pipeline never reached an agent stage, and
+// also when the factory immediately continues with another task — a queued task
+// or one running on another worker makes "both nodes free" stale the moment it
+// lands, so only a truly idle factory announces it.
+func (n *nodeTracker) finish() {
+	if n.current == "" {
+		return
+	}
+	// This worker still holds its activeWorkers slot while processIssue runs,
+	// so >1 means another task is running concurrently; a non-empty queue means
+	// the next task starts the instant this one ends.
+	if len(n.o.taskQueue) > 0 || n.o.activeWorkers.Load() > 1 {
+		return
+	}
+	n.o.notifyNodeSwitch(n.owner, n.repo, n.index, n.title, "", "этап агентов завершён", "")
+}
+
 // runIdleMonitor ticks every idleCheckInterval until ctx is done, checking the
 // idle state and sending at most one Telegram notification per idle period.
 func (o *orchestrator) runIdleMonitor(ctx context.Context) {
@@ -1505,6 +1674,12 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	}
 
 	// 4. + 5. Scout, architect, then the coder/reviewer loop.
+	// Node-switch notifications: track which node (Mac/RTX) the pipeline runs
+	// on and push Telegram only on actual transitions; finish announces that
+	// both nodes are free when the task leaves the agent stages.
+	nt := &nodeTracker{o: o, owner: owner, repo: repo, index: index, title: title}
+	defer nt.finish()
+
 	for iteration := 1; iteration <= o.cfg.MaxReviewLoops; iteration++ {
 		if iteration == 1 {
 			if skipArchitect {
@@ -1517,10 +1692,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				designPlan = ""
 			} else {
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
+				nt.moveTo(nodeRTX, "scout", nodeMac)
 				scoutBrief := buildScoutBrief(index, title, body, repo, conventions)
 				start := time.Now()
 				scoutOut, scoutErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "скаут", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief)
+					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief, nt.fallbackSwitch)
 				})
 				stageDuration.WithLabelValues("scout").Observe(time.Since(start).Seconds())
 				if scoutErr != nil {
@@ -1535,10 +1711,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				commentIssue(client, owner, repo, index, "🔎 Скаут собрал контекст. Запускаю архитектора.")
 
 				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
+				nt.moveTo(nodeMac, "architect", nodeRTX)
 				brief := buildArchitectBrief(index, title, body, repo, scoutContext, conventions)
 				start = time.Now()
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief)
+					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, nt.fallbackSwitch)
 				})
 				stageDuration.WithLabelValues("architect").Observe(time.Since(start).Seconds())
 				if err != nil {
@@ -1571,9 +1748,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		}
 
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Запускаю кодера (итерация %d, уровень: %s).", iteration, coderAgent))
+		nt.moveTo(nodeRTX, fmt.Sprintf("coder (%s, итер. %d)", coderAgent, iteration), nodeMac)
 		start := time.Now()
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
-			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief)
+			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief, nt.fallbackSwitch)
 		})
 		stageDuration.WithLabelValues("coder").Observe(time.Since(start).Seconds())
 		if err != nil {
@@ -1685,9 +1863,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// or have failed to poll, and without this comment the task looks stalled
 		// until the reviewer's first heartbeat or verdict.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Запускаю ревьюера (итерация %d).", iteration))
+		nt.moveTo(nodeMac, fmt.Sprintf("reviewer (итер. %d)", iteration), nodeRTX)
 		start = time.Now()
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
-			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief)
+			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief, nt.fallbackSwitch)
 		})
 		stageDuration.WithLabelValues("reviewer").Observe(time.Since(start).Seconds())
 		if revErr != nil {
@@ -3240,8 +3419,16 @@ func runIndexer(ctx context.Context, bin, repo, dir string) error {
 // of time. If both attempts fail, the primary output is returned together with
 // both errors wrapped in errAgentsFailed: callers must treat that output as
 // unusable and fail the stage explicitly instead of parsing it.
-func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string) (string, error) {
+// runAgent runs the primary agent, retrying once with the fallback agent on
+// failure. When the run moves to an agent on a different node (e.g. architect
+// on Mac falling back to RTX), onNodeSwitch — when non-nil — is called with
+// the primary and fallback agent names at the moment of the switch, so the
+// caller can push a notification.
+func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string, onNodeSwitch func(primary, fallbackAgent string)) (string, error) {
 	return runAgentWithFallback(ctx, primary, fallback, func(agent string) (string, error) {
+		if agent != primary && onNodeSwitch != nil && nodeForRole(primary) != nodeForRole(agent) {
+			onNodeSwitch(primary, agent)
+		}
 		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, o.cfg.AgentTimeout)
 	})
 }

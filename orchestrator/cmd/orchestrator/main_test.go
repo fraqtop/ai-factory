@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1950,6 +1951,15 @@ func (m *telegramMock) last() telegramMessage {
 	return m.messages[len(m.messages)-1]
 }
 
+func (m *telegramMock) text(i int) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if i >= len(m.messages) {
+		return ""
+	}
+	return m.messages[i].Text
+}
+
 func (m *telegramMock) path(i int) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -2137,4 +2147,267 @@ func TestSendTelegramMessageMasksToken(t *testing.T) {
 	if !strings.Contains(err.Error(), "***") {
 		t.Errorf("error does not carry the masked token marker: %v", err)
 	}
+}
+
+// ---- node-switch notification tests ----
+
+// TestNodeNotifyEndpoints asserts the /notify/nodes toggle endpoints: off
+// writes the flag file and reports "off", on removes the flag file and reports
+// "on", status reflects the current state, and both toggles accept GET as well
+// as POST for browser use.
+func TestNodeNotifyEndpoints(t *testing.T) {
+	o, _ := newIdleTestOrchestrator(t)
+	flagFile := filepath.Join(t.TempDir(), ".node-notify-disabled")
+	o.cfg.NodeNotifyFlagFile = flagFile
+
+	call := func(method, path string, h http.HandlerFunc) string {
+		rec := httptest.NewRecorder()
+		h(rec, httptest.NewRequest(method, path, nil))
+		return rec.Body.String()
+	}
+
+	// The atomic starts false: status reports off before any toggle.
+	if got := call(http.MethodGet, "/notify/nodes", o.handleNodeNotifyStatus); got != "off" {
+		t.Errorf("status before toggle = %q, want off", got)
+	}
+
+	// off: writes the flag file so the choice survives restarts.
+	if got := call(http.MethodPost, "/notify/nodes/off", o.handleNodeNotifyOff); got != "node notifications: off" {
+		t.Errorf("off response = %q, want %q", got, "node notifications: off")
+	}
+	data, err := os.ReadFile(flagFile)
+	if err != nil {
+		t.Fatalf("flag file after off: %v", err)
+	}
+	if string(data) != "off\n" {
+		t.Errorf("flag file content = %q, want %q", data, "off\n")
+	}
+	if got := call(http.MethodGet, "/notify/nodes", o.handleNodeNotifyStatus); got != "off" {
+		t.Errorf("status after off = %q, want off", got)
+	}
+
+	// on: removes the flag file.
+	if got := call(http.MethodGet, "/notify/nodes/on", o.handleNodeNotifyOn); got != "node notifications: on" {
+		t.Errorf("on response = %q, want %q", got, "node notifications: on")
+	}
+	if _, err := os.Stat(flagFile); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("flag file after on: stat err = %v, want ErrNotExist", err)
+	}
+	if got := call(http.MethodPost, "/notify/nodes", o.handleNodeNotifyStatus); got != "on" {
+		t.Errorf("status after on = %q, want on", got)
+	}
+
+	// on is idempotent when the flag file is already absent.
+	if got := call(http.MethodPost, "/notify/nodes/on", o.handleNodeNotifyOn); got != "node notifications: on" {
+		t.Errorf("second on response = %q, want %q", got, "node notifications: on")
+	}
+}
+
+// TestNodeNotifySuppression asserts pushTelegram is silent while notifications
+// are toggled off and delivers exactly one message when they are on.
+func TestNodeNotifySuppression(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+
+	o.nodeNotifyEnabled.Store(false)
+	o.pushTelegram("hidden")
+	o.reindexWg.Wait()
+	if n := mock.count(); n != 0 {
+		t.Errorf("messages sent while off = %d, want 0", n)
+	}
+
+	o.nodeNotifyEnabled.Store(true)
+	o.pushTelegram("visible")
+	o.reindexWg.Wait()
+	if n := mock.count(); n != 1 {
+		t.Fatalf("messages sent while on = %d, want 1", n)
+	}
+	if got := mock.last().Text; got != "visible" {
+		t.Errorf("message text = %q, want %q", got, "visible")
+	}
+	if p := mock.path(0); !strings.Contains(p, "/botTESTTOKEN/sendMessage") {
+		t.Errorf("request path = %q, want the bot sendMessage path", p)
+	}
+}
+
+// TestNodeTrackerDedup asserts the PLAN's dedup scenario: scout(RTX) →
+// architect(Mac) → coder(RTX) → fast-gate retry coder(RTX) must NOT re-push
+// RTX, while the reviewer(Mac) push fires; finish() then announces that both
+// nodes are free.
+func TestNodeTrackerDedup(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+	o.nodeNotifyEnabled.Store(true)
+
+	nt := &nodeTracker{o: o, owner: "fraq", repo: "demo", index: 7, title: "Test issue"}
+	nt.moveTo(nodeRTX, "scout", nodeMac)
+	nt.moveTo(nodeMac, "architect", nodeRTX)
+	nt.moveTo(nodeRTX, "coder (coder, итер. 1)", nodeMac)
+	nt.moveTo(nodeRTX, "coder (coder-mid, итер. 2)", nodeMac) // fast-gate loop: same node, silent
+	nt.moveTo(nodeMac, "reviewer (итер. 1)", nodeRTX)
+	nt.finish()
+	o.reindexWg.Wait()
+
+	want := []string{
+		"🔀 [RTX] fraq/demo #7 (Test issue) → этап: scout. Нода Mac свободна.",
+		"🔀 [Mac] fraq/demo #7 (Test issue) → этап: architect. Нода RTX свободна.",
+		"🔀 [RTX] fraq/demo #7 (Test issue) → этап: coder (coder, итер. 1). Нода Mac свободна.",
+		"🔀 [Mac] fraq/demo #7 (Test issue) → этап: reviewer (итер. 1). Нода RTX свободна.",
+		"⚪ fraq/demo #7 (Test issue) — этап агентов завершён. Обе ноды свободны.",
+	}
+	// Pushes are async, so arrival order is not part of the contract; compare
+	// the message sets. The same-node coder retry must never appear.
+	got := make([]string, mock.count())
+	for i := range got {
+		got[i] = mock.text(i)
+	}
+	slices.Sort(want)
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("messages = %q, want %q (the same-node coder retry must stay silent)", got, want)
+	}
+}
+
+// TestNodeTrackerFallbackSwitch asserts the Mac→RTX fallback push: when the
+// architect on Mac falls back to the RTX fallback agent, a warning fires and
+// the tracker now considers RTX current, so a following RTX stage stays silent.
+func TestNodeTrackerFallbackSwitch(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+	o.nodeNotifyEnabled.Store(true)
+
+	nt := &nodeTracker{o: o, owner: "fraq", repo: "demo", index: 7, title: "Test issue"}
+	nt.moveTo(nodeMac, "architect", nodeRTX)
+	nt.fallbackSwitch(defaultArchitectAgent, defaultFallbackAgent)
+	nt.moveTo(nodeRTX, "coder (coder, итер. 1)", nodeMac) // already on RTX: silent
+	o.reindexWg.Wait()
+
+	if n := mock.count(); n != 2 {
+		t.Fatalf("messages = %d, want 2", n)
+	}
+	// Pushes are async, so compare the message sets rather than arrival order.
+	got := []string{mock.text(0), mock.text(1)}
+	want := []string{
+		"🔀 [Mac] fraq/demo #7 (Test issue) → этап: architect. Нода RTX свободна.",
+		"⚠️ [RTX Fallback] fraq/demo #7: Mac недоступен, этап architect переключён на RTX.",
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("messages = %q, want %q", got, want)
+	}
+}
+
+// TestNodeTrackerFinishSuppressedWhenBusy asserts the task-switch suppression:
+// when the factory immediately continues with another task (queued, or running
+// on another worker), the "both nodes free" push at task end is stale the
+// moment it lands and must not fire; only a truly idle factory announces it.
+func TestNodeTrackerFinishSuppressedWhenBusy(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+	o.nodeNotifyEnabled.Store(true)
+
+	newTracker := func() *nodeTracker {
+		return &nodeTracker{o: o, owner: "fraq", repo: "demo", index: 7, title: "Test issue"}
+	}
+
+	// Queued task: the worker picks it up the instant this one ends.
+	o.taskQueue <- task{key: "next"}
+	nt := newTracker()
+	nt.moveTo(nodeRTX, "scout", nodeMac)
+	nt.finish()
+	o.reindexWg.Wait()
+	if n := mock.count(); n != 1 {
+		t.Errorf("messages with a queued task = %d, want 1 (only the scout push)", n)
+	}
+	<-o.taskQueue
+
+	// Another worker running: the nodes are not free either.
+	o.activeWorkers.Store(2)
+	nt = newTracker()
+	nt.moveTo(nodeRTX, "scout", nodeMac)
+	nt.finish()
+	o.reindexWg.Wait()
+	if n := mock.count(); n != 2 {
+		t.Errorf("messages with a concurrent worker = %d, want 2", n)
+	}
+	o.activeWorkers.Store(0)
+
+	// Truly idle: the finish push fires.
+	nt = newTracker()
+	nt.moveTo(nodeRTX, "scout", nodeMac)
+	nt.finish()
+	o.reindexWg.Wait()
+	if n := mock.count(); n != 4 {
+		t.Fatalf("messages when idle = %d, want 4", n)
+	}
+	// Pushes are async, so compare the message sets rather than arrival order.
+	got := make([]string, 4)
+	for i := range got {
+		got[i] = mock.text(i)
+	}
+	scoutPush := "🔀 [RTX] fraq/demo #7 (Test issue) → этап: scout. Нода Mac свободна."
+	want := []string{scoutPush, scoutPush, scoutPush,
+		"⚪ fraq/demo #7 (Test issue) — этап агентов завершён. Обе ноды свободны."}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("messages = %q, want %q", got, want)
+	}
+}
+
+// TestRunAgentNodeSwitchCallback asserts runAgent invokes onNodeSwitch only
+// when the fallback agent runs on a different node than the primary: a failed
+// architect (Mac) falling back to the RTX fallback fires the callback, while a
+// successful primary or a same-node fallback stays silent.
+func TestRunAgentNodeSwitchCallback(t *testing.T) {
+	dir := t.TempDir()
+	// Fake opencode: fails for the architect and scout agents, succeeds otherwise.
+	fakeBin := filepath.Join(dir, "opencode-fake")
+	script := "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    architect|scout) exit 1 ;;\n  esac\ndone\necho ok\n"
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake opencode script: %v", err)
+	}
+
+	o := newTestOrchestrator(t)
+	o.cfg.OpenCodeBin = fakeBin
+	o.cfg.AgentTimeout = 30 * time.Second
+
+	t.Run("cross-node fallback fires the callback", func(t *testing.T) {
+		var gotPrimary, gotFallback string
+		calls := 0
+		out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "do work",
+			func(primary, fallbackAgent string) {
+				calls++
+				gotPrimary, gotFallback = primary, fallbackAgent
+			})
+		if err != nil {
+			t.Fatalf("runAgent: %v", err)
+		}
+		if out != "ok" {
+			t.Errorf("output = %q, want ok", out)
+		}
+		if calls != 1 || gotPrimary != defaultArchitectAgent || gotFallback != defaultFallbackAgent {
+			t.Errorf("callback calls = %d (%q → %q), want 1 (%s → %s)",
+				calls, gotPrimary, gotFallback, defaultArchitectAgent, defaultFallbackAgent)
+		}
+	})
+
+	t.Run("same-node fallback stays silent", func(t *testing.T) {
+		calls := 0
+		if _, err := o.runAgent(t.Context(), dir, defaultScoutAgent, defaultFallbackAgent, "do work",
+			func(string, string) { calls++ }); err != nil {
+			t.Fatalf("runAgent: %v", err)
+		}
+		if calls != 0 {
+			t.Errorf("callback calls = %d, want 0 for a same-node fallback", calls)
+		}
+	})
+
+	t.Run("successful primary stays silent", func(t *testing.T) {
+		calls := 0
+		if _, err := o.runAgent(t.Context(), dir, defaultCoderAgent, defaultFallbackAgent, "do work",
+			func(string, string) { calls++ }); err != nil {
+			t.Fatalf("runAgent: %v", err)
+		}
+		if calls != 0 {
+			t.Errorf("callback calls = %d, want 0 when the primary succeeds", calls)
+		}
+	})
 }

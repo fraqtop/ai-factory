@@ -8,6 +8,8 @@
 #   aires-mcp   — rebuild mcp-search, kill it; opencode respawns it on the next MCP tool call
 #   aires-ind   — rebuild indexer, kill any in-flight indexer run (indexer is one-shot per task)
 #   aires-all   — aires-orc + aires-mcp + aires-ind
+#   ai-notify-on / ai-notify-off / ai-notify-status — toggle and inspect the
+#                 Mac/RTX node-switch Telegram notifications via the orchestrator
 
 AI_FACTORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -49,4 +51,19 @@ aires-all() {
 	aires-orc
 	aires-mcp
 	aires-ind
+}
+
+ai-notify-on() {
+	curl -fsS -X POST http://127.0.0.1:8090/notify/nodes/on
+	echo
+}
+
+ai-notify-off() {
+	curl -fsS -X POST http://127.0.0.1:8090/notify/nodes/off
+	echo
+}
+
+ai-notify-status() {
+	curl -fsS http://127.0.0.1:8090/notify/nodes
+	echo
 }
