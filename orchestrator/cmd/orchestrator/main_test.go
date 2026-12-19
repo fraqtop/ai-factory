@@ -21,8 +21,9 @@ import (
 	codegitea "code.gitea.io/sdk/gitea"
 )
 
-// TestSelectCoderAgent asserts the escalation ladder mapping: iteration 1 uses
-// the base coder, 2 escalates to coder-mid and >=3 to coder-heavy.
+// TestSelectCoderAgent asserts the escalation ladder mapping: iterations 1-2
+// use the base coder (the second is an extra chance after the first review),
+// 3 escalates to coder-mid and >=4 to coder-heavy.
 func TestSelectCoderAgent(t *testing.T) {
 	for _, tc := range []struct {
 		iteration int
@@ -30,8 +31,9 @@ func TestSelectCoderAgent(t *testing.T) {
 	}{
 		{0, defaultCoderAgent},
 		{1, defaultCoderAgent},
-		{2, coderAgentMid},
-		{3, coderAgentHeavy},
+		{2, defaultCoderAgent},
+		{3, coderAgentMid},
+		{4, coderAgentHeavy},
 		{7, coderAgentHeavy},
 	} {
 		if got := selectCoderAgent(tc.iteration); got != tc.want {
