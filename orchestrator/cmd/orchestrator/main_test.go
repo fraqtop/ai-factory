@@ -1252,7 +1252,7 @@ func TestCollectReviewDiffTruncation(t *testing.T) {
 // TestBuildReviewerBriefChecklist asserts the brief embeds the issue context,
 // the pre-collected diff and the full bugs + cleanliness/architecture checklist.
 func TestBuildReviewerBriefChecklist(t *testing.T) {
-	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "Diff stat:\n csv.go | 3 +++\n", 1)
+	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "Diff stat:\n csv.go | 3 +++\n", "", 1)
 	for _, want := range []string{
 		"Issue #7: Add export",
 		"Export CSV bodies.",
@@ -1275,11 +1275,11 @@ func TestBuildReviewerBriefChecklist(t *testing.T) {
 // TestBuildReviewerBriefIterationFocus asserts that iteration > 1 adds the
 // re-review focus (verify fixes, no new bugs/workarounds, no endless nits).
 func TestBuildReviewerBriefIterationFocus(t *testing.T) {
-	first := buildReviewerBrief(1, "T", "B", "diff", 1)
+	first := buildReviewerBrief(1, "T", "B", "diff", "", 1)
 	if strings.Contains(first, "previous iteration") {
 		t.Error("iteration 1 must not mention the previous iteration")
 	}
-	second := buildReviewerBrief(2, "T", "B", "diff", 2)
+	second := buildReviewerBrief(2, "T", "B", "diff", "", 2)
 	for _, want := range []string{"Iteration 2", "previous iteration's findings", "nits"} {
 		if !strings.Contains(second, want) {
 			t.Errorf("iteration > 1 brief must mention %q", want)
@@ -1290,9 +1290,148 @@ func TestBuildReviewerBriefIterationFocus(t *testing.T) {
 // TestBuildReviewerBriefEmptyDiff asserts the fallback note when no diff could
 // be collected (e.g. git refs unavailable).
 func TestBuildReviewerBriefEmptyDiff(t *testing.T) {
-	brief := buildReviewerBrief(3, "T", "B", "   ", 1)
+	brief := buildReviewerBrief(3, "T", "B", "   ", "", 1)
 	if !strings.Contains(brief, "No pre-collected diff is available") {
 		t.Error("empty diffContext must produce the fallback note")
+	}
+}
+
+// TestLoadRepoConventions asserts that CONVENTIONS.md / ARCHITECTURE.md are read
+// from the workspace root (case-sensitive), merged under per-file headers when
+// both exist, capped at maxRepoConventionsRunes with a truncation note, and
+// empty when neither file is present.
+func TestLoadRepoConventions(t *testing.T) {
+	t.Run("reads conventions file", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "CONVENTIONS.md"), []byte("Use table-driven tests.\n"), 0o644); err != nil {
+			t.Fatalf("write CONVENTIONS.md: %v", err)
+		}
+		got := loadRepoConventions(ws)
+		if !strings.Contains(got, "## CONVENTIONS.md") || !strings.Contains(got, "Use table-driven tests.") {
+			t.Errorf("conventions not loaded: %q", got)
+		}
+	})
+
+	t.Run("merges both files with headers", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.WriteFile(filepath.Join(ws, "CONVENTIONS.md"), []byte("conv text"), 0o644); err != nil {
+			t.Fatalf("write CONVENTIONS.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "ARCHITECTURE.md"), []byte("arch text"), 0o644); err != nil {
+			t.Fatalf("write ARCHITECTURE.md: %v", err)
+		}
+		got := loadRepoConventions(ws)
+		if !strings.Contains(got, "## CONVENTIONS.md") || !strings.Contains(got, "conv text") ||
+			!strings.Contains(got, "## ARCHITECTURE.md") || !strings.Contains(got, "arch text") {
+			t.Errorf("both files must be merged with headers: %q", got)
+		}
+	})
+
+	t.Run("truncates over the rune limit", func(t *testing.T) {
+		ws := t.TempDir()
+		big := strings.Repeat("x", maxRepoConventionsRunes+5000)
+		if err := os.WriteFile(filepath.Join(ws, "CONVENTIONS.md"), []byte(big), 0o644); err != nil {
+			t.Fatalf("write CONVENTIONS.md: %v", err)
+		}
+		got := loadRepoConventions(ws)
+		const note = "\n... (conventions truncated)"
+		if !strings.HasSuffix(got, note) {
+			t.Error("oversized conventions must end with the truncation note")
+		}
+		if n := len([]rune(strings.TrimSuffix(got, note))); n != maxRepoConventionsRunes {
+			t.Errorf("truncated conventions have %d runes before the note, want %d", n, maxRepoConventionsRunes)
+		}
+	})
+
+	t.Run("empty when no files", func(t *testing.T) {
+		if got := loadRepoConventions(t.TempDir()); got != "" {
+			t.Errorf("loadRepoConventions on empty workspace = %q, want \"\"", got)
+		}
+	})
+}
+
+// TestBriefsEmbedConventions asserts the conventions block is injected into all
+// four briefs when present and omitted entirely when empty.
+func TestBriefsEmbedConventions(t *testing.T) {
+	const conv = "Use table-driven tests."
+	withConv := []string{
+		buildScoutBrief(1, "T", "B", "demo", conv),
+		buildArchitectBrief(1, "T", "B", "demo", "ctx", conv),
+		buildCoderBrief(1, "T", "B", "plan", "", conv, defaultCoderAgent),
+		buildReviewerBrief(1, "T", "B", "diff", conv, 1),
+	}
+	for i, brief := range withConv {
+		if !strings.Contains(brief, "Repository conventions & architecture:\n"+conv) {
+			t.Errorf("brief %d must embed the conventions block", i)
+		}
+	}
+	without := []string{
+		buildScoutBrief(1, "T", "B", "demo", ""),
+		buildArchitectBrief(1, "T", "B", "demo", "ctx", ""),
+		buildCoderBrief(1, "T", "B", "plan", "", "", defaultCoderAgent),
+		buildReviewerBrief(1, "T", "B", "diff", "", 1),
+	}
+	for i, brief := range without {
+		if strings.Contains(brief, "Repository conventions") {
+			t.Errorf("brief %d must omit the conventions block when empty", i)
+		}
+	}
+}
+
+// TestCoderBriefPrefixCacheInvariant asserts the KV-cache layout of the coder
+// brief: everything before the "Feedback" section is byte-identical between
+// iteration 1 (no feedback) and iteration 2 (with feedback), and everything
+// before the "Task" section is byte-identical across different tasks of one
+// repository — so the prompt prefix stays reusable in omlx / llama.cpp caches.
+func TestCoderBriefPrefixCacheInvariant(t *testing.T) {
+	prefixBefore := func(s, marker string) string {
+		if i := strings.Index(s, marker); i >= 0 {
+			return s[:i]
+		}
+		return s
+	}
+
+	t.Run("iterations share the prefix up to Feedback", func(t *testing.T) {
+		const feedbackMarker = "\n\nFeedback and errors from previous iterations:"
+		first := buildCoderBrief(7, "Add login", "Issue body", "Design plan text", "", "conv", defaultCoderAgent)
+		second := buildCoderBrief(7, "Add login", "Issue body", "Design plan text", "[reviewer] fix nil check", "conv", coderAgentMid)
+		if !strings.Contains(second, feedbackMarker) {
+			t.Fatal("iteration 2 brief must carry the feedback section")
+		}
+		if prefixBefore(first, feedbackMarker) != prefixBefore(second, feedbackMarker) {
+			t.Error("coder brief prefix before Feedback must be byte-identical across iterations")
+		}
+	})
+
+	t.Run("tasks share the prefix up to Task", func(t *testing.T) {
+		const taskMarker = "\n\nTask:"
+		a := buildCoderBrief(1, "Task A", "Body A", "Plan A", "", "conv", defaultCoderAgent)
+		b := buildCoderBrief(2, "Task B", "Body B", "Plan B", "", "conv", coderAgentMid)
+		if prefixBefore(a, taskMarker) != prefixBefore(b, taskMarker) {
+			t.Error("coder brief prefix before Task must be byte-identical across tasks of one repository")
+		}
+	})
+}
+
+// TestCoderBriefMidReasoningDiscipline asserts the reasoning-discipline note is
+// appended only for the coder-mid escalation level, at the very end of the brief
+// (after the feedback tail) so the KV-cacheable prefix stays byte-identical to
+// the base-coder brief.
+func TestCoderBriefMidReasoningDiscipline(t *testing.T) {
+	const want = "Reasoning discipline: keep your internal thinking focused and linear. Once you verify a file and decide on an edit, apply it immediately — never re-verify or re-derive the same logic multiple times inside your reasoning block."
+	mid := buildCoderBrief(2, "T", "B", "plan", "fb", "", coderAgentMid)
+	if !strings.Contains(mid, want) {
+		t.Error("coder-mid brief must carry the reasoning discipline instruction")
+	}
+	for _, agent := range []string{defaultCoderAgent, coderAgentHeavy} {
+		brief := buildCoderBrief(2, "T", "B", "plan", "fb", "", agent)
+		if strings.Contains(brief, "Reasoning discipline") {
+			t.Errorf("%s brief must not carry the reasoning discipline instruction", agent)
+		}
+	}
+	base := buildCoderBrief(2, "T", "B", "plan", "fb", "", defaultCoderAgent)
+	if !strings.HasPrefix(mid, base) {
+		t.Error("mid brief must extend the base brief: the instruction is appended at the very end")
 	}
 }
 

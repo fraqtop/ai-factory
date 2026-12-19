@@ -1487,6 +1487,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	}
 	slog.Info("workspace ready", "dir", ws)
 
+	// Repository conventions (CONVENTIONS.md / ARCHITECTURE.md) are read once
+	// and injected into every agent brief inside the KV-cacheable prefix.
+	conventions := loadRepoConventions(ws)
+
 	// 3. Re-index the repository — skipped when origin/main is unchanged since
 	// the last successful index (see indexWorkspaceIfNeeded).
 	o.indexWorkspaceIfNeeded(ctx, owner, repo, ws)
@@ -1513,7 +1517,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				designPlan = ""
 			} else {
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
-				scoutBrief := buildScoutBrief(index, title, body, repo)
+				scoutBrief := buildScoutBrief(index, title, body, repo, conventions)
 				start := time.Now()
 				scoutOut, scoutErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "скаут", func() (string, error) {
 					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief)
@@ -1531,7 +1535,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				commentIssue(client, owner, repo, index, "🔎 Скаут собрал контекст. Запускаю архитектора.")
 
 				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
-				brief := buildArchitectBrief(index, title, body, repo, scoutContext)
+				brief := buildArchitectBrief(index, title, body, repo, scoutContext, conventions)
 				start = time.Now()
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
 					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief)
@@ -1553,7 +1557,8 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 		}
 
-		coderBrief := buildCoderBrief(index, title, body, designPlan, feedback)
+		coderAgent := selectCoderAgent(iteration)
+		coderBrief := buildCoderBrief(index, title, body, designPlan, feedback, conventions, coderAgent)
 
 		// Capture the base tree before the coder run so changes are decided by
 		// comparing repository tree content, not just whether HEAD moved. A coder
@@ -1565,7 +1570,6 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			return outcomeNone, fmt.Errorf("git rev-parse HEAD^{tree} (before coder): %w", err)
 		}
 
-		coderAgent := selectCoderAgent(iteration)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Запускаю кодера (итерация %d, уровень: %s).", iteration, coderAgent))
 		start := time.Now()
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
@@ -1676,7 +1680,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// Reviewer: hand it the issue context and a pre-collected diff so it can
 		// judge immediately instead of exploring the repository itself.
 		diffCtx := collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
-		revBrief := buildReviewerBrief(index, title, body, diffCtx, iteration)
+		revBrief := buildReviewerBrief(index, title, body, diffCtx, conventions, iteration)
 		// Post the stage transition unconditionally: CI may be absent, timed out
 		// or have failed to poll, and without this comment the task looks stalled
 		// until the reviewer's first heartbeat or verdict.
@@ -3766,12 +3770,61 @@ func pauseIssue(ctx context.Context, client *codegitea.Client, cfg config, owner
 
 // ---- briefs / bodies ----
 
-func buildScoutBrief(index int64, title, body, repo string) string {
-	return fmt.Sprintf(`Issue #%d: %s
+// maxRepoConventionsRunes caps the repository conventions block injected into
+// every agent brief (~2000 tokens) so a large CONVENTIONS.md cannot blow up the
+// 64k context of the local models.
+const maxRepoConventionsRunes = 8000
 
-%s
+// loadRepoConventions reads the target repository's convention files from the
+// workspace root, in priority order: CONVENTIONS.md then ARCHITECTURE.md
+// (case-sensitive standard names). When both exist they are merged under
+// per-file headers; when neither exists it returns "". The combined text is
+// capped at maxRepoConventionsRunes runes with a truncation note.
+func loadRepoConventions(ws string) string {
+	var parts []string
+	for _, name := range []string{"CONVENTIONS.md", "ARCHITECTURE.md"} {
+		data, err := os.ReadFile(filepath.Join(ws, name))
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(string(data))
+		if text == "" {
+			continue
+		}
+		parts = append(parts, "## "+name+"\n\n"+text)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	combined := strings.Join(parts, "\n\n")
+	if r := []rune(combined); len(r) > maxRepoConventionsRunes {
+		combined = string(r[:maxRepoConventionsRunes]) + "\n... (conventions truncated)"
+	}
+	return combined
+}
 
-You are the context scout. Before the architect designs the solution, gather verified context for the %s repository.
+// repoContextBlock renders the repository-context section shared by all briefs:
+// the repository name plus, when present, the conventions block. It is stable
+// across tasks of one repository and across iterations, so it stays inside the
+// KV-cacheable prompt prefix.
+func repoContextBlock(repo, conventions string) string {
+	var b strings.Builder
+	if repo != "" {
+		b.WriteString("\n\nRepository: " + repo)
+	}
+	if conventions != "" {
+		b.WriteString("\n\nRepository conventions & architecture:\n" + conventions)
+	}
+	return b.String()
+}
+
+// buildScoutBrief assembles the scout prompt. Layout is optimized for prefix
+// KV-cache reuse (omlx / llama.cpp): a strictly static instruction block, then
+// the repository context (repo name + conventions), and only at the very end
+// the per-task data (issue title/body). Everything before "Task to investigate:"
+// is byte-identical for all tasks of one repository.
+func buildScoutBrief(index int64, title, body, repo, conventions string) string {
+	b := `You are the context scout. Before the architect designs the solution, gather verified context for the repository.
 Use the code-search MCP tool (search_codebase) to locate the relevant code, then open the files you find and verify them: modules, symbols, types, call sites, configs, tests and conventions.
 
 All agents communicate with each other only in English. Return a compact context brief in English (never switch to Russian or another language even if the task text is in another language):
@@ -3781,22 +3834,21 @@ All agents communicate with each other only in English. Return a compact context
 - existing tests and verification commands found in the repository;
 - risks, constraints and open questions for the architect.
 
-Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.`, index, title, body, repo)
+Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.`
+	b += repoContextBlock(repo, conventions)
+	b += fmt.Sprintf("\n\nTask to investigate:\nIssue #%d: %s\n\n%s", index, title, body)
+	return b
 }
 
-func buildArchitectBrief(index int64, title, body, repo, scoutContext string) string {
+// buildArchitectBrief assembles the architect prompt with the same prefix-cache
+// layout: static instructions first, repository context second, and the task
+// data plus the scout context at the very end.
+func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventions string) string {
 	context := scoutContext
 	if strings.TrimSpace(context) == "" {
 		context = "No scout context is available — explore the codebase yourself."
 	}
-	return fmt.Sprintf(`Issue #%d: %s
-
-%s
-
-Context brief from the scout:
-%s
-
-Use the code-search MCP tool (search_codebase) to verify the scout context and find anything missing in the %s repository.
+	b := `You are the software architect. Use the code-search MCP tool (search_codebase) to verify the provided context and find anything missing in the repository.
 Produce a design and a step-by-step implementation plan for this task. Write your response in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 
 Response budget:
@@ -3807,27 +3859,36 @@ Response budget:
 
 Response structure: a short solution description, files and functions to change, a numbered plan, risks, and verification criteria.
 
-⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`, index, title, body, context, repo)
+⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`
+	b += repoContextBlock(repo, conventions)
+	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)
+	return b
 }
 
-func buildCoderBrief(index int64, title, body, designPlan, feedback string) string {
+// buildCoderBrief assembles the coder prompt. The prefix up to the "Feedback"
+// section is identical across iterations 1..N of one task (task data and plan
+// do not change between iterations), so only the feedback tail invalidates the
+// KV cache on review-loop iterations. The coder-mid escalation level gets an
+// extra reasoning-discipline note appended at the very end — after the feedback
+// tail — so the cacheable prefix stays byte-identical to the base-coder brief.
+func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions, agent string) string {
 	plan := designPlan
 	if strings.TrimSpace(plan) == "" {
 		plan = "No architect plan is required — implement the task directly from the issue description."
 	}
-	b := fmt.Sprintf(`Issue #%d: %s
-
-%s
-
-Implementation plan (architect):
-%s
-
-First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
+	b := `You are the implementation coder. First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
 
-⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`, index, title, body, plan)
+⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`
+	if conventions != "" {
+		b += "\n\nRepository conventions & architecture:\n" + conventions
+	}
+	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nImplementation plan (architect):\n%s", index, title, body, plan)
 	if feedback != "" {
 		b += "\n\nFeedback and errors from previous iterations:\n" + feedback
+	}
+	if agent == coderAgentMid {
+		b += "\n\nReasoning discipline: keep your internal thinking focused and linear. Once you verify a file and decide on an edit, apply it immediately — never re-verify or re-derive the same logic multiple times inside your reasoning block."
 	}
 	return b
 }
@@ -3863,20 +3924,15 @@ func collectReviewDiff(ctx context.Context, token, ws string) string {
 // buildReviewerBrief assembles the reviewer prompt. The issue title/body and a
 // pre-collected git diff are embedded so the reviewer can start judging right
 // away instead of searching the whole repository; the checklist and the output
-// budget are deliberately narrow to keep the stage fast.
-func buildReviewerBrief(index int64, title, body, diffContext string, iteration int) string {
+// budget are deliberately narrow to keep the stage fast. Layout follows the
+// prefix-cache scheme: static instructions, then repository conventions, then
+// the task, and only at the end the diff (and the re-iteration note).
+func buildReviewerBrief(index int64, title, body, diffContext, conventions string, iteration int) string {
 	diffBlock := strings.TrimSpace(diffContext)
 	if diffBlock == "" {
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
 	}
-	b := fmt.Sprintf(`Review the changes for Issue #%d: %s
-
-%s
-
-Changes to review (git diff):
-%s
-
-You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests or linters. Use read-only read / search_codebase sparingly — at most 3-4 calls — only to check the direct call sites of changed functions and layer boundaries; do not walk the whole repository.
+	b := `You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests or linters. Use read-only read / search_codebase sparingly — at most 3-4 calls — only to check the direct call sites of changed functions and layer boundaries; do not walk the whole repository.
 
 Review checklist — keep strict control over both defects and code quality:
 - Bugs & correctness: logic errors, misunderstood requirements, edge cases and boundaries, nil handling (pointers/maps/slices/interfaces/channels), error propagation and wrapping, concurrency races, resource leaks, security, broken call sites, missing or stale tests.
@@ -3885,7 +3941,12 @@ Review checklist — keep strict control over both defects and code quality:
 Write concisely and to the point — aim for 300-500 words — with exact file:line references and a concrete suggested fix for every finding; do not restate the diff. Separate blocking defects from nits.
 
 Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language. Keep code, paths, identifiers and quoted output verbatim.
-End strictly with one verdict: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`, index, title, body, diffBlock)
+End strictly with one verdict: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`
+	if conventions != "" {
+		b += "\n\nRepository conventions & architecture:\n" + conventions
+	}
+	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s", index, title, body)
+	b += "\n\nChanges to review (git diff):\n" + diffBlock
 	if iteration > 1 {
 		b += fmt.Sprintf("\n\nIteration %d: verify that the previous iteration's findings are fixed without new bugs or architectural workarounds; do not open an endless loop of minor nits when the code is clean and meets the criteria.\n", iteration)
 	}

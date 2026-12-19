@@ -43,7 +43,7 @@ func TestVerdictApproved(t *testing.T) {
 // TestBuildCoderBriefIncludesFeedback is a regression guard for review finding M1:
 // reviewer feedback must reach the coder brief on subsequent iterations.
 func TestBuildCoderBriefIncludesFeedback(t *testing.T) {
-	brief := buildCoderBrief(7, "Add login", "Issue body", "Design plan text", "[reviewer] fix nil check\n[ci] test failed")
+	brief := buildCoderBrief(7, "Add login", "Issue body", "Design plan text", "[reviewer] fix nil check\n[ci] test failed", "", defaultCoderAgent)
 	for _, want := range []string{"Issue #7", "Add login", "Design plan text", "[reviewer] fix nil check", "[ci] test failed"} {
 		if !strings.Contains(brief, want) {
 			t.Errorf("coder brief must contain %q", want)
@@ -52,7 +52,7 @@ func TestBuildCoderBriefIncludesFeedback(t *testing.T) {
 }
 
 func TestBuildCoderBriefNoFeedback(t *testing.T) {
-	brief := buildCoderBrief(7, "Add login", "Issue body", "Design plan text", "")
+	brief := buildCoderBrief(7, "Add login", "Issue body", "Design plan text", "", "", defaultCoderAgent)
 	if strings.Contains(brief, "Feedback and errors from previous iterations") {
 		t.Error("empty feedback must not produce the feedback section")
 	}
@@ -84,7 +84,7 @@ func TestCoderProducedChanges(t *testing.T) {
 // TestBuildArchitectBriefNoGitSteps guards against the root cause: the architect
 // must not instruct git commit/push, which the orchestrator owns.
 func TestBuildArchitectBriefNoGitSteps(t *testing.T) {
-	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "")
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "", "")
 	for _, want := range []string{
 		"must NOT contain git commit / git push",
 		"orchestrator",
@@ -99,7 +99,7 @@ func TestBuildArchitectBriefNoGitSteps(t *testing.T) {
 // TestBuildCoderBriefNoGitSteps guards against the root cause: the coder must
 // leave changes in the working tree for the orchestrator to commit and push.
 func TestBuildCoderBriefNoGitSteps(t *testing.T) {
-	brief := buildCoderBrief(3, "Add feature", "issue body", "design plan", "")
+	brief := buildCoderBrief(3, "Add feature", "issue body", "design plan", "", "", defaultCoderAgent)
 	for _, want := range []string{
 		"do NOT run git commit or git push",
 		"orchestrator",
@@ -163,7 +163,7 @@ func TestFormatCoderReportComment(t *testing.T) {
 }
 
 func TestBuildReviewerBrief(t *testing.T) {
-	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "Diff stat:\n main.go | 2 +-\n", 1)
+	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "Diff stat:\n main.go | 2 +-\n", "", 1)
 	for _, want := range []string{
 		"Issue #9: Fix the parser",
 		"The parser panics on empty input.",
@@ -214,7 +214,7 @@ func TestOpencodeEnvDisablesProjectConfig(t *testing.T) {
 }
 
 func TestBuildArchitectBriefBudget(t *testing.T) {
-	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context")
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context", "")
 	for _, want := range []string{
 		"300-600 words",
 		"1000 words",
@@ -228,7 +228,7 @@ func TestBuildArchitectBriefBudget(t *testing.T) {
 }
 
 func TestBuildScoutBrief(t *testing.T) {
-	brief := buildScoutBrief(3, "Add feature", "issue body", "demo")
+	brief := buildScoutBrief(3, "Add feature", "issue body", "demo", "")
 	for _, want := range []string{
 		"search_codebase",
 		"Do not modify any files",
@@ -243,18 +243,18 @@ func TestBuildScoutBrief(t *testing.T) {
 }
 
 func TestBuildArchitectBriefIncludesScoutContext(t *testing.T) {
-	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout-context-marker")
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout-context-marker", "")
 	if !strings.Contains(brief, "scout-context-marker") {
 		t.Error("architect brief must include the scout context")
 	}
-	empty := buildArchitectBrief(3, "Add feature", "issue body", "demo", "  \n")
+	empty := buildArchitectBrief(3, "Add feature", "issue body", "demo", "  \n", "")
 	if !strings.Contains(empty, "No scout context is available") {
 		t.Error("architect brief must explain when scout context is empty")
 	}
 }
 
 func TestBuildCoderBriefEmptyPlan(t *testing.T) {
-	brief := buildCoderBrief(4, "Quick fix", "issue body", "  \n\t\n", "")
+	brief := buildCoderBrief(4, "Quick fix", "issue body", "  \n\t\n", "", "", defaultCoderAgent)
 	if !strings.Contains(brief, "No architect plan is required") {
 		t.Error("empty design plan must be replaced with the direct-implementation note")
 	}
@@ -269,10 +269,10 @@ func TestBuildCoderBriefEmptyPlan(t *testing.T) {
 // test uses English placeholders so it checks the templates themselves.
 func TestAgentBriefsAreEnglish(t *testing.T) {
 	briefs := map[string]string{
-		"scout":     buildScoutBrief(1, "Title", "Body", "demo"),
-		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context"),
-		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback"),
-		"reviewer":  buildReviewerBrief(1, "Title", "Body", "diff context", 1),
+		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
+		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
+		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "diff context", "", 1),
 	}
 	for name, brief := range briefs {
 		if strings.ContainsFunc(brief, func(r rune) bool { return unicode.Is(unicode.Cyrillic, r) }) {
