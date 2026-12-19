@@ -480,14 +480,19 @@ func main() {
 	// Cancel in-flight re-indexes so their git/indexer child processes are
 	// terminated promptly instead of orphaned once the process exits.
 	srv.reindexCancel()
+	// Let the in-flight task finish, then drop any tasks still queued and release
+	// their dedup keys. Keep the HTTP listener up while the task drains: the
+	// ai-paused webhook is the only way to cancel a running pipeline, and a
+	// graceful restart must not make pause unreachable. New issue tasks are
+	// already rejected with 503 by the draining guard, so the listener only
+	// serves control requests (pause/resume) during this window.
+	srv.workersWg.Wait()
+
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		slog.Error("graceful shutdown failed", "error", err)
 	}
-	// Let the in-flight task finish, then drop any tasks still queued and release
-	// their dedup keys.
-	srv.workersWg.Wait()
 
 	// Wait for in-flight re-index goroutines to unwind after cancellation,
 	// bounded by a deadline so a stuck child can never hang shutdown.
@@ -578,6 +583,13 @@ type orchestrator struct {
 	// abortTask, runTask and pauseIssue).
 	cancelsMu sync.Mutex
 	cancels   map[string]context.CancelFunc
+
+	// pausedMu guards pausedKeys; pausedKeys marks tasks a human paused via
+	// ai-paused while they were still queued or had not yet registered their
+	// cancel function. runWorker and runTask consume the marker to skip the
+	// pipeline instead of starting work the webhook could not abort yet.
+	pausedMu   sync.Mutex
+	pausedKeys map[string]bool
 
 	// telegramClient sends idle notifications; nil when Telegram is not
 	// configured (missing token/chat ID or non-positive timeout).
@@ -721,6 +733,39 @@ func (o *orchestrator) abortTask(key string) bool {
 	}
 	fn()
 	return true
+}
+
+// markPaused records that a human paused key via ai-paused. abortTask only
+// cancels a pipeline that is already running, so the marker lets a worker skip
+// a task still waiting in the queue and lets runTask re-check after it
+// registers its cancel function, closing the start race.
+func (o *orchestrator) markPaused(key string) {
+	o.pausedMu.Lock()
+	defer o.pausedMu.Unlock()
+	if o.pausedKeys == nil {
+		o.pausedKeys = make(map[string]bool)
+	}
+	o.pausedKeys[key] = true
+}
+
+// takePaused reports whether key carries a pause marker and clears it.
+func (o *orchestrator) takePaused(key string) bool {
+	o.pausedMu.Lock()
+	defer o.pausedMu.Unlock()
+	if !o.pausedKeys[key] {
+		return false
+	}
+	delete(o.pausedKeys, key)
+	return true
+}
+
+// clearPaused removes a pause marker left for key. It is called on resume (a
+// trigger label next to ai-paused) and when a task finishes, so a stale marker
+// can never pause the next run of the same issue.
+func (o *orchestrator) clearPaused(key string) {
+	o.pausedMu.Lock()
+	defer o.pausedMu.Unlock()
+	delete(o.pausedKeys, key)
 }
 
 // task is a single pipeline unit dequeued by a worker. key is the dedup key
@@ -900,11 +945,25 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// ai-revise) is a resume: it falls through to the normal queueing path, and
 	// processIssue takes ai-paused off at start.
 	if hasPaused && !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto && !hasRevise {
+		// Mark the key before aborting: abortTask only cancels a pipeline that
+		// is already running, while a task still queued (or one that has not
+		// yet registered its cancel function) must be skipped when a worker
+		// picks it up. runWorker and runTask consume the marker.
+		o.markPaused(key)
 		if o.abortTask(key) {
 			slog.Info("task paused via webhook", "key", key)
+		} else {
+			slog.Info("task marked paused via webhook", "key", key)
 		}
 		w.WriteHeader(http.StatusOK)
 		return
+	}
+
+	// A trigger label alongside ai-paused is a resume. Drop any pause marker
+	// left by a pause that landed while the task was queued, so the resumed
+	// task is not immediately paused again when it starts.
+	if hasReady || hasSimple || hasAuto || hasSimpleAuto || hasRevise {
+		o.clearPaused(key)
 	}
 
 	// Blocked issues wait for their dependencies: the dependency gate in
@@ -1003,6 +1062,14 @@ func (o *orchestrator) runWorker(ctx context.Context) {
 				slog.Info("dropped task after shutdown signal", "key", t.key)
 				continue
 			}
+			// A human may have paused this task while it was still queued: drop
+			// it without starting the pipeline. runTask re-checks the marker
+			// after registering its cancel function to close the start race.
+			if o.takePaused(t.key) {
+				o.store.release(t.key)
+				slog.Info("dropped paused task", "key", t.key)
+				continue
+			}
 			o.activeWorkers.Add(1)
 			o.beginSession(t)
 			var outcome taskOutcome
@@ -1052,6 +1119,18 @@ func (o *orchestrator) runTask(t task) (outcome taskOutcome) {
 	o.setCancel(key, cancel)
 	defer o.delCancel(key)
 	defer cancel()
+	// A pause marker may have been set while this task was queued or between
+	// the worker's check and setCancel. Now that both the marker and the cancel
+	// function are visible, honour it instead of starting the pipeline.
+	if o.takePaused(key) {
+		cancel()
+		slog.Info("task paused before start, preserving workspace", "key", key)
+		if client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken)); cerr == nil {
+			pauseIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index)
+		}
+		return outcomeNone
+	}
+	defer o.clearPaused(key)
 
 	res, err := o.processIssue(taskCtx, t)
 	if err != nil {

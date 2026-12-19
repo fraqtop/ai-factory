@@ -532,6 +532,87 @@ func TestWebhookPausedWithoutTriggerAborts(t *testing.T) {
 	}
 }
 
+// TestWebhookPauseQueuedTaskIsDropped asserts a pause that lands while the task
+// is still queued is honoured when a worker dequeues it: the pipeline never
+// starts and the dedup key is released for a later resume.
+func TestWebhookPauseQueuedTaskIsDropped(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 1, "name": "ai-ready"}]`)
+	if rec := postWebhook(o, "issues", signPayload([]byte(body)), body); rec.Code != http.StatusAccepted {
+		t.Fatalf("queue task: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	pauseBody := issueLabelsPayload("fraq", "demo", 7, `[{"id": 7, "name": "ai-paused"}]`)
+	if rec := postWebhook(o, "issues", signPayload([]byte(pauseBody)), pauseBody); rec.Code != http.StatusOK {
+		t.Fatalf("pause queued task: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	ran := make(chan struct{})
+	o.processTask = func(task) taskOutcome {
+		close(ran)
+		return outcomeNone
+	}
+	cancel := startWorker(o)
+	defer func() {
+		cancel()
+		o.workersWg.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(o.taskQueue) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(o.taskQueue); n != 0 {
+		t.Fatalf("len(taskQueue) = %d, want 0 (worker must drain the paused task)", n)
+	}
+	select {
+	case <-ran:
+		t.Error("paused queued task was processed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !o.store.try("fraq/demo#7") {
+		t.Error("dedup key for the paused task was not released")
+	}
+}
+
+// TestWebhookResumeClearsPauseMarker asserts a trigger label next to ai-paused
+// clears a stale pause marker, so a resumed task is not paused again when it
+// starts.
+func TestWebhookResumeClearsPauseMarker(t *testing.T) {
+	o := newTestOrchestrator(t)
+	const key = "fraq/demo#7"
+	o.markPaused(key)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 7, "name": "ai-paused"}, {"id": 9, "name": "ai-auto"}]`)
+	if rec := postWebhook(o, "issues", signPayload([]byte(body)), body); rec.Code != http.StatusAccepted {
+		t.Fatalf("resume: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	if o.takePaused(key) {
+		t.Error("pause marker survived a resume")
+	}
+	_ = drainTask(t, o)
+}
+
+// TestRunTaskPausedBeforeStart asserts runTask honours a pause marker that
+// landed after the worker checked it but before the pipeline started: it
+// consumes the marker, cancels its context and returns a pause outcome.
+func TestRunTaskPausedBeforeStart(t *testing.T) {
+	o := newTestOrchestrator(t)
+	const key = "fraq/demo#7"
+	o.markPaused(key)
+	outcome := o.runTask(task{key: key, owner: "fraq", repo: "demo", index: 7})
+	if outcome != outcomeNone {
+		t.Errorf("outcome = %v, want outcomeNone (pause, not failure)", outcome)
+	}
+	if o.takePaused(key) {
+		t.Error("pause marker was not consumed")
+	}
+	o.cancelsMu.Lock()
+	n := len(o.cancels)
+	o.cancelsMu.Unlock()
+	if n != 0 {
+		t.Errorf("len(cancels) = %d, want 0 after runTask returned", n)
+	}
+}
+
 // prLabelUpdatedPayload builds a signed-friendly "label_updated" pull_request
 // payload carrying an arbitrary label set on PR #prNumber of branch headRef.
 func prLabelUpdatedPayload(prNumber int, headRef string, labels string) string {

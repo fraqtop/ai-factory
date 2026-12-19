@@ -24,7 +24,8 @@
 - Пайплайн на задачу: scout → architect → coder → reviewer через `opencode run --agent <role>`; роли из env `SCOUT_AGENT/ARCHITECT_AGENT/REVIEWER_AGENT/FALLBACK_AGENT`; лестница эскалации coder'а `coder/coder-mid/coder-heavy` (main.go:60–64).
 - Конфиг: `loadConfig()` (main.go:222).
 - `runWithHeartbeat` (main.go:2713) — постит прогресс агента комментарием в issue Gitea. Это НЕ heartbeat машины.
-- Shutdown: drain → отмена re-index → `dropQueuedTasks` (комментарий на каждую отброшенную задачу, main.go:476) → `"orchestrator stopped"`.
+- Shutdown: `draining=true` → отмена re-index → ожидание in-flight задачи при открытом HTTP-листенере (вебхук `ai-paused` должен оставаться доступным; новые задачи получают 503) → закрытие HTTP → ожидание re-index → `dropQueuedTasks` (комментарий на каждую отброшенную задачу) → `"orchestrator stopped"`.
+- Пауза `ai-paused`: вебхук `label_updated` без триггер-метки отменяет running-задачу через `abortTask`; для задачи в очереди ставится маркер `pausedKeys` (`markPaused`), который потребляют `runWorker`/`runTask`; resume (триггер рядом с `ai-paused`) очищает маркер через `clearPaused`.
 
 ## Уведомления
 
