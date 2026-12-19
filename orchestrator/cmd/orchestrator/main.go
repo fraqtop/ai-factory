@@ -3782,7 +3782,7 @@ const maxRepoConventionsRunes = 8000
 // capped at maxRepoConventionsRunes runes with a truncation note.
 func loadRepoConventions(ws string) string {
 	var parts []string
-	for _, name := range []string{"CONVENTIONS.md", "ARCHITECTURE.md", "AGENTS.md"} {
+	for _, name := range []string{"AGENTS.md", "CONVENTIONS.md", "ARCHITECTURE.md"} {
 		data, err := os.ReadFile(filepath.Join(ws, name))
 		if err != nil {
 			continue
