@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	codegitea "code.gitea.io/sdk/gitea"
@@ -591,6 +592,16 @@ func runIndexer(ctx context.Context, bin, repo, dir string) error {
 	// Lower CPU and I/O priority so background re-indexing after a merge does
 	// not starve the orchestrator or freeze the host.
 	cmd := exec.CommandContext(ctx, "nice", "-n", "15", "ionice", "-c", "3", bin, "--repo", repo, "--dir", dir)
+	// Private process group + group kill on cancellation: the indexer may spawn
+	// children (git subprocesses); killing only the parent would orphan them.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

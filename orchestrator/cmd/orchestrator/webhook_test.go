@@ -45,6 +45,9 @@ func newTestOrchestrator(t *testing.T) *orchestrator {
 	// No-op re-index seam: the merge-path re-index must run cleanly rather than
 	// call a nil func (which would panic and be recovered by the goroutine guard).
 	o.reindexFn = func(context.Context, string, string) {}
+	// Live reindexCtx: nodeTracker.finish's delayed re-check selects on it.
+	o.reindexCtx, o.reindexCancel = context.WithCancel(context.Background())
+	t.Cleanup(o.reindexCancel)
 	return o
 }
 
@@ -63,6 +66,9 @@ func newTestOrchestratorWithGitea(t *testing.T, giteaURL string) *orchestrator {
 	// No-op re-index seam so the merge-path re-index runs cleanly instead of
 	// calling a nil func (which would panic and be recovered by the guard).
 	o.reindexFn = func(context.Context, string, string) {}
+	// Live reindexCtx: nodeTracker.finish's delayed re-check selects on it.
+	o.reindexCtx, o.reindexCancel = context.WithCancel(context.Background())
+	t.Cleanup(o.reindexCancel)
 	return o
 }
 

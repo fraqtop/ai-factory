@@ -111,6 +111,12 @@ var (
 	// telegramAPIBase is the Telegram Bot API root. A var so tests can point it
 	// at a mock server.
 	telegramAPIBase = "https://api.telegram.org"
+
+	// nodeFinishDelay is how long nodeTracker.finish waits before announcing
+	// that both nodes are free: auto-merge closes the issue, and Gitea's
+	// "closed" webhook re-queues dependent tasks asynchronously, so an immediate
+	// push would be stale. A var so tests can shorten it.
+	nodeFinishDelay = 3 * time.Second
 )
 
 // Label names and colours used across the pipeline.

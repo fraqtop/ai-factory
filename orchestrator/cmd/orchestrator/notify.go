@@ -301,7 +301,26 @@ func (n *nodeTracker) finish() {
 	if len(n.o.taskQueue) > 0 || n.o.activeWorkers.Load() > 1 {
 		return
 	}
-	n.o.notifyNodeSwitch(n.owner, n.repo, n.index, n.title, "", "этап агентов завершён", "")
+	// Auto-merge closes the issue, and Gitea's "closed" webhook re-queues
+	// dependent tasks asynchronously (unblockDependents on reindexWg) — that
+	// lands after this point, so an immediate push would announce "both nodes
+	// free" a moment before the factory picks up the next task. Re-check after
+	// a short pause and stay silent when work has arrived in the meantime.
+	n.o.reindexWg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("recovered panic in finish notification", "error", fmt.Errorf("panic: %v", rec))
+			}
+		}()
+		select {
+		case <-time.After(nodeFinishDelay):
+		case <-n.o.reindexCtx.Done():
+			return
+		}
+		if n.o.activeWorkers.Load() == 0 && len(n.o.taskQueue) == 0 && !n.o.draining.Load() {
+			n.o.notifyNodeSwitch(n.owner, n.repo, n.index, n.title, "", "этап агентов завершён", "")
+		}
+	})
 }
 
 // runIdleMonitor ticks every idleCheckInterval until ctx is done, checking the

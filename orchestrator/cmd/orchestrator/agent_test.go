@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -299,4 +300,55 @@ func TestRunOpencodeTimeout(t *testing.T) {
 			t.Fatalf("error = %v, want it to wrap context.Canceled", err)
 		}
 	})
+}
+
+// TestRunOpencodeKillsProcessGroup asserts cancellation kills the whole process
+// group, not just the opencode parent: a backgrounded child of the agent shares
+// the group (Setpgid) and must die with it — in production the --standalone
+// server and the agents' test runners / MCP children live in the same group.
+func TestRunOpencodeKillsProcessGroup(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	script := filepath.Join(dir, "spawner")
+	// Background a long-lived child, record its PID, then wait: shell and child
+	// share one process group, so the group SIGKILL from Cancel takes both down.
+	body := "#!/bin/sh\nsleep 300 &\necho $! > " + pidFile + "\nwait\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatalf("write spawner script: %v", err)
+	}
+	_, err := runOpencode(t.Context(), script, dir, "reviewer", "brief", 500*time.Millisecond)
+	if !errors.Is(err, errAgentTimeout) {
+		t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
+	}
+	data, rerr := os.ReadFile(pidFile)
+	if rerr != nil {
+		t.Fatalf("read child pid file: %v (child never started)", rerr)
+	}
+	pidStr := strings.TrimSpace(string(data))
+	pid, perr := strconv.Atoi(pidStr)
+	if perr != nil {
+		t.Fatalf("parse child pid %q: %v", pidStr, perr)
+	}
+	// The group kill is synchronous with Cancel; poll briefly for the child to
+	// disappear. A zombie (killed but unreaped) counts as dead too.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, serr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if serr != nil {
+			break // gone: killed
+		}
+		s := string(raw)
+		i := strings.LastIndex(s, ")")
+		if i < 0 {
+			break
+		}
+		if fields := strings.Fields(s[i+1:]); len(fields) > 0 && fields[0] != "Z" {
+			if time.Now().After(deadline) {
+				t.Fatalf("child pid %d still running (state %s): process group not killed", pid, fields[0])
+			}
+			time.Sleep(20 * time.Millisecond)
+			continue
+		}
+		break // zombie: killed
+	}
 }

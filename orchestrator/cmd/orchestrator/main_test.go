@@ -2238,6 +2238,7 @@ func TestNodeNotifySuppression(t *testing.T) {
 func TestNodeTrackerDedup(t *testing.T) {
 	o, mock := newIdleTestOrchestrator(t)
 	o.nodeNotifyEnabled.Store(true)
+	setNodeFinishDelay(t, 0)
 
 	nt := &nodeTracker{o: o, owner: "fraq", repo: "demo", index: 7, title: "Test issue"}
 	nt.moveTo(nodeRTX, "scout", nodeMac)
@@ -2304,6 +2305,7 @@ func TestNodeTrackerFallbackSwitch(t *testing.T) {
 func TestNodeTrackerFinishSuppressedWhenBusy(t *testing.T) {
 	o, mock := newIdleTestOrchestrator(t)
 	o.nodeNotifyEnabled.Store(true)
+	setNodeFinishDelay(t, 0)
 
 	newTracker := func() *nodeTracker {
 		return &nodeTracker{o: o, owner: "fraq", repo: "demo", index: 7, title: "Test issue"}
@@ -2352,6 +2354,36 @@ func TestNodeTrackerFinishSuppressedWhenBusy(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("messages = %q, want %q", got, want)
 	}
+}
+
+// setNodeFinishDelay shortens nodeTracker.finish's recheck delay for tests and
+// restores it afterwards; 0 makes the delayed check fire immediately.
+func setNodeFinishDelay(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := nodeFinishDelay
+	nodeFinishDelay = d
+	t.Cleanup(func() { nodeFinishDelay = old })
+}
+
+// TestNodeTrackerFinishSuppressedDuringDelayWindow asserts the auto-merge
+// window guard: a dependent task queued by unblockDependents while finish()
+// waits out nodeFinishDelay makes the factory busy again, so the "both nodes
+// free" push must stay silent.
+func TestNodeTrackerFinishSuppressedDuringDelayWindow(t *testing.T) {
+	o, mock := newIdleTestOrchestrator(t)
+	o.nodeNotifyEnabled.Store(true)
+	setNodeFinishDelay(t, 50*time.Millisecond)
+
+	nt := &nodeTracker{o: o, owner: "fraq", repo: "demo", index: 7, title: "Test issue"}
+	nt.moveTo(nodeRTX, "scout", nodeMac)
+	nt.finish()
+	// The dependent task lands in the window, before the delayed re-check.
+	o.taskQueue <- task{key: "dep"}
+	o.reindexWg.Wait()
+	if n := mock.count(); n != 1 {
+		t.Errorf("messages = %d, want 1 (finish push suppressed by the queued dependent)", n)
+	}
+	<-o.taskQueue
 }
 
 // TestRunAgentNodeSwitchCallback asserts runAgent invokes onNodeSwitch only

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -205,6 +206,17 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout tim
 	cmd := exec.CommandContext(ctx, bin, opencodeArgs(agent, brief)...)
 	cmd.Dir = dir
 	cmd.Env = opencodeEnv()
+	// Run in a private process group and kill the whole group on cancellation
+	// or timeout: --standalone spawns a private server, and agents spawn test
+	// runners / MCP children that would otherwise outlive the parent PID.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 3 * time.Second
 	var out, errOut bytes.Buffer
 	// Mirror the agent's output to stderr line by line so journalctl shows live
 	// progress; the buffers keep the clean text for verdict/report parsing.
