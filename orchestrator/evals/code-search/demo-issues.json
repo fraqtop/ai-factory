@@ -1,6 +1,6 @@
 {
-  "name": "store-issues",
-  "repo": "store",
+  "name": "demo-issues",
+  "repo": "demo",
   "tasks": [
     {
       "id": "issue-1-offset-tracker",

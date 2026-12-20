@@ -165,18 +165,18 @@ func TestClampLimit(t *testing.T) {
 }
 
 func TestSearchValidation(t *testing.T) {
-	if _, err := Search(t.Context(), nil, nil, "store", 8); err == nil {
+	if _, err := Search(t.Context(), nil, nil, "demo", 8); err == nil {
 		t.Error("Search() with nil pool returned nil error")
 	}
 	pool := new(pgxpool.Pool)
-	if _, err := Search(t.Context(), pool, nil, "store", 8); !errors.Is(err, ErrUnexpectedEmbeddingDim) {
+	if _, err := Search(t.Context(), pool, nil, "demo", 8); !errors.Is(err, ErrUnexpectedEmbeddingDim) {
 		t.Errorf("Search() with wrong embedding dimension error = %v, want %v", err, ErrUnexpectedEmbeddingDim)
 	}
 	embedding := make([]float32, EmbeddingDim)
-	if _, err := Search(t.Context(), pool, embedding, "store", 0); err == nil {
+	if _, err := Search(t.Context(), pool, embedding, "demo", 0); err == nil {
 		t.Error("Search() with limit 0 returned nil error")
 	}
-	if _, err := Search(t.Context(), pool, embedding, "store", MaxLimit+1); err == nil {
+	if _, err := Search(t.Context(), pool, embedding, "demo", MaxLimit+1); err == nil {
 		t.Error("Search() with limit above max returned nil error")
 	}
 }
@@ -187,7 +187,7 @@ func TestFormatResults(t *testing.T) {
 	}
 	got := FormatResults([]Result{
 		{
-			RepoName:   "store",
+			RepoName:   "demo",
 			FilePath:   "order-service/internal/consumer/consumer.go",
 			SymbolName: "OffsetTracker.seen",
 			Content:    "func (t *OffsetTracker) seen(offset int64) {}",
@@ -196,7 +196,7 @@ func TestFormatResults(t *testing.T) {
 	})
 	for _, want := range []string{
 		"Найдено 1 фрагмент(ов):",
-		"1. [store] order-service/internal/consumer/consumer.go :: OffsetTracker.seen  (similarity: 0.6571)",
+		"1. [demo] order-service/internal/consumer/consumer.go :: OffsetTracker.seen  (similarity: 0.6571)",
 		"func (t *OffsetTracker) seen(offset int64) {}",
 	} {
 		if !strings.Contains(got, want) {

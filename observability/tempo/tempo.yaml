@@ -1,4 +1,4 @@
-# Tempo: приём OTLP-трейсов из k3d-кластера `store` (Нода 2) и запросы из Grafana.
+# Tempo: приём OTLP-трейсов из внешних k3d-кластеров и запросы из Grafana.
 # Бюджет RAM — 256m (mem_limit в docker-compose.yml), поэтому конфиг минимальный:
 # metrics_generator отключён, чтобы не выходить за бюджет памяти Ноды 3.
 

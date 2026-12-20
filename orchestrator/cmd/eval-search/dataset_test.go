@@ -123,15 +123,15 @@ func TestDatasetValidate(t *testing.T) {
 }
 
 func TestGoldenDatasets(t *testing.T) {
-	for _, name := range []string{"store-issues.json", "store-titles.json"} {
+	for _, name := range []string{"demo-issues.json", "demo-titles.json"} {
 		t.Run(name, func(t *testing.T) {
 			filename := filepath.Join("..", "..", "evals", "code-search", name)
 			ds, err := LoadDataset(filename)
 			if err != nil {
 				t.Fatalf("LoadDataset(%s) error = %v", filename, err)
 			}
-			if ds.Repo != "store" {
-				t.Errorf("repo = %q, want store", ds.Repo)
+			if ds.Repo != "demo" {
+				t.Errorf("repo = %q, want demo", ds.Repo)
 			}
 			if len(ds.Tasks) == 0 {
 				t.Error("dataset has no tasks")
@@ -143,7 +143,7 @@ func TestGoldenDatasets(t *testing.T) {
 func validDataset() Dataset {
 	return Dataset{
 		Name: "test",
-		Repo: "store",
+		Repo: "demo",
 		Tasks: []Task{
 			{
 				ID:            "task-1",

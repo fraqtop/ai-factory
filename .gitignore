@@ -12,6 +12,10 @@ grafana-data/
 prom-data/
 runner-data/
 
+# === Дашборды Grafana: в гите только ai-factory.json, всё остальное — локальное ===
+observability/grafana/provisioning/dashboards/json/*
+!observability/grafana/provisioning/dashboards/json/ai-factory.json
+
 # === Рабочие копии репозиториев агентов ===
 workspaces/
 

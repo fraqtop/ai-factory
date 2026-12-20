@@ -106,7 +106,7 @@ def main():
             "Dependencies: --depends-on 12,15 (blocking issues)."
         ),
     )
-    parser.add_argument("--repo", required=True, help="repository name, e.g. store")
+    parser.add_argument("--repo", required=True, help="repository name, e.g. my-app")
     parser.add_argument("--title", required=True, help="issue title")
     parser.add_argument(
         "--body-file",

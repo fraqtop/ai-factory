@@ -65,7 +65,7 @@ services:
       - ./prom-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
-      # Приём метрик по HTTP POST /api/v1/write из k3d-кластера `store` (Нода 2).
+      # Приём метрик по HTTP POST /api/v1/write из внешних k3d-кластеров.
       - '--web.enable-remote-write-receiver'
       - '--storage.tsdb.retention.time=3d'
     deploy:

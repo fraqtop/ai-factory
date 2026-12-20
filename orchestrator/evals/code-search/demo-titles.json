@@ -1,6 +1,6 @@
 {
-  "name": "store-titles",
-  "repo": "store",
+  "name": "demo-titles",
+  "repo": "demo",
   "tasks": [
     {
       "id": "issue-1-title",

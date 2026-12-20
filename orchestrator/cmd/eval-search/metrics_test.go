@@ -88,7 +88,7 @@ func TestEvaluateTaskRejectsUnexpectedOnlyFiles(t *testing.T) {
 func TestEvaluateSummary(t *testing.T) {
 	ds := Dataset{
 		Name: "test",
-		Repo: "store",
+		Repo: "demo",
 		Tasks: []Task{
 			{ID: "hit", Query: "q1", ExpectedFiles: []string{"svc/a.go", "svc/b.go"}},
 			{ID: "miss", Query: "q2", ExpectedFiles: []string{"svc/c.go"}},

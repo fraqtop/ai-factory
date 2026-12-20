@@ -40,16 +40,16 @@ Harness использует тот же Go-пакет `internal/codesearch`, ч
 cd /home/fraq/projects/ai-factory/orchestrator
 
 # Основной датасет с англоязычными запросами по описаниям issues
-go run ./cmd/eval-search -dataset evals/code-search/store-issues.json
+go run ./cmd/eval-search -dataset evals/code-search/demo-issues.json
 
 # Датасет с сырыми русскими заголовками issues
-go run ./cmd/eval-search -dataset evals/code-search/store-titles.json
+go run ./cmd/eval-search -dataset evals/code-search/demo-titles.json
 
 # Подробный вывод: запрос и top-k результаты по каждой задаче
-go run ./cmd/eval-search -dataset evals/code-search/store-issues.json -verbose
+go run ./cmd/eval-search -dataset evals/code-search/demo-issues.json -verbose
 
 # Машиночитаемый отчёт
-go run ./cmd/eval-search -dataset evals/code-search/store-issues.json -format json > /tmp/search-eval.json
+go run ./cmd/eval-search -dataset evals/code-search/demo-issues.json -format json > /tmp/search-eval.json
 ```
 
 Собрать отдельный бинарник:
@@ -59,7 +59,7 @@ cd /home/fraq/projects/ai-factory/orchestrator
 go build -o ../bin/eval-search ./cmd/eval-search
 
 # пример запуска собранного бинарника из orchestrator/
-../bin/eval-search -dataset evals/code-search/store-issues.json
+../bin/eval-search -dataset evals/code-search/demo-issues.json
 ```
 
 Проверить один произвольный запрос можно, создав датасет из одной задачи (см.
@@ -136,19 +136,19 @@ Usage of eval-search:
 
 ### Текущие датасеты
 
-В `evals/code-search/` лежат два датасета для репозитория `store`:
+В `evals/code-search/` лежат два датасета для репозитория `demo`:
 
-- **`store-issues.json`** — 10 запросов на английском, сформулированных по
+- **`demo-issues.json`** — 10 запросов на английском, сформулированных по
   описаниям issues #1–#7, #19, #22, #26. Это имитация осмысленного запроса
   агента, который понимает задачу. Ожидаемые файлы — затронутые исправлением
   исходники (и связанные с ними файлы в multi-service задачах).
-- **`store-titles.json`** — 10 сырых заголовков тех же issues на русском, без
+- **`demo-titles.json`** — 10 сырых заголовков тех же issues на русском, без
   переформулировки и без контекста тела issue. Показывает, как поиск справляется
   с короткими «как есть» формулировками.
 
 Особенности golden set:
 
-- В `store-issues.json` для issue #26 включены только проиндексированные файлы
+- В `demo-issues.json` для issue #26 включены только проиндексированные файлы
   `*/internal/kafka/group.go`; изменения в `.gitea/workflows/ci.yml`,
   `infra/docker-compose.ci.yml` и `Dockerfile` индекс не содержит.
 - В датасетах перечислены только файлы, реально присутствующие в индексе на
@@ -161,8 +161,8 @@ Usage of eval-search:
 
 ```json
 {
-  "name": "store-issues",
-  "repo": "store",
+  "name": "demo-issues",
+  "repo": "demo",
   "tasks": [
     {
       "id": "issue-7-parse-cursor-id-validation",
@@ -242,8 +242,8 @@ harness, и на MCP.
 ### Заголовок
 
 ```text
-Code-search evaluation: store-issues
-repository: store | model: bge-m3 | limit: 8 | depth: 50
+Code-search evaluation: demo-issues
+repository: demo | model: bge-m3 | limit: 8 | depth: 50
 ```
 
 - `Code-search evaluation` — поле `name` датасета;
@@ -394,7 +394,7 @@ Summary:
 | Большая доля `docs` в `chunk_mix` | В индекс входят `PROBLEMS.md`, `STATE.md`, `README.md` и т. п.; они семантически близки к описанию проблемы и занимают верх. | Понять, нужна ли документация в поиске кода; для запросов по коду делать формулировки конкретнее или фильтровать/понижать `.md`. |
 | Большая доля `tests` в `chunk_mix` | Названия тестов и утверждений часто повторяют формулировку проблемы и имя символа. | Это не обязательно плохо: тесты могут быть полезны, но они могут вытеснять исходники из top-`limit`. |
 | `warn: not in index` | Ожидаемый файл не проиндексирован: устаревший индекс, неверный `repo`/путь или расширение не поддерживается индексером. | Переиндексировать репозиторий или убрать неиндексируемые файлы из `expected_files` (и зафиксировать это в описании датасета). |
-| `store-titles` хуже `store-issues` | Короткий заголовок без контекста хуже описывает задачу; документы и общие слова перетягивают выдачу. | Формулировать запрос агенту описательно: сущности, симптомы, имена символов, сервисы. |
+| `demo-titles` хуже `demo-issues` | Короткий заголовок без контекста хуже описывает задачу; документы и общие слова перетягивают выдачу. | Формулировать запрос агенту описательно: сущности, симптомы, имена символов, сервисы. |
 
 Практические ориентиры:
 
@@ -420,8 +420,8 @@ Summary:
 
 ```json
 {
-  "dataset": "store-issues",
-  "repo": "store",
+  "dataset": "demo-issues",
+  "repo": "demo",
   "model": "bge-m3",
   "limit": 8,
   "depth": 50,
@@ -534,31 +534,31 @@ Summary:
 
 ```sh
 ts=$(date +%Y%m%d-%H%M%S)
-go run ./cmd/eval-search -dataset evals/code-search/store-issues.json \
+go run ./cmd/eval-search -dataset evals/code-search/demo-issues.json \
   -format json > "/tmp/search-eval-${ts}.json"
 jq '.summary' "/tmp/search-eval-${ts}.json"
 ```
 
 ## Текущий baseline
 
-Снимок индекса `store`: 2026-12-17 02:12 MSK, 982 чанка, 112 файлов,
+Снимок индекса `demo`: 2026-12-17 02:12 MSK, 982 чанка, 112 файлов,
 модель `bge-m3`, `limit=8`, `depth=50`.
 
 | Датасет | hit@8 | recall@8 | precision@8 | MRR | avg distinct | recall@50 | source / tests / docs в top-8 |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `store-issues.json` | 8/10 (80.0%) | 0.733 | 0.222 | 0.423 | 6.7 | 1.000 | 58.8% / 27.5% / 13.8% |
-| `store-titles.json` | 6/10 (60.0%) | 0.600 | 0.228 | 0.275 | 5.1 | 0.900 | 51.2% / 11.2% / 37.5% |
+| `demo-issues.json` | 8/10 (80.0%) | 0.733 | 0.222 | 0.423 | 6.7 | 1.000 | 58.8% / 27.5% / 13.8% |
+| `demo-titles.json` | 6/10 (60.0%) | 0.600 | 0.228 | 0.275 | 5.1 | 0.900 | 51.2% / 11.2% / 37.5% |
 
 Наблюдения по этому снимку:
 
-- В `store-issues.json` промахи в top-8 — задачи #3 (миграции с таймаутом) и
+- В `demo-issues.json` промахи в top-8 — задачи #3 (миграции с таймаутом) и
   #5 (rebalance-колбэки); на глубине 50 все ожидаемые файлы находятся
   (`recall@50=1.0`), то есть проблема в ранжировании/окне top-8, а не в
   отсутствии файлов в индексе.
-- В `store-titles.json` дополнительно промахиваются #22 и #26; для #22 даже на
+- В `demo-titles.json` дополнительно промахиваются #22 и #26; для #22 даже на
   глубине 50 ожидаемый файл не найден (`recall@50=0.0`) — слишком общий
   заголовок «Падение ci на этапе e2e».
-- В `store-titles.json` документация занимает 37.5% top-8 против 13.8% в
+- В `demo-titles.json` документация занимает 37.5% top-8 против 13.8% в
   осмысленных запросах: `PROBLEMS.md`/`STATE.md` семантически близки к русским
   заголовкам issues.
 - Реальный запрос scout по issue #7
@@ -577,7 +577,7 @@ jq '.summary' "/tmp/search-eval-${ts}.json"
    - для открытой задачи — файлы, явно затронутые в описании/обсуждении, или
      подтверждённые чтением кода.
 2. Проверьте, что пути есть в индексе (`SELECT DISTINCT file_path FROM
-   code_chunks WHERE repo_name = 'store'`); неиндексируемые файлы можно
+   code_chunks WHERE repo_name = 'demo'`); неиндексируемые файлы можно
    оставить, но harness выведет для них `warn` и не будет учитывать их в recall.
    Для чистых метрик обычно лучше перечислить только проиндексированные файлы и
    указать это в описании задачи/датасета.
@@ -595,7 +595,7 @@ jq '.summary' "/tmp/search-eval-${ts}.json"
   запрос с симптомом, именами функций/классов/сервисов и контекстом, без списка
   файлов;
 - для проверки устойчивости к кратким запросам добавляйте сырые заголовки issues
-  (как в `store-titles.json`);
+  (как в `demo-titles.json`);
 - не подгоняйте запрос под конкретный файл: цель — измерить, находит ли поиск
   нужный код по постановке задачи.
 
@@ -629,7 +629,7 @@ jq '.summary' "/tmp/search-eval-${ts}.json"
 | `decode dataset ...` | Некорректный JSON (запятая, кавычки) или неверный тип поля. Проверьте JSON-валидатором. |
 | `validation: task "...": ...` | Нарушены правила датасета: пустой `id`/`query`, дубликат, абсолютный/неочищенный путь, пустой `expected_files`. Исправьте по тексту ошибки. |
 | `connect database` / `ping database` | PostgreSQL недоступен или неверный `-database-url`. Проверьте контейнер/порт и строку подключения. |
-| `repository "store" has no indexed files` | В `code_chunks` нет строк для этого `repo_name`: индекс не собран, другое имя репозитория или неверная БД. Переиндексируйте (`bin/indexer -repo store -dir ...`) или исправьте `repo` в датасете. |
+| `repository "demo" has no indexed files` | В `code_chunks` нет строк для этого `repo_name`: индекс не собран, другое имя репозитория или неверная БД. Переиндексируйте (`bin/indexer -repo demo -dir ...`) или исправьте `repo` в датасете. |
 | `task "...": none of the expected files are present in the repository index` | Ни один `expected_files` не найден в индексе: устаревший индекс, неверные пути или файлы не поддерживаются индексером. Сверьте `SELECT DISTINCT file_path ...` и обновите индекс/датасет. |
 | `embed query: ... ollama returned 404/500` или `dial tcp` | Ollama недоступен, неверный `-ollama-url` или модель `bge-m3` не установлена. Проверьте `curl http://127.0.0.1:11434/api/tags` и наличие `bge-m3:latest`. |
 | `unexpected embedding dimension: got ..., want 1024` | Endpoint вернул эмбеддинг другой модели/размерности; проверьте модель `bge-m3` и endpoint. |
@@ -660,8 +660,8 @@ orchestrator/
 └── evals/
     └── code-search/
         ├── README.md        # этот файл
-        ├── store-issues.json
-        └── store-titles.json
+        ├── demo-issues.json
+        └── demo-titles.json
 ```
 
 Тесты:

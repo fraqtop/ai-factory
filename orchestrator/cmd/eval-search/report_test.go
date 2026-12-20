@@ -10,7 +10,7 @@ import (
 func TestFormatText(t *testing.T) {
 	ev := Evaluation{
 		Dataset: "test",
-		Repo:    "store",
+		Repo:    "demo",
 		Model:   "bge-m3",
 		Limit:   8,
 		Depth:   50,
@@ -74,7 +74,7 @@ func TestFormatText(t *testing.T) {
 func TestWriteJSON(t *testing.T) {
 	ev := Evaluation{
 		Dataset: "test",
-		Repo:    "store",
+		Repo:    "demo",
 		Model:   "bge-m3",
 		Limit:   8,
 		Depth:   50,
