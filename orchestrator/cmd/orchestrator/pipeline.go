@@ -223,11 +223,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
 				nt.moveTo(nodeRTX, "scout", nodeMac)
 				scoutBrief := buildScoutBrief(index, title, body, repo, conventions)
-				start := time.Now()
+				finishStage := beginStage("scout")
 				scoutOut, scoutErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "скаут", func() (string, error) {
 					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief, nt.fallbackSwitch)
 				})
-				stageDuration.WithLabelValues("scout").Observe(time.Since(start).Seconds())
+				finishStage()
 				if scoutErr != nil {
 					if ctx.Err() != nil {
 						return outcomeNone, ctx.Err()
@@ -242,11 +242,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
 				nt.moveTo(nodeMac, "architect", nodeRTX)
 				brief := buildArchitectBrief(index, title, body, repo, scoutContext, conventions)
-				start = time.Now()
+				finishStage = beginStage("architect")
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
 					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, nt.fallbackSwitch)
 				})
-				stageDuration.WithLabelValues("architect").Observe(time.Since(start).Seconds())
+				finishStage()
 				if err != nil {
 					if ctx.Err() != nil {
 						return outcomeNone, ctx.Err()
@@ -278,11 +278,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Запускаю кодера (итерация %d, уровень: %s).", iteration, coderAgent))
 		nt.moveTo(nodeRTX, fmt.Sprintf("coder (%s, итер. %d)", coderAgent, iteration), nodeMac)
-		start := time.Now()
+		finishStage := beginStage("coder")
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
 			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief, nt.fallbackSwitch)
 		})
-		stageDuration.WithLabelValues("coder").Observe(time.Since(start).Seconds())
+		finishStage()
 		if err != nil {
 			if ctx.Err() != nil {
 				return outcomeNone, ctx.Err()
@@ -353,9 +353,9 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 		// 6. Wait for CI.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Кодер закончил (итерация %d). Запускаю CI.", iteration))
-		start = time.Now()
+		finishStage = beginStage("ci")
 		ciFeedback, outcome, cerr := pollCI(ctx, client, owner, repo, headSHA, o.cfg.CITimeout)
-		stageDuration.WithLabelValues("ci").Observe(time.Since(start).Seconds())
+		finishStage()
 		if cerr != nil {
 			slog.Warn("CI polling failed, skipping CI", "error", cerr)
 			ciRuns.WithLabelValues(repo, "skipped").Inc()
@@ -393,11 +393,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// until the reviewer's first heartbeat or verdict.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Запускаю ревьюера (итерация %d).", iteration))
 		nt.moveTo(nodeMac, fmt.Sprintf("reviewer (итер. %d)", iteration), nodeRTX)
-		start = time.Now()
+		finishStage = beginStage("reviewer")
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
 			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief, nt.fallbackSwitch)
 		})
-		stageDuration.WithLabelValues("reviewer").Observe(time.Since(start).Seconds())
+		finishStage()
 		if revErr != nil {
 			if ctx.Err() != nil {
 				return outcomeNone, ctx.Err()
@@ -744,9 +744,9 @@ func (o *orchestrator) indexWorkspaceIfNeeded(ctx context.Context, owner, repo, 
 		slog.Info("skipping indexing: origin/main unchanged since last index", "owner", owner, "repo", repo, "sha", mainSHA)
 		return
 	}
-	start := time.Now()
+	finishStage := beginStage("indexer")
 	err := runIndexer(ctx, o.cfg.IndexerBin, repo, ws)
-	stageDuration.WithLabelValues("indexer").Observe(time.Since(start).Seconds())
+	finishStage()
 	if err != nil {
 		slog.Warn("indexing failed, continuing", "error", err)
 		return

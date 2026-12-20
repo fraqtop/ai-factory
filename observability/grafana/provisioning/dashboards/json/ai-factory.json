@@ -18,7 +18,7 @@
     {
       "id": 1,
       "type": "bargauge",
-      "title": "Суммарное время работы по этапам за выбранный период",
+      "title": "Суммарное время этапов за период (включая текущие)",
       "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
       "fieldConfig": {
@@ -36,7 +36,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
-          "expr": "sum by (stage) (increase(ai_factory_stage_duration_seconds_sum[$__range]))",
+          "expr": "(sum by (stage) (increase(ai_factory_stage_duration_seconds_sum[$__range])) + (max by (stage) (ai_factory_stage_inflight_seconds) > 0)) or sum by (stage) (increase(ai_factory_stage_duration_seconds_sum[$__range])) or (max by (stage) (ai_factory_stage_inflight_seconds) > 0)",
           "refId": "A"
         }
       ]
@@ -69,7 +69,7 @@
     {
       "id": 3,
       "type": "bargauge",
-      "title": "Средняя длительность этапа за период",
+      "title": "Средняя длительность завершённого этапа за период",
       "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
       "fieldConfig": {
@@ -205,6 +205,33 @@
         {
           "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
           "expr": "ai_factory_active_tasks",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "bargauge",
+      "title": "Сейчас выполняется (сек) — незавершённые этапы",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "max by (stage) (ai_factory_stage_inflight_seconds) > 0",
+          "legendFormat": "{{stage}}",
           "refId": "A"
         }
       ]
