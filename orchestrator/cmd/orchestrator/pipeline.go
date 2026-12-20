@@ -769,6 +769,12 @@ const fastGateVetTimeout = 30 * time.Second
 // in each. It never modifies files; fixing them is the coder's job. It returns a
 // combined report and false when any module fails formatting or vetting, and
 // ("", true) when everything is clean or no go.mod exists at all.
+//
+// A gate tool that is not on PATH is an environment problem, not a code problem:
+// such a check is skipped with a warning instead of failing the gate. Failing it
+// would send the coder an error it cannot fix, burn review-loop iterations on a
+// retry that can never succeed, and end the task as ai-failed before the coder
+// escalation ladder is reached.
 func runFastGate(ctx context.Context, ws string) (string, bool) {
 	var modules []string
 	if err := filepath.WalkDir(ws, func(path string, d fs.DirEntry, err error) error {
@@ -805,6 +811,8 @@ func runFastGate(ctx context.Context, ws string) (string, bool) {
 		// gofmt -l is read-only: it only lists files whose formatting differs.
 		gofmtOut, gofmtErr := runGateCmd(ctx, mod, "gofmt", "-l", ".")
 		switch {
+		case gateToolMissing(gofmtErr):
+			slog.Warn("fast gate: gofmt not found, skipping formatting check", "module", rel)
 		case gofmtErr != nil:
 			problems = append(problems, fmt.Sprintf("модуль %s: gofmt не запустился: %v", rel, gofmtErr))
 		case strings.TrimSpace(gofmtOut) != "":
@@ -815,7 +823,10 @@ func runFastGate(ctx context.Context, ws string) (string, bool) {
 		vetCtx, cancel := context.WithTimeout(ctx, fastGateVetTimeout)
 		vetOut, vetErr := runGateCmd(vetCtx, mod, "go", "vet", "./...")
 		cancel()
-		if vetErr != nil {
+		switch {
+		case gateToolMissing(vetErr):
+			slog.Warn("fast gate: go not found, skipping vet", "module", rel)
+		case vetErr != nil:
 			msg := strings.TrimSpace(vetOut)
 			if msg == "" {
 				msg = vetErr.Error()
@@ -839,6 +850,14 @@ func runGateCmd(ctx context.Context, dir, name string, args ...string) (string, 
 	cmd.Stderr = &out
 	err := cmd.Run()
 	return strings.TrimSpace(out.String()), err
+}
+
+// gateToolMissing reports whether err means the gate tool itself could not be
+// started because its binary is absent from PATH, as opposed to the tool running
+// and rejecting the code. exec.CommandContext stores that failure on the command
+// and Run returns it wrapped in *exec.Error, so errors.Is reaches ErrNotFound.
+func gateToolMissing(err error) bool {
+	return errors.Is(err, exec.ErrNotFound)
 }
 
 // indentLines prefixes every line of s with two spaces for report formatting.

@@ -122,6 +122,22 @@ func TestRunFastGateVetFailure(t *testing.T) {
 	}
 }
 
+// TestRunFastGateMissingTools asserts a module whose gate toolchain is not on
+// PATH passes the gate instead of failing it: a missing gofmt/go is an
+// environment problem the coder cannot fix, and reporting it as feedback made
+// the pipeline burn review-loop iterations and fail the task as ai-failed
+// before reaching the coder-mid/coder-heavy escalation ladder.
+func TestRunFastGateMissingTools(t *testing.T) {
+	// Unformatted on purpose: if the gate ran gofmt it would have to report a
+	// formatting failure, so a pass proves the missing tool was skipped.
+	ws := writeFastGateModule(t, "main.go", "package main\n\nfunc main() {\n    println(\"bad\")\n}\n")
+	t.Setenv("PATH", t.TempDir())
+	report, passed := runFastGate(context.Background(), ws)
+	if !passed || report != "" {
+		t.Errorf("missing toolchain: got (%q, %v), want (\"\", true)", report, passed)
+	}
+}
+
 // ---- dependency gate tests ----
 
 // mergeCall records one POST /pulls/{index}/merge invocation as the SDK sends

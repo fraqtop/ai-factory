@@ -280,6 +280,11 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=${ROOT}
 EnvironmentFile=${ROOT}/orchestrator.env
+# The fast gate shells out to gofmt/go vet, so the Go toolchain must be on the
+# service's PATH explicitly: deploy.sh only exports it for this shell and for
+# login shells (/etc/profile.d/go.sh), which a systemd unit never sources, and
+# the PATH inherited from the user manager at boot (linger) lacks it.
+Environment="PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
 ExecStart=${ROOT}/bin/orchestrator
 Restart=always
 RestartSec=5
