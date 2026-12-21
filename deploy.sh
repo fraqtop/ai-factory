@@ -209,7 +209,9 @@ HUMAN_REVIEWER=${HUMAN_REVIEWER}
 INDEXER_BIN=${ROOT}/bin/indexer
 OPENCODE_BIN=${OPENCODE_BIN}
 # Роли OpenCode для пайплайна. Fallback запускается один раз, если основной
-# агент любой роли завершился с ошибкой (например, модель или сервер недоступны).
+# агент любой роли завершился с ошибкой (например, модель или сервер недоступны)
+# и у этапа остался бюджет AGENT_TIMEOUT_MINUTES; таймаут основной модели
+# fallback не запускает.
 SCOUT_AGENT=scout
 ARCHITECT_AGENT=architect
 REVIEWER_AGENT=reviewer

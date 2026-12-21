@@ -33,23 +33,30 @@ func selectCoderAgent(iteration int) string {
 	}
 }
 
-// runAgent runs a pipeline role, retrying once with the configured fallback
-// role when the primary run fails. A canceled or expired parent context is
-// never retried because it means a human paused the task or the task ran out
-// of time. If both attempts fail, the primary output is returned together with
-// both errors wrapped in errAgentsFailed: callers must treat that output as
-// unusable and fail the stage explicitly instead of parsing it.
-// runAgent runs the primary agent, retrying once with the fallback agent on
-// failure. When the run moves to an agent on a different node (e.g. architect
-// on Mac falling back to RTX), onNodeSwitch — when non-nil — is called with
-// the primary and fallback agent names at the moment of the switch, so the
-// caller can push a notification.
+// runAgent runs a pipeline role with a single stage deadline
+// (AGENT_TIMEOUT_MINUTES) shared by the primary attempt and the optional
+// fallback attempt. A non-timeout primary failure may be retried once with the
+// fallback role during the remaining budget; a primary timeout is never
+// retried because the stage budget is exhausted, so the caller fails the stage
+// promptly and the human can decompose the task. A canceled or expired parent
+// context is never retried either. If both attempts fail, the primary output is
+// returned together with both errors wrapped in errAgentsFailed: callers must
+// treat that output as unusable and fail the stage explicitly.
+// When the run moves to an agent on a different node (e.g. architect on Mac
+// falling back to RTX), onNodeSwitch — when non-nil — is called with the primary
+// and fallback agent names at the moment of the switch, so the caller can push a
+// notification.
 func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string, onNodeSwitch func(primary, fallbackAgent string)) (string, error) {
+	deadline := time.Now().Add(o.cfg.AgentTimeout)
 	return runAgentWithFallback(ctx, primary, fallback, func(agent string) (string, error) {
 		if agent != primary && onNodeSwitch != nil && nodeForRole(primary) != nodeForRole(agent) {
 			onNodeSwitch(primary, agent)
 		}
-		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, o.cfg.AgentTimeout)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return "", fmt.Errorf("opencode %s: %w: stage deadline exceeded", agent, errAgentTimeout)
+		}
+		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, remaining)
 	})
 }
 
@@ -57,20 +64,24 @@ func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, bri
 // timeout apart from any other failure and detect that every configured attempt
 // (primary and fallback) was exhausted.
 var (
-	// errAgentTimeout marks a single agent run killed by its own time budget
-	// (AGENT_TIMEOUT_MINUTES), as opposed to cancellation or another failure.
+	// errAgentTimeout marks an agent attempt killed by the shared stage time
+	// budget (AGENT_TIMEOUT_MINUTES), as opposed to cancellation or another
+	// failure.
 	errAgentTimeout = errors.New("agent timeout")
 	// errAgentsFailed marks that every configured attempt for a stage failed, so
 	// the returned output is partial and must not be used as a stage result.
 	errAgentsFailed = errors.New("all agent attempts failed")
-	// errAgentsTimedOut marks that every attempt failed and each one hit the time
-	// budget — the case where both models ran out of time.
-	errAgentsTimedOut = errors.New("all agent attempts timed out")
 )
 
 func runAgentWithFallback(ctx context.Context, primary, fallback string, run func(agent string) (string, error)) (string, error) {
 	out, err := run(primary)
 	if err == nil || fallback == "" || fallback == primary || ctx.Err() != nil {
+		return out, err
+	}
+	// A timed-out primary has exhausted the stage budget: fail the stage
+	// instead of starting a fallback attempt.
+	if errors.Is(err, errAgentTimeout) {
+		slog.Warn("primary agent timed out, skipping fallback", "agent", primary, "fallback", fallback, "error", err)
 		return out, err
 	}
 	slog.Warn("agent failed, trying fallback", "agent", primary, "fallback", fallback, "error", err)
@@ -80,9 +91,6 @@ func runAgentWithFallback(ctx context.Context, primary, fallback string, run fun
 			fmt.Errorf("agent %s: %w", primary, err),
 			fmt.Errorf("fallback agent %s: %w", fallback, fallbackErr),
 		)
-		if errors.Is(err, errAgentTimeout) && errors.Is(fallbackErr, errAgentTimeout) {
-			joined = errors.Join(joined, errAgentsTimedOut)
-		}
 		return out, joined
 	}
 	slog.Info("fallback agent succeeded", "agent", primary, "fallback", fallback)
@@ -96,8 +104,6 @@ func runAgentWithFallback(ctx context.Context, primary, fallback string, run fun
 func (o *orchestrator) agentStageFailure(stage string, err error) string {
 	timeoutMin := int(o.cfg.AgentTimeout.Minutes())
 	switch {
-	case errors.Is(err, errAgentsTimedOut):
-		return fmt.Sprintf("этап «%s»: основная модель и fallback упёрлись в таймаут (%d мин, AGENT_TIMEOUT_MINUTES). Результат не получен, частичный вывод отброшен. Увеличьте AGENT_TIMEOUT_MINUTES или разбейте задачу на части.", stage, timeoutMin)
 	case errors.Is(err, errAgentTimeout):
 		return fmt.Sprintf("этап «%s»: агент упёрся в таймаут (%d мин, AGENT_TIMEOUT_MINUTES). Результат не получен, частичный вывод отброшен. Увеличьте AGENT_TIMEOUT_MINUTES или разбейте задачу на части.", stage, timeoutMin)
 	default:

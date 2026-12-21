@@ -204,31 +204,43 @@ func TestLoadConfigAgentTimeout(t *testing.T) {
 }
 func TestRunAgentWithFallbackTimeouts(t *testing.T) {
 	timeoutErr := func() error { return fmt.Errorf("opencode reviewer: %w: signal: killed", errAgentTimeout) }
-	t.Run("both attempts time out", func(t *testing.T) {
-		_, err := runAgentWithFallback(t.Context(), "reviewer", "reviewer-fallback", func(string) (string, error) {
+	t.Run("primary timeout does not try fallback", func(t *testing.T) {
+		var calls []string
+		out, err := runAgentWithFallback(t.Context(), "reviewer", "reviewer-fallback", func(agent string) (string, error) {
+			calls = append(calls, agent)
+			return "partial output", timeoutErr()
+		})
+		if !errors.Is(err, errAgentTimeout) {
+			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
+		}
+		if out != "partial output" {
+			t.Fatalf("output = %q, want the primary output", out)
+		}
+		if !slices.Equal(calls, []string{"reviewer"}) {
+			t.Fatalf("calls = %v, want only the primary attempt", calls)
+		}
+	})
+	t.Run("fallback timeout reports a timeout", func(t *testing.T) {
+		primaryErr := errors.New("connection refused")
+		var calls []string
+		out, err := runAgentWithFallback(t.Context(), "reviewer", "reviewer-fallback", func(agent string) (string, error) {
+			calls = append(calls, agent)
+			if agent == "reviewer" {
+				return "partial primary output", primaryErr
+			}
 			return "", timeoutErr()
 		})
 		if !errors.Is(err, errAgentsFailed) {
 			t.Fatalf("error = %v, want it to wrap errAgentsFailed", err)
 		}
-		if !errors.Is(err, errAgentsTimedOut) {
-			t.Fatalf("error = %v, want it to wrap errAgentsTimedOut", err)
+		if !errors.Is(err, errAgentTimeout) {
+			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
 		}
-	})
-	t.Run("mixed failure is not a double timeout", func(t *testing.T) {
-		calls := 0
-		_, err := runAgentWithFallback(t.Context(), "reviewer", "reviewer-fallback", func(string) (string, error) {
-			calls++
-			if calls == 1 {
-				return "", timeoutErr()
-			}
-			return "", errors.New("connection refused")
-		})
-		if !errors.Is(err, errAgentsFailed) {
-			t.Fatalf("error = %v, want it to wrap errAgentsFailed", err)
+		if out != "partial primary output" {
+			t.Fatalf("output = %q, want the primary output", out)
 		}
-		if errors.Is(err, errAgentsTimedOut) {
-			t.Fatalf("error = %v, must not wrap errAgentsTimedOut for a mixed failure", err)
+		if !slices.Equal(calls, []string{"reviewer", "reviewer-fallback"}) {
+			t.Fatalf("calls = %v, want primary then fallback", calls)
 		}
 	})
 }
@@ -240,12 +252,7 @@ func TestAgentStageFailure(t *testing.T) {
 		contains []string
 	}{
 		{
-			name:     "double timeout names both models and the knob",
-			err:      errors.Join(errAgentsFailed, errAgentsTimedOut),
-			contains: []string{"ревьюер", "основная модель и fallback", "30 мин", "AGENT_TIMEOUT_MINUTES"},
-		},
-		{
-			name:     "single timeout names the knob",
+			name:     "timeout names the knob",
 			err:      fmt.Errorf("opencode reviewer: %w: signal: killed", errAgentTimeout),
 			contains: []string{"ревьюер", "агент упёрся в таймаут", "30 мин", "AGENT_TIMEOUT_MINUTES"},
 		},
@@ -266,6 +273,87 @@ func TestAgentStageFailure(t *testing.T) {
 		})
 	}
 }
+func TestRunAgentSharedStageDeadline(t *testing.T) {
+	t.Run("primary timeout skips fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "agents.log")
+		t.Setenv("FAKE_AGENT_LOG", logPath)
+		fakeBin := filepath.Join(dir, "opencode-fake")
+		script := `#!/bin/sh
+prev=""
+agent=""
+for a in "$@"; do
+  if [ "$prev" = "--agent" ]; then agent="$a"; fi
+  prev="$a"
+done
+echo "$agent" >> "$FAKE_AGENT_LOG"
+case "$agent" in
+  coder) sleep 300 >/dev/null 2>&1 ;;
+  fallback) echo fallback-ok ;;
+esac
+`
+		if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake opencode script: %v", err)
+		}
+
+		o := &orchestrator{cfg: config{OpenCodeBin: fakeBin, AgentTimeout: 100 * time.Millisecond}}
+		out, err := o.runAgent(t.Context(), dir, defaultCoderAgent, defaultFallbackAgent, "brief", nil)
+		if !errors.Is(err, errAgentTimeout) {
+			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
+		}
+		if out == "fallback-ok" {
+			t.Fatalf("output = %q, fallback must not run after a primary timeout", out)
+		}
+		raw, rerr := os.ReadFile(logPath)
+		if rerr != nil {
+			t.Fatalf("read agent log: %v", rerr)
+		}
+		if got := strings.TrimSpace(string(raw)); got != defaultCoderAgent {
+			t.Fatalf("agents called = %q, want only %q", got, defaultCoderAgent)
+		}
+	})
+
+	t.Run("fallback shares the remaining deadline", func(t *testing.T) {
+		dir := t.TempDir()
+		logPath := filepath.Join(dir, "agents.log")
+		t.Setenv("FAKE_AGENT_LOG", logPath)
+		fakeBin := filepath.Join(dir, "opencode-fake")
+		script := `#!/bin/sh
+prev=""
+agent=""
+for a in "$@"; do
+  if [ "$prev" = "--agent" ]; then agent="$a"; fi
+  prev="$a"
+done
+echo "$agent" >> "$FAKE_AGENT_LOG"
+case "$agent" in
+  architect) sleep 0.25; exit 1 ;;
+  fallback) sleep 0.35; echo fallback-ok ;;
+esac
+`
+		if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake opencode script: %v", err)
+		}
+
+		o := &orchestrator{cfg: config{OpenCodeBin: fakeBin, AgentTimeout: 500 * time.Millisecond}}
+		out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "brief", nil)
+		if !errors.Is(err, errAgentTimeout) {
+			t.Fatalf("error = %v, want fallback to hit the shared deadline", err)
+		}
+		if out == "fallback-ok" {
+			t.Fatalf("output = %q, fallback must not succeed past the shared deadline", out)
+		}
+		raw, rerr := os.ReadFile(logPath)
+		if rerr != nil {
+			t.Fatalf("read agent log: %v", rerr)
+		}
+		want := defaultArchitectAgent + "\n" + defaultFallbackAgent
+		if got := strings.TrimSpace(string(raw)); got != want {
+			t.Fatalf("agents called = %q, want primary then fallback", got)
+		}
+	})
+}
+
 func TestRunOpencodeTimeout(t *testing.T) {
 	dir := t.TempDir()
 	slowAgent := filepath.Join(dir, "slow-agent")

@@ -71,9 +71,11 @@ const (
 
 	webhookMaxBytes = 10 << 20 // 10 MiB
 
-	// defaultAgentTimeoutMinutes is the budget for a single agent run (scout,
-	// architect, coder, reviewer). AGENT_TIMEOUT_MINUTES overrides it; a run that
-	// exceeds its budget is killed and labeled errAgentTimeout.
+	// defaultAgentTimeoutMinutes is the shared budget for one agent stage
+	// (scout, architect, coder, reviewer), covering the primary attempt and any
+	// fallback attempt within the same deadline. AGENT_TIMEOUT_MINUTES
+	// overrides it; a stage that exceeds its budget is killed and labeled
+	// errAgentTimeout.
 	defaultAgentTimeoutMinutes = 30
 
 	heartbeatInterval      = 5 * time.Minute
