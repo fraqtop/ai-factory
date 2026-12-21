@@ -227,6 +227,27 @@ func TestBuildArchitectBriefBudget(t *testing.T) {
 	}
 }
 
+// TestBuildArchitectBriefExplorationBudget guards against the issue #2 failure:
+// the architect burned ~30 minutes and 51 tool calls circling an out-of-scope
+// question. The brief must cap exploration and forbid empirical verification of
+// external tools, turning unknowns into stated assumptions instead.
+func TestBuildArchitectBriefExplorationBudget(t *testing.T) {
+	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context", "")
+	for _, want := range []string{
+		"Exploration budget:",
+		"at most 20 tool calls",
+		"prefer the scout brief and code-search",
+		"never empirically verify behavior of external tools",
+		"no fake servers, request capture, or experiments against them",
+		"explicit assumption and risk in the design",
+		"write the design with a stated assumption rather than continuing to explore",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("architect brief must mention %q", want)
+		}
+	}
+}
+
 func TestBuildScoutBrief(t *testing.T) {
 	brief := buildScoutBrief(3, "Add feature", "issue body", "demo", "")
 	for _, want := range []string{

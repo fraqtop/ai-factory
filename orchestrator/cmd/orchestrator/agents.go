@@ -391,6 +391,11 @@ Response budget:
 
 Response structure: a short solution description, files and functions to change, a numbered plan, risks, and verification criteria.
 
+Exploration budget:
+- gather context with at most 20 tool calls; prefer the scout brief and code-search over broad shell exploration;
+- never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous (e.g. config merge-vs-replace semantics), state it as an explicit assumption and risk in the design instead;
+- if a question cannot be answered from the repository within the budget, write the design with a stated assumption rather than continuing to explore.
+
 ⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)
