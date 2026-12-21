@@ -705,3 +705,34 @@ func TestPRLabelUpdatedClosedIgnored(t *testing.T) {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 }
+
+// TestWebhookRepositoryEventSyncsLabels asserts a signed "repository" webhook
+// (created/migrated repo) syncs the pipeline labels for that repo once, and that
+// a repeat webhook hits the per-repo cache and issues no further label requests.
+func TestWebhookRepositoryEventSyncsLabels(t *testing.T) {
+	repos := func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `[]`) }
+	srv, snapshot := newLabelSyncGitea(t, repos)
+
+	o := newDepTestOrchestrator(t, srv.URL)
+	body := `{"action":"created","repository":{"name":"new-repo","owner":{"login":"fraq"}}}`
+	rec := postWebhook(o, "repository", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("repository webhook: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	o.reindexWg.Wait()
+
+	got := snapshot()
+	if len(got["fraq/new-repo"]) != len(pipelineLabels) {
+		t.Fatalf("repository webhook: created %d labels, want %d (%v)", len(got["fraq/new-repo"]), len(pipelineLabels), got["fraq/new-repo"])
+	}
+
+	rec = postWebhook(o, "repository", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("repeat repository webhook: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	o.reindexWg.Wait()
+
+	if after := snapshot(); len(after["fraq/new-repo"]) != len(got["fraq/new-repo"]) {
+		t.Errorf("repeat repository webhook re-synced: %d creations, want %d", len(after["fraq/new-repo"]), len(got["fraq/new-repo"]))
+	}
+}

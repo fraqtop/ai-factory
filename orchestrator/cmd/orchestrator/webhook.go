@@ -190,9 +190,10 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Accept both the "issues" (labeled) event that drives the pipeline and the
-	// "pull_request" event used to clean up after an ai task branch is closed.
-	// Both are HMAC-verified above; anything else is ignored.
+	// Accept the "issues" (labeled) event that drives the pipeline, the
+	// "pull_request" event used to clean up after an ai task branch is closed,
+	// and the "repository" event that syncs labels for a newly created repo.
+	// All are HMAC-verified above; anything else is ignored.
 	event := r.Header.Get("X-Gitea-Event")
 	if event == "pull_request" {
 		o.handlePullRequest(w, body)
@@ -200,6 +201,10 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	if event == "push" {
 		o.handlePush(w, body)
+		return
+	}
+	if event == "repository" {
+		o.handleRepository(w, body)
 		return
 	}
 	if event != "issues" {
@@ -565,6 +570,47 @@ func (o *orchestrator) notifyDropped(owner, repo string, index int64) {
 		return
 	}
 	commentIssue(client, owner, repo, index, "⏹️ Оркестратор остановлен до начала задачи; задача снята с очереди. Снимите и заново поставьте лейбл ai-ready, ai-simple, ai-auto или ai-simple-auto для перезапуска.")
+}
+
+// ---- repository sync ----
+
+// repositoryPayload is the subset of the Gitea "repository" event we care about:
+// a newly created or migrated repository. The owner may arrive as "login",
+// "username" or "name", so all three are captured.
+type repositoryPayload struct {
+	Action     string `json:"action"`
+	Repository struct {
+		Name  string `json:"name"`
+		Owner struct {
+			Login    string `json:"login"`
+			Username string `json:"username"`
+			Name     string `json:"name"`
+		} `json:"owner"`
+	} `json:"repository"`
+}
+
+// handleRepository handles Gitea "repository" webhooks (created/migrated repo):
+// it syncs the pipeline labels for that repo once, so by the time the first issue
+// arrives every label is already visible in Gitea. The sync runs in a background
+// goroutine tracked by reindexWg; the webhook itself never waits on Gitea API calls.
+func (o *orchestrator) handleRepository(w http.ResponseWriter, body []byte) {
+	var payload repositoryPayload
+	if err := json.UnmarshalRead(bytes.NewReader(body), &payload); err != nil {
+		slog.Warn("decode repository payload", "error", err)
+		http.Error(w, "bad payload", http.StatusBadRequest)
+		return
+	}
+
+	owner := resolveOwner(payload.Repository.Owner.Login, payload.Repository.Owner.Username, payload.Repository.Owner.Name)
+	repo := payload.Repository.Name
+	if owner == "" || repo == "" {
+		slog.Warn("repository webhook missing repository/owner", "owner", owner, "repo", repo)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	o.ensureRepoLabelsOnce(owner, repo)
+	w.WriteHeader(http.StatusOK)
 }
 
 // ---- pull_request cleanup ----
