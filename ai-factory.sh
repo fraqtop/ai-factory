@@ -10,6 +10,8 @@
 #   aires-all   — aires-orc + aires-mcp + aires-ind
 #   ai-notify-on / ai-notify-off / ai-notify-status — toggle and inspect the
 #                 Mac/RTX node-switch Telegram notifications via the orchestrator
+#   aistatus    — print the factory status: running task(s) with stage/node,
+#                 queue depth, draining state (idle when nothing is running)
 
 AI_FACTORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -66,4 +68,36 @@ ai-notify-off() {
 ai-notify-status() {
 	curl -fsS http://127.0.0.1:8090/notify/nodes
 	echo
+}
+
+aistatus() {
+	local json
+	if ! json=$(curl -fsS http://127.0.0.1:8090/status 2>/dev/null); then
+		echo "aistatus: orchestrator not reachable at 127.0.0.1:8090" >&2
+		return 1
+	fi
+	printf '%s' "$json" | python3 -c '
+import json, sys
+from datetime import datetime
+
+d = json.load(sys.stdin)
+running = d.get("running", [])
+queued = d.get("queued", 0)
+
+if d.get("draining"):
+    print("Factory is draining (shutting down; in-flight tasks are awaited).")
+if not running:
+    print("Factory is idle." if not queued else "Factory is idle; %d task(s) queued." % queued)
+else:
+    print("Factory is busy: %d task(s) running, %d queued." % (len(running), queued))
+    for t in running:
+        started = "?"
+        try:
+            started = datetime.fromisoformat(t["started"].replace("Z", "+00:00")).astimezone().strftime("%H:%M:%S")
+        except Exception:
+            pass
+        node = t.get("node") or "local"
+        print("  %s/%s#%d  %s" % (t["owner"], t["repo"], t["index"], t["title"]))
+        print("    stage: %s | node: %s | started: %s" % (t["stage"], node, started))
+'
 }

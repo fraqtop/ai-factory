@@ -28,6 +28,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	skipArchitect, autoMerge := t.skipArchitect, t.autoMerge
 	isRevision, prIndex := t.isRevision, t.prIndex
 
+	// Status tracking for GET /status (aistatus): register the task while the
+	// pipeline runs and clear it on any exit path (success, failure, pause).
+	o.setRunning(t, "preparing workspace", "")
+	defer o.clearRunning(t.key)
+
 	outcomeRecorded := false
 	defer func() {
 		// A cancelled context means a human paused the task via ai-paused: it is
@@ -165,6 +170,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 			prIndex = found
 		}
+		o.setRunningStage(t.key, "collecting human feedback", "")
 		humanFeedback, n := o.collectHumanFeedback(client, owner, repo, index, prIndex)
 		if strings.TrimSpace(humanFeedback) != "" {
 			feedback = "[human-review]\n" + humanFeedback + "\n"
@@ -191,6 +197,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 	// 3. Re-index the repository — skipped when origin/main is unchanged since
 	// the last successful index (see indexWorkspaceIfNeeded).
+	o.setRunningStage(t.key, "indexing repository", "")
 	o.indexWorkspaceIfNeeded(ctx, owner, repo, ws)
 
 	// Capture the tree the task branch starts from (origin/main as of
@@ -209,6 +216,13 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	nt := &nodeTracker{o: o, owner: owner, repo: repo, index: index, title: title}
 	defer nt.finish()
 
+	// Combined node-switch callback: keep the Telegram tracker and the status
+	// endpoint in sync when a stage falls back to the other node's agent.
+	onNodeSwitch := func(primary, fallbackAgent string) {
+		nt.fallbackSwitch(primary, fallbackAgent)
+		o.setRunningNode(t.key, nodeForRole(fallbackAgent))
+	}
+
 	for iteration := 1; iteration <= o.cfg.MaxReviewLoops; iteration++ {
 		if iteration == 1 {
 			if skipArchitect {
@@ -222,10 +236,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			} else {
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
 				nt.moveTo(nodeRTX, "scout", nodeMac)
+				o.setRunningStage(t.key, "scout", nodeRTX)
 				scoutBrief := buildScoutBrief(index, title, body, repo, conventions)
 				finishStage := beginStage("scout")
 				scoutOut, scoutErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "скаут", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief, nt.fallbackSwitch)
+					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief, onNodeSwitch)
 				})
 				finishStage()
 				if scoutErr != nil {
@@ -241,10 +256,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
 				nt.moveTo(nodeMac, "architect", nodeRTX)
+				o.setRunningStage(t.key, "architect", nodeMac)
 				brief := buildArchitectBrief(index, title, body, repo, scoutContext, conventions)
 				finishStage = beginStage("architect")
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, nt.fallbackSwitch)
+					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, onNodeSwitch)
 				})
 				finishStage()
 				if err != nil {
@@ -278,9 +294,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Запускаю кодера (итерация %d, уровень: %s).", iteration, coderAgent))
 		nt.moveTo(nodeRTX, fmt.Sprintf("coder (%s, итер. %d)", coderAgent, iteration), nodeMac)
+		o.setRunningStage(t.key, fmt.Sprintf("coder (iteration %d, %s)", iteration, coderAgent), nodeRTX)
 		finishStage := beginStage("coder")
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
-			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief, nt.fallbackSwitch)
+			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief, onNodeSwitch)
 		})
 		finishStage()
 		if err != nil {
@@ -334,6 +351,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// Read-only fast gate before push: never spend Docker CI on code that does
 		// not even format or vet cleanly. The orchestrator only checks files here;
 		// fixing them is the coder's job on the next iteration.
+		o.setRunningStage(t.key, "fast gate", "")
 		gateFeedback, passed := runFastGate(ctx, ws)
 		if !passed {
 			slog.Warn("fast gate failed, skipping push and CI", "iteration", iteration)
@@ -353,6 +371,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 		// 6. Wait for CI.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Кодер закончил (итерация %d). Запускаю CI.", iteration))
+		o.setRunningStage(t.key, "waiting for CI", "")
 		finishStage = beginStage("ci")
 		ciFeedback, outcome, cerr := pollCI(ctx, client, owner, repo, headSHA, o.cfg.CITimeout)
 		finishStage()
@@ -393,9 +412,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// until the reviewer's first heartbeat or verdict.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Запускаю ревьюера (итерация %d).", iteration))
 		nt.moveTo(nodeMac, fmt.Sprintf("reviewer (итер. %d)", iteration), nodeRTX)
+		o.setRunningStage(t.key, fmt.Sprintf("reviewer (iteration %d)", iteration), nodeMac)
 		finishStage = beginStage("reviewer")
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
-			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief, nt.fallbackSwitch)
+			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief, onNodeSwitch)
 		})
 		finishStage()
 		if revErr != nil {
@@ -418,6 +438,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			// re-check the head SHA before creating the PR. outcome == "none" means
 			// no CI is configured for this repo — nothing to confirm, proceed as before.
 			if outcome != "none" {
+				o.setRunningStage(t.key, "CI gate", "")
 				gateOutcome, gateFeedback := checkCIGate(ctx, client, owner, repo, headSHA, ciGateTimeout)
 				if ctx.Err() != nil {
 					// Human paused during the gate wait (ai-paused cancels the task
@@ -563,6 +584,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				}
 			}
 
+			o.setRunningStage(t.key, "finalizing", "")
 			merged, ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex)
 			if ferr != nil {
 				return outcomeNone, ferr

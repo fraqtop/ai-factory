@@ -8,7 +8,7 @@
 #   * Go-тулчейн (>= версия из orchestrator/go.mod) и сборку бинарников в bin/
 #   * opencode (~/.opencode/bin/opencode)
 #   * docker-compose стек: PostgreSQL(pgvector), Gitea, act_runner, Prometheus, Grafana
-#   * конфиги .env и orchestrator.env (секреты генерируются)
+#   * конфиги .env и orchestrator.env (секреты генерируются, OPENCODE_DB — отдельная БД сессий)
 #   * systemd user-юнит ai-orchestrator.service (+ linger, автозапуск)
 #   * минимальный ~/.config/opencode/opencode.json с MCP-сервером code-search
 #
@@ -32,6 +32,9 @@ HOST_IP="${HOST_IP:-}"                        # IP хоста для Gitea/runne
 HUMAN_REVIEWER="${HUMAN_REVIEWER:-$USER}"     # логин человека-ревьюера в Gitea
 GF_SECURITY_ADMIN_PASSWORD="${GF_SECURITY_ADMIN_PASSWORD:-}"   # иначе генерируется
 GITEA_WEBHOOK_SECRET="${GITEA_WEBHOOK_SECRET:-}"               # иначе генерируется
+# Отдельная SQLite-база сессий opencode для оркестратора: не делится с интерактивным
+# ~/.local/share/opencode/opencode.db (см. README, раздел «База сессий opencode»).
+OPENCODE_DB_PATH="${OPENCODE_DB_PATH:-$HOME/.local/share/ai-factory/opencode.db}"
 
 # Фиксированный пароль БД: дефолты indexer/mcp-search зашиты в коде
 # (postgres://factory:factory_secret_password@localhost:5432/factory_db),
@@ -193,8 +196,22 @@ echo "Готово."
 
 # --- 9. orchestrator.env ------------------------------------------------------------------
 log "orchestrator.env"
+mkdir -p "$(dirname "$OPENCODE_DB_PATH")"
 if [ -f "$ROOT/orchestrator.env" ]; then
-  echo "orchestrator.env уже существует — не трогаю (проверьте GITEA_URL и заполните GITEA_TOKEN, README шаг 3)."
+  echo "orchestrator.env уже существует — не перезаписываю (проверьте GITEA_URL и заполните GITEA_TOKEN, README шаг 3)."
+  if grep -qE '^OPENCODE_DB=.+' "$ROOT/orchestrator.env"; then
+    echo "OPENCODE_DB уже задан — не трогаю."
+  else
+    {
+      echo ""
+      echo "# Отдельная SQLite-база сессий opencode для headless-агентов оркестратора:"
+      echo "# не делится с интерактивным ~/.local/share/opencode/opencode.db, поэтому"
+      echo "# фоновый opencode serve --service не подхватывает и не продолжает сессии,"
+      echo "# прерванные паузой пайплайна (см. README, раздел «База сессий opencode»)."
+      echo "OPENCODE_DB=${OPENCODE_DB_PATH}"
+    } >> "$ROOT/orchestrator.env"
+    echo "Дописан OPENCODE_DB=${OPENCODE_DB_PATH}."
+  fi
 else
   WHSEC="$GITEA_WEBHOOK_SECRET"; [ -n "$WHSEC" ] || WHSEC="$(rand_hex)"
   cat > "$ROOT/orchestrator.env" <<EOF
@@ -208,6 +225,10 @@ GITEA_WEBHOOK_SECRET=${WHSEC}
 HUMAN_REVIEWER=${HUMAN_REVIEWER}
 INDEXER_BIN=${ROOT}/bin/indexer
 OPENCODE_BIN=${OPENCODE_BIN}
+# Отдельная SQLite-база сессий opencode для headless-агентов фабрики: не делится с
+# интерактивным ~/.local/share/opencode/opencode.db, чтобы фоновый сервис opencode
+# не подхватывал и не продолжал сессии, прерванные паузой пайплайна.
+OPENCODE_DB=${OPENCODE_DB_PATH}
 # Роли OpenCode для пайплайна. Fallback запускается один раз, если основной
 # агент любой роли завершился с ошибкой (например, модель или сервер недоступны)
 # и у этапа остался бюджет AGENT_TIMEOUT_MINUTES; таймаут основной модели

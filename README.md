@@ -42,6 +42,7 @@ cd ai-factory
 | `HUMAN_REVIEWER` | `$USER` | логин человека-ревьюера в Gitea |
 | `GF_SECURITY_ADMIN_PASSWORD` | генерируется | пароль Grafana |
 | `GITEA_WEBHOOK_SECRET` | генерируется | secret webhook-подписи HMAC |
+| `OPENCODE_DB_PATH` | `$HOME/.local/share/ai-factory/opencode.db` | путь к отдельной SQLite-базе сессий opencode для оркестратора |
 
 ## Что делает deploy.sh
 
@@ -53,7 +54,7 @@ cd ai-factory
 6. Сборка бинарников `orchestrator`, `indexer`, `mcp-search`, `eval-search` → `bin/`.
 7. `.env` из шаблона: пароль Postgres фиксированный (см. «Замечания»), пароль Grafana — случайный.
 8. Подстановка IP хоста в `docker-compose.yml` (runner) и `prometheus.yml`.
-9. `orchestrator.env`: пути, URL, сгенерированный webhook-secret; `GITEA_TOKEN` — заглушка.
+9. `orchestrator.env`: пути, URL, сгенерированный webhook-secret, отдельная `OPENCODE_DB`; `GITEA_TOKEN` — заглушка. В уже существующий `orchestrator.env` дописывается только недостающий `OPENCODE_DB`, остальное не трогается.
 10. `docker compose up -d` postgres/gitea/prometheus/grafana (runner — только если уже есть токен).
 11. Создаёт схему БД: расширение `pgvector` и таблицу `code_chunks` с HNSW-индексом
     (идемпотентно; в репозитории DDL нет, indexer/mcp-search ожидают готовую таблицу).
@@ -126,7 +127,7 @@ cd ai-factory
 | 2222 | Gitea (SSH) |
 | 3001 | Grafana |
 | 5432 | PostgreSQL |
-| 8090 | orchestrator (`/health`, `/webhook/gitea`, `/metrics`) |
+| 8090 | orchestrator (`/health`, `/webhook/gitea`, `/metrics`, `/status`) |
 | 9090 | Prometheus |
 | 11434 | Ollama (только localhost) |
 
@@ -145,6 +146,7 @@ cd ai-factory
 | `ai-notify-on` | включить Telegram-уведомления о перемещении задачи между нодами |
 | `ai-notify-off` | выключить их (состояние переживает рестарт демона) |
 | `ai-notify-status` | текущее состояние: `on` / `off` |
+| `aistatus` | статус фабрики: какие задачи выполняются и на каком этапе/ноде, глубина очереди, состояние draining (пусто — «Factory is idle») |
 
 Команды `ai-notify-*` управляют пушами о смене ноды пайплайна задачи: Mac ведёт
 architect/reviewer, RTX — scout, лестницу coder и fallback. При каждом реальном
@@ -157,6 +159,36 @@ architect/reviewer, RTX — scout, лестницу coder и fallback. При к
 уведомления включены (`NODE_NOTIFY_DEFAULT=true` в `orchestrator.env`). Те же
 эндпоинты доступны по HTTP: `GET /notify/nodes`, `GET|POST /notify/nodes/on`,
 `GET|POST /notify/nodes/off` (порт 8090).
+
+## База сессий opencode (изоляция от интерактивного opencode)
+
+Оркестратор запускает headless-агентов `opencode run --standalone`, но opencode по
+умолчанию хранит сессии в общей SQLite-базе `~/.local/share/opencode/opencode.db`.
+Эту же базу использует интерактивный `opencode` и его фоновый сервис
+`opencode serve --service`. При паузе задачи оркестратор убивает процесс агента
+через `SIGKILL`, поэтому сессия остаётся в базе помеченной как busy; запущенный
+позже сервис opencode может сам продолжить её («The server restarted while you were
+working…»), продолжать дёргать LLM и править воркспейс, хотя задача на паузе.
+
+Чтобы этого не происходило, фабрика использует отдельную базу:
+
+- путь по умолчанию: `~/.local/share/ai-factory/opencode.db` (переопределяется
+  `OPENCODE_DB_PATH` при запуске `deploy.sh`);
+- `deploy.sh` создаёт каталог и прописывает `OPENCODE_DB=...` в `orchestrator.env`
+  (для нового файла — сразу, в существующий — дописывает, если её ещё нет);
+- через `EnvironmentFile` переменная `OPENCODE_DB` попадает в окружение оркестратора
+  и наследуется всеми его `opencode run --standalone`;
+- интерактивный opencode продолжает работать со своей
+  `~/.local/share/opencode/opencode.db`; сессии фабрики с ним не пересекаются.
+
+Посмотреть сессии фабрики:
+
+```bash
+OPENCODE_DB=~/.local/share/ai-factory/opencode.db opencode session list --standalone
+```
+
+Конфиг, агенты, скиллы, MCP и провайдеры по-прежнему читаются из
+`~/.config/opencode` — отдельная база хранит только сессии.
 
 ## Диагностика
 
@@ -174,6 +206,8 @@ curl http://127.0.0.1:11434/api/version      # Ollama жив
   `orchestrator.env` совпадает с webhook-секретом в Gitea; оркестратор отбрасывает
   запросы без валидной HMAC-подписи.
 - **`opencode <роль>: ...` в логах** — не настроен провайдер/агенты (шаг 5).
+- **После паузы задачи LLM всё ещё нагружен** — проверьте, что в `orchestrator.env`
+  задан `OPENCODE_DB` и оркестратор перезапущен; подробнее — раздел «База сессий opencode».
 - **indexer падает на подключении к БД** — пароль Postgres должен быть
   `factory_secret_password` (см. ниже).
 

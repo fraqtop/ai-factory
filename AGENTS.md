@@ -18,16 +18,17 @@
     - `gitea.go` — Gitea API: метки (`ensureLabel`, `syncAllRepoLabels`), зависимости (`getOpenDependencies`, `listBlockedIssues`, `unblockDependents`), комментарии/фидбэк (`commentIssue`, `runWithHeartbeat`, `collectHumanFeedback`), реиндексация (`reindexMain`, `runIndexer`).
     - `git.go` — воркспейсы и git (`prepareWorkspace`, `cloneRepoURL`, `runGit`, `syncBranchWithMain`), разбор результата coder'а (`resolveCoderResult`).
     - `notify.go` — Telegram: клиент (`sendTelegramMessage`), idle-монитор (`runIdleMonitor`, `buildIdleMessage`), трекер нод (`nodeTracker`, `pushTelegram`, `nodeForRole`), HTTP-тумблеры (`handleNodeNotifyOn/Off/Status`), статистика сессий (`sessionStats`).
+    - `status.go` — статус-эндпоинт (`GET /status` → `handleStatus`): реестр выполняемых задач (`runningTask`, `setRunning`/`setRunningStage`/`setRunningNode`/`clearRunning`, мьютекс `statusMu` + map `running` в структуре `orchestrator`). Этапы здесь — на английском и НЕ переиспользуют русские строки `nodeTracker.moveTo` (те уходят в Telegram).
   - `cmd/indexer`, `cmd/mcp-search`, `cmd/eval-search` — вспомогательные утилиты (индексация кода, MCP-сервер поиска, eval-харнесс поиска).
   - `internal/codesearch/` — библиотека кодового поиска.
-  - Тесты `*_test.go` рядом с `main.go`: `webhook_test.go`, `push_test.go`, `queue_test.go`, `drop_test.go`, `verdict_test.go`, `ci_gate_test.go` и др.
+  - Тесты `*_test.go` рядом с `main.go`: `webhook_test.go`, `push_test.go`, `queue_test.go`, `drop_test.go`, `verdict_test.go`, `ci_gate_test.go`, `status_test.go` и др.
 - Корень: `deploy.sh` (установка systemd-юнита и стека), `docker-compose.yml` (Gitea, Prometheus, Grafana, Tempo), `observability/`, `orchestrator.env` (конфиг, gitignored), `workspaces/` (ворктрии задач), `PLAN.md` (текущее ТЗ), `README.md`, `ai-factory.sh`.
 - `AGENTS.md.bak` — старые правила workflow для интерактивных сессий (architect→coder→reviewer, брифы coder'у только на английском). Не активны, пока не перенесены сюда.
 
 ## Демон-оркестратор (`orchestrator/cmd/orchestrator/`, пакет main)
 
 - Однопроцессный демон на одном хосте. systemd user-юнит `ai-orchestrator.service`: `EnvironmentFile=${ROOT}/orchestrator.env`, `Restart=always`, `TimeoutStopSec=7200` (deploy.sh:271–297).
-- `main()` (main.go): HTTP mux — `POST /webhook/gitea`, `/metrics`; очередь задач + N воркеров (`MAX_CONCURRENT_TASKS=1`, последовательная обработка — «avoid overloading the 8 GB / GPU box»); лог `"orchestrator listening"` при старте.
+- `main()` (main.go): HTTP mux — `POST /webhook/gitea`, `/metrics`, `GET /status` (статус фабрики для `aistatus`: running-задачи с этапом/нодой, очередь, draining); очередь задач + N воркеров (`MAX_CONCURRENT_TASKS=1`, последовательная обработка — «avoid overloading the 8 GB / GPU box»); лог `"orchestrator listening"` при старте.
 - Пайплайн на задачу: scout → architect → coder → reviewer через `opencode run --agent <role>`; роли из env `SCOUT_AGENT/ARCHITECT_AGENT/REVIEWER_AGENT/FALLBACK_AGENT`; лестница эскалации coder'а `coder/coder/coder-mid/coder-heavy` — итерации 1–2 базовый coder (второй — доп. шанс исправить замечания первого ревью), 3 — coder-mid, 4+ — coder-heavy; число итераций = `MAX_REVIEW_LOOPS` (по умолчанию 4).
 - Конфиг: `loadConfig()` (main.go).
 - `runWithHeartbeat` (gitea.go) — постит прогресс агента комментарием в issue Gitea. Это НЕ heartbeat машины.
@@ -51,7 +52,7 @@
 - `pushTelegram` (notify.go): гейт `telegramClient == nil || !nodeNotifyEnabled.Load()`, асинхронный через `o.reindexWg.Go` + `recover()`.
 - Форматы (PLAN.md): `🔀 [%s] %s/%s #%d (%s) → этап: %s. Нода %s свободна.`; без freeNode — `⚪ %s/%s #%d (%s) — %s. Обе ноды свободны.`; fallback — `⚠️ [RTX Fallback] %s/%s #%d: Mac недоступен, этап %s переключён на RTX.`
 - Горячий тумблер: HTTP `GET /notify/nodes` → `on`/`off`; `/notify/nodes/on` и `/notify/nodes/off` (GET+POST) — переключают `nodeNotifyEnabled` (atomic.Bool) и пишут/удаляют файл-флаг. Env: `NODE_NOTIFY_DEFAULT` (по умолчанию true), `NODE_NOTIFY_FLAG_FILE` (по умолчанию `<WORKSPACES_DIR>/.node-notify-disabled`); состояние выключенного переживает рестарт.
-- Shell: `ai-notify-on/off/status` в `ai-factory.sh` (curl на 127.0.0.1:8090); задокументированы в README.md (раздел «Shell-команды»).
+- Shell: `ai-notify-on/off/status` в `ai-factory.sh` (curl на 127.0.0.1:8090); задокументированы в README.md (раздел «Shell-команды»). Там же `aistatus` — печатает статус фабрики (running-задачи, этап, нода, очередь, draining; вывод на английском, форматтер — python3).
 
 ## Машины и «переключение» RTX ↔ Mac
 
@@ -71,4 +72,5 @@
 - Наблюдаемость: Нода 3 = `192.168.137.2` (Tempo/Prometheus/Grafana, см. PLAN.md); `GITEA_RUNNER_NAME=node3-ubuntu-runner` (docker-compose.yml:48). Это инфраструктурные ноды CI/мониторинга, НЕ воркеры оркестратора.
 - Grafana: дашборды провижинятся из `observability/grafana/provisioning/dashboards/` (`provider.yaml` + `json/ai-factory.json`, Prometheus uid `eg75n6qxv4q2oe`); бакеты `stageDuration` расширены до 3600с (metrics.go). Grafana слушает порт 3001 (3000 — Gitea), admin-пароль в `.env` может расходиться с паролем работающего контейнера.
 - Демон запускает opencode (`runOpencode`, agents.go) и индексатор (`runIndexer`, gitea.go) в собственной группе процессов (`Setpgid`); при отмене/таймауте `cmd.Cancel` убивает всю группу SIGKILL (`syscall.Kill(-pid)`), `WaitDelay=3s` — дочерние `--standalone` серверы, `go test`/vitest/MCP-дети не переживают паузу задачи и не осираются.
-- Код демона разложен по 7 файлам пакета main (см. «Раскладка»); перед правками искать по именам функций grep'ом, номера строк не указывать — они плывут.
+- Изоляция сессий opencode: оркестратор наследует `OPENCODE_DB` из `orchestrator.env` (дефолт в `deploy.sh` — `~/.local/share/ai-factory/opencode.db`), поэтому headless-агенты не пишут в общую `~/.local/share/opencode/opencode.db` интерактивного opencode. Без этого фоновый `opencode serve --service` после рестарта подхватывает busy-сессии, убитые паузой через SIGKILL, и продолжает дёргать LLM и править воркспейс (инцидент 2026-12-21, issue #60). `deploy.sh` создаёт каталог и дописывает `OPENCODE_DB` в существующий `orchestrator.env`, если её там нет.
+- Код демона разложен по 8 файлам пакета main (см. «Раскладка»); перед правками искать по именам функций grep'ом, номера строк не указывать — они плывут.

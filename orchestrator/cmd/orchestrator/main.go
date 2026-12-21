@@ -337,6 +337,7 @@ func main() {
 	mux.HandleFunc("GET /notify/nodes", srv.handleNodeNotifyStatus)
 	mux.HandleFunc("/notify/nodes/on", srv.handleNodeNotifyOn)
 	mux.HandleFunc("/notify/nodes/off", srv.handleNodeNotifyOff)
+	mux.HandleFunc("GET /status", srv.handleStatus)
 	mux.Handle("/metrics", promhttp.Handler())
 
 	httpSrv := &http.Server{
@@ -519,6 +520,13 @@ type orchestrator struct {
 	// pipeline instead of starting work the webhook could not abort yet.
 	pausedMu   sync.Mutex
 	pausedKeys map[string]bool
+
+	// statusMu guards running; running maps a task key ("owner/repo#N") to the
+	// task a worker is currently processing (stage, node, start time). It backs
+	// GET /status and the aistatus shell command. Written by processIssue on
+	// the task's own goroutine, read by the HTTP handler.
+	statusMu sync.Mutex
+	running  map[string]runningTask
 
 	// telegramClient sends idle notifications; nil when Telegram is not
 	// configured (missing token/chat ID or non-positive timeout).
