@@ -13,10 +13,8 @@ import (
 // Vec collectors only expose series after a child is initialized, so one
 // sample child per Vec is created before gathering.
 func TestMetricsRegistered(t *testing.T) {
-	tasksTotal.WithLabelValues("test/repo", "success")
+	preinitializeRepoMetrics("test/repo")
 	stageDuration.WithLabelValues("indexer")
-	reviewLoops.WithLabelValues("test/repo")
-	ciRuns.WithLabelValues("test/repo", "success")
 
 	families, err := prometheus.DefaultGatherer.Gather()
 	if err != nil {
@@ -39,6 +37,49 @@ func TestMetricsRegistered(t *testing.T) {
 	for _, name := range want {
 		if !slices.Contains(names, name) {
 			t.Errorf("metric %q is not registered", name)
+		}
+	}
+}
+
+// TestMetricsPreinitialized verifies that every known label value is exposed
+// from startup with a zero baseline, so increase() counts the first event after
+// a restart instead of treating the born-at-1 series as flat.
+func TestMetricsPreinitialized(t *testing.T) {
+	preinitializeRepoMetrics("preinit-test/repo")
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	values := func(name, label string) []string {
+		var out []string
+		for _, f := range families {
+			if f.GetName() != name {
+				continue
+			}
+			for _, m := range f.GetMetric() {
+				for _, l := range m.GetLabel() {
+					if l.GetName() == label {
+						out = append(out, l.GetValue())
+					}
+				}
+			}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		metric string
+		label  string
+		want   []string
+	}{
+		{"ai_factory_tasks_total", "status", knownTaskStatuses},
+		{"ai_factory_ci_runs_total", "result", knownCIResults},
+		{"ai_factory_stage_duration_seconds", "stage", knownStages},
+	} {
+		got := values(tc.metric, tc.label)
+		for _, w := range tc.want {
+			if !slices.Contains(got, w) {
+				t.Errorf("%s{%s=%q} is not pre-initialized", tc.metric, tc.label, w)
+			}
 		}
 	}
 }

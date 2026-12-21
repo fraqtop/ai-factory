@@ -16,7 +16,7 @@ var (
 			Name: "ai_factory_tasks_total",
 			Help: "Issues processed by the AI pipeline.",
 		},
-		[]string{"repo", "status"}, // status: "success" | "failed"
+		[]string{"repo", "status"}, // status: "success" | "failed" | "no_changes"
 	)
 
 	activeTasks = prometheus.NewGauge(
@@ -67,6 +67,34 @@ var (
 // collector emits one series per known stage even when idle (value 0), so a
 // scrape always exposes the metric and dashboards can filter it with `> 0`.
 var knownStages = []string{"scout", "architect", "coder", "ci", "reviewer", "indexer"}
+
+// knownTaskStatuses and knownCIResults enumerate every label value of the
+// task and CI counters. preinitializeRepoMetrics creates their zero series so
+// Prometheus sees a zero baseline before the first event; otherwise
+// `increase(...[$__range])` silently drops the first increment (a counter
+// series born at 1 has nothing to increase from).
+var (
+	knownTaskStatuses = []string{"success", "failed", "no_changes"}
+	knownCIResults    = []string{"success", "failure", "timeout", "skipped", "gate-failure", "gate-timeout"}
+)
+
+// preinitializeRepoMetrics creates zero-valued counter series for every task
+// status, CI result and the review-loop counter of repo. It is called for all
+// repos at startup (syncAllRepoLabels) and for a newly seen repo when a task
+// starts, so the next scrape contains a zero baseline before the first
+// increment and increase() over any dashboard range counts that first event.
+func preinitializeRepoMetrics(repo string) {
+	if repo == "" {
+		return
+	}
+	for _, status := range knownTaskStatuses {
+		tasksTotal.WithLabelValues(repo, status)
+	}
+	for _, result := range knownCIResults {
+		ciRuns.WithLabelValues(repo, result)
+	}
+	reviewLoops.WithLabelValues(repo)
+}
 
 // stageInFlight tracks start times of pipeline stages that are still running.
 // Completed stages are recorded in stageDuration when finish is called.
@@ -123,6 +151,13 @@ func (s *stageInFlight) Collect(ch chan<- prometheus.Metric) {
 }
 
 func init() {
+	// Expose zero-valued histogram series for every known stage from the first
+	// scrape, so increase() over any range includes the first real event and
+	// dashboards stay meaningful right after an orchestrator restart.
+	for _, stage := range knownStages {
+		stageDuration.WithLabelValues(stage)
+	}
+
 	prometheus.MustRegister(
 		tasksTotal,
 		activeTasks,

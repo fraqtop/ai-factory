@@ -383,6 +383,7 @@ func (o *orchestrator) syncAllRepoLabels(ctx context.Context) {
 			if r == nil || r.Owner == nil || r.Owner.UserName == "" || r.Name == "" {
 				continue
 			}
+			preinitializeRepoMetrics(r.Name)
 			o.ensureRepoLabels(ctx, client, r.Owner.UserName, r.Name)
 			o.syncedRepos.Store(r.Owner.UserName+"/"+r.Name, true)
 		}

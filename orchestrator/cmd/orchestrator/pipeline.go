@@ -30,6 +30,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 	// Status tracking for GET /status (aistatus): register the task while the
 	// pipeline runs and clear it on any exit path (success, failure, pause).
+	preinitializeRepoMetrics(repo)
 	o.setRunning(t, "preparing workspace", "")
 	defer o.clearRunning(t.key)
 
