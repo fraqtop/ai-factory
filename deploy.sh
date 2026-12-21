@@ -11,9 +11,11 @@
 #   * конфиги .env и orchestrator.env (секреты генерируются, OPENCODE_DB — отдельная БД сессий)
 #   * systemd user-юнит ai-orchestrator.service (+ linger, автозапуск)
 #   * минимальный ~/.config/opencode/opencode.json с MCP-сервером code-search
+#   * роли opencode из deploy/opencode/: agents/*.md, AGENTS.md, skills/
+#     (идемпотентная копия в ~/.config/opencode/, лишние файлы рядом не трогает)
 #
-# Ручные шаги (мастер Gitea, токены runner/API, webhook, LLM-провайдер и файлы
-# агентов) невозможно автоматизировать — они описаны в README.md.
+# Ручные шаги (мастер Gitea, токены runner/API, webhook, LLM-провайдер)
+# невозможно автоматизировать — они описаны в README.md.
 #
 # Запуск (от обычного пользователя с sudo, НЕ от root):
 #   ./deploy.sh
@@ -358,10 +360,33 @@ else
 }
 EOF
   echo "Создан минимальный opencode.json (только MCP code-search)."
-  echo "LLM-провайдер и файлы агентов (~/.config/opencode/agents/) — ручные шаги, README шаг 5."
+  echo "LLM-провайдер — ручной шаг, README шаг 5 (роли opencode разворачивает шаг 15)."
 fi
 
-# --- 15. Итог -------------------------------------------------------------------------------
+# --- 15. Роли opencode: агенты, AGENTS.md и скиллы (канон — deploy/opencode/) ------------------
+log "opencode: роли и инструкции"
+ROLES_SRC="$ROOT/deploy/opencode"
+ROLES_DST="$HOME/.config/opencode"
+[ -d "$ROLES_SRC/agents" ] || die "В репозитории нет deploy/opencode/agents/ — обновите репозиторий."
+mkdir -p "$ROLES_DST/agents" "$ROLES_DST/skills"
+# sync_file <src> <dst>: копирует только если содержимое отличается; лишние файлы в dst не трогает.
+sync_file() {
+  local src="$1" dst="$2"
+  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+    echo "  ${dst##*/} — уже актуален."
+  else
+    cp "$src" "$dst"
+    echo "  ${dst##*/} — развёрнут из репозитория."
+  fi
+}
+for f in "$ROLES_SRC"/agents/*.md; do
+  sync_file "$f" "$ROLES_DST/agents/${f##*/}"
+done
+sync_file "$ROLES_SRC/AGENTS.md" "$ROLES_DST/AGENTS.md"
+cp -a "$ROLES_SRC/skills/." "$ROLES_DST/skills/"
+echo "  skills/ — развёрнуты из репозитория."
+
+# --- 16. Итог -------------------------------------------------------------------------------
 log "Проверка оркестратора"
 for _ in $(seq 1 10); do
   curl -fsS "http://127.0.0.1:8090/health" >/dev/null 2>&1 && break
@@ -388,5 +413,5 @@ Prometheus: http://${HOST_IP}:9090
   2. Токен runner: Site Administration -> Actions -> Runners; впишите в .env, затем: sudo docker compose up -d runner
   3. API-токен: Settings -> Applications; впишите GITEA_TOKEN в orchestrator.env; systemctl --user restart ai-orchestrator
   4. Webhook репозитория: http://${HOST_IP}:8090/webhook/gitea (secret из orchestrator.env).
-  5. LLM-провайдер opencode + файлы агентов scout/architect/coder/reviewer/fallback.
+  5. LLM-провайдер opencode: секция providers в ~/.config/opencode/opencode.json (роли уже развёрнуты шагом 15).
 EOF

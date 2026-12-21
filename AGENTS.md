@@ -23,6 +23,7 @@
   - `internal/codesearch/` — библиотека кодового поиска.
   - Тесты `*_test.go` рядом с `main.go`: `webhook_test.go`, `push_test.go`, `queue_test.go`, `drop_test.go`, `verdict_test.go`, `ci_gate_test.go`, `status_test.go` и др.
 - Корень: `deploy.sh` (установка systemd-юнита и стека), `docker-compose.yml` (Gitea, Prometheus, Grafana, Tempo), `observability/`, `orchestrator.env` (конфиг, gitignored), `workspaces/` (ворктрии задач), `PLAN.md` (текущее ТЗ), `README.md`, `ai-factory.sh`.
+- `deploy/opencode/` — канонические роли opencode для развёртки: `agents/*.md` (scout/architect/coder/reviewer/fallback/explore/browser-tester/layout-verifier + *-fallback), `AGENTS.md` (глобальные инструкции интерактивных сессий), `skills/use-modern-go`. Шаг 15 `deploy.sh` идемпотентно копирует их в `~/.config/opencode/` (лишние файлы рядом не трогает).
 - `AGENTS.md.bak` — старые правила workflow для интерактивных сессий (architect→coder→reviewer, брифы coder'у только на английском). Не активны, пока не перенесены сюда.
 
 ## Демон-оркестратор (`orchestrator/cmd/orchestrator/`, пакет main)
@@ -63,6 +64,7 @@
 
 ## Конвенции и грабли
 
+- Канон промптов ролей opencode — `deploy/opencode/` (`agents/*.md`, `AGENTS.md`, `skills/`): править там, а не в живых `~/.config/opencode/agents/` — шаг 15 `deploy.sh` перезаписывает живые файлы из репозитория (идемпотентно, лишние файлы рядом не трогает).
 - `orchestrator.env` gitignored (`*.env` в .gitignore). На стороне Mac нужна своя копия env и исходящий доступ к Layero-релею (прямой api.telegram.org здесь намеренно избегают — вероятно, сетевые ограничения).
 - Тесты: `telegramAPIBase` и `nodeFinishDelay` — vars (в main.go, рядом с другими testable-нобами), чтобы тесты указывали на mock-сервер / укорачивали задержку `finish()`; образец — `webhook_test.go`, `push_test.go`, хелпер `setNodeFinishDelay` в `main_test.go`.
 - Тестовые хелперы (`main_test.go`): `telegramMock` — `count()`, `last()`, `text(i)`, `path(i)`, `secret(i)`; `newIdleTestOrchestrator(t)` возвращает оркестратор с подключённым mock-Telegram (token `TESTTOKEN`, chat `42`); `newTestOrchestrator(t)` (webhook_test.go:34) — минимальный, GiteaURL недоступен, реиндекс no-op.

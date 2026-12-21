@@ -185,6 +185,9 @@ func TestBuildReviewerBrief(t *testing.T) {
 	if strings.Contains(brief, "go test ./...") {
 		t.Error("reviewer must not be instructed to run tests")
 	}
+	if strings.Contains(brief, "sparingly") || strings.Contains(brief, "at most 3-4 calls") {
+		t.Error("reviewer must be instructed to verify call sites with search_codebase, not to avoid it")
+	}
 	if strings.Contains(brief, "Iteration 1") {
 		t.Error("first iteration must not carry the re-review focus note")
 	}
@@ -298,6 +301,26 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 	for name, brief := range briefs {
 		if strings.ContainsFunc(brief, func(r rune) bool { return unicode.Is(unicode.Cyrillic, r) }) {
 			t.Errorf("%s brief must not contain Cyrillic characters", name)
+		}
+	}
+}
+
+// TestAgentBriefsMentionCodeSearch enforces that every headless brief points
+// agents at the code-search MCP tool and shows the exact Code Mode call form,
+// since the tool is not exposed as a native top-level tool.
+func TestAgentBriefsMentionCodeSearch(t *testing.T) {
+	briefs := map[string]string{
+		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
+		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
+		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "diff context", "", 1),
+	}
+	for name, brief := range briefs {
+		if !strings.Contains(brief, "search_codebase") {
+			t.Errorf("%s brief must mention the code-search MCP tool", name)
+		}
+		if !strings.Contains(brief, `tools["code-search"].search_codebase`) {
+			t.Errorf("%s brief must show the Code Mode call syntax", name)
 		}
 	}
 }

@@ -357,7 +357,7 @@ func repoContextBlock(repo, conventions string) string {
 // is byte-identical for all tasks of one repository.
 func buildScoutBrief(index int64, title, body, repo, conventions string) string {
 	b := `You are the context scout. Before the architect designs the solution, gather verified context for the repository.
-Use the code-search MCP tool (search_codebase) to locate the relevant code, then open the files you find and verify them: modules, symbols, types, call sites, configs, tests and conventions.
+Use the code-search MCP tool (search_codebase) to locate the relevant code, then open the files you find and verify them: modules, symbols, types, call sites, configs, tests and conventions. Call it from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed.
 
 All agents communicate with each other only in English. Return a compact context brief in English (never switch to Russian or another language even if the task text is in another language):
 - relevant files and symbols with file:line references;
@@ -380,7 +380,7 @@ func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventio
 	if strings.TrimSpace(context) == "" {
 		context = "No scout context is available — explore the codebase yourself."
 	}
-	b := `You are the software architect. Use the code-search MCP tool (search_codebase) to verify the provided context and find anything missing in the repository.
+	b := `You are the software architect. Use the code-search MCP tool (search_codebase) to verify the provided context and find anything missing in the repository. Call it from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed.
 Produce a design and a step-by-step implementation plan for this task. Write your response in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 
 Response budget:
@@ -415,6 +415,7 @@ func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions
 	}
 	b := `You are the implementation coder. First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
+When the plan does not name the exact files or you need to locate existing patterns and call sites, use the code-search MCP tool (search_codebase) from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, then read the matched files to verify before editing.
 
 ⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`
 	if conventions != "" {
@@ -469,7 +470,7 @@ func buildReviewerBrief(index int64, title, body, diffContext, conventions strin
 	if diffBlock == "" {
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
 	}
-	b := `You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests or linters. Use read-only read / search_codebase sparingly — at most 3-4 calls — only to check the direct call sites of changed functions and layer boundaries; do not walk the whole repository.
+	b := `You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests or linters. Use the code-search MCP tool (search_codebase) to check the direct call sites of changed functions and layer boundaries — a few focused queries are enough; do not walk the whole repository. Call it from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, and verify every finding by reading the matched files.
 
 Review checklist — keep strict control over both defects and code quality:
 - Bugs & correctness: logic errors, misunderstood requirements, edge cases and boundaries, nil handling (pointers/maps/slices/interfaces/channels), error propagation and wrapping, concurrency races, resource leaks, security, broken call sites, missing or stale tests.
