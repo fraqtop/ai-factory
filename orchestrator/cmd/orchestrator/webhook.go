@@ -225,7 +225,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// All are HMAC-verified above; anything else is ignored.
 	event := r.Header.Get("X-Gitea-Event")
 	if event == "pull_request" {
-		o.handlePullRequest(w, body)
+		o.handlePullRequest(r.Context(), w, body)
 		return
 	}
 	if event == "push" {
@@ -725,7 +725,7 @@ func (o *orchestrator) handlePush(w http.ResponseWriter, body []byte) {
 // events never touch the issues pipeline; the only exception is "label_updated"
 // carrying ai-revise, which queues a revision task back to the coder (see
 // handlePRLabelUpdated).
-func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
+func (o *orchestrator) handlePullRequest(ctx context.Context, w http.ResponseWriter, body []byte) {
 	var payload pullRequestPayload
 	if err := json.UnmarshalRead(bytes.NewReader(body), &payload); err != nil {
 		slog.Warn("decode pull_request payload", "error", err)
@@ -740,7 +740,7 @@ func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
 	o.ensureRepoLabelsOnce(owner, repo)
 
 	if payload.Action == "label_updated" {
-		o.handlePRLabelUpdated(w, payload, owner, repo)
+		o.handlePRLabelUpdated(ctx, w, payload, owner, repo)
 		return
 	}
 
@@ -781,8 +781,10 @@ func (o *orchestrator) handlePullRequest(w http.ResponseWriter, body []byte) {
 // sent back to the coder. The task keeps the existing branch (index parsed from
 // the head ref), carries the PR number for finalize, skips scout/architect and
 // auto-merges when ai-auto/ai-simple-auto sits on the PR alongside ai-revise.
-// Everything else is acknowledged with 200 and ignored.
-func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullRequestPayload, owner, repo string) {
+// It also checks best-effort whether the source issue already carries
+// ai-decomposed, so a coder timeout during the revision does not re-trigger
+// auto-decomposition. Everything else is acknowledged with 200 and ignored.
+func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.ResponseWriter, payload pullRequestPayload, owner, repo string) {
 	issueIndex, ok, perr := parseAiIssueBranch(payload.PullRequest.Head.Ref)
 	if perr != nil || !ok {
 		slog.Info("pull_request label webhook ignored: not an ai task branch", "ref", payload.PullRequest.Head.Ref, "error", perr)
@@ -835,6 +837,33 @@ func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullR
 		return
 	}
 
+	// Best-effort: detect ai-decomposed on the source issue (e.g. a subtask PR
+	// sent back via ai-revise) so a coder timeout during this revision does not
+	// re-trigger auto-decomposition. Fail-open on any error — the webhook must
+	// not hard-fail on transient Gitea errors; worst case the revision
+	// decomposes once more, and every new subtask carries ai-decomposed, so the
+	// chain stays bounded. Skipped entirely once the request context is gone.
+	isDecomposed := false
+	if ctx.Err() == nil {
+		client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
+			codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
+		if cerr != nil {
+			slog.Warn("revision label webhook: gitea client for ai-decomposed check", "error", cerr)
+		} else {
+			issue, _, gerr := client.GetIssue(owner, repo, issueIndex)
+			if gerr != nil {
+				slog.Warn("revision label webhook: fetch source issue for ai-decomposed check", "owner", owner, "repo", repo, "issue", issueIndex, "error", gerr)
+			} else {
+				for _, l := range issue.Labels {
+					if l.Name == labelAIDecomposed {
+						isDecomposed = true
+						break
+					}
+				}
+			}
+		}
+	}
+
 	// Trigger for the re-queued revision: ai-revise alone falls back to ai-ready;
 	// a PR also carrying ai-auto/ai-simple-auto gets ai-auto (full pipeline +
 	// auto-merge). Deliberately NOT ai-simple-auto: if the coder times out during
@@ -855,6 +884,7 @@ func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullR
 		autoMerge:     hasAuto || hasSimpleAuto,
 		prIndex:       int64(payload.PullRequest.Number),
 		triggerLabel:  triggerLabel,
+		isDecomposed:  isDecomposed,
 	}
 	select {
 	case o.taskQueue <- t:

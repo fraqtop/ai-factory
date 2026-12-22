@@ -664,6 +664,52 @@ func TestPRLabelUpdatedReviseWithAuto(t *testing.T) {
 	}
 }
 
+// TestPRLabelUpdatedDetectsDecomposedIssue asserts ai-revise on an open PR whose
+// source issue already carries ai-decomposed queues the revision with
+// isDecomposed=true, so a coder timeout during the revision does not
+// re-trigger auto-decomposition.
+func TestPRLabelUpdatedDetectsDecomposedIssue(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.issueJSON[7] = `{"number":7,"labels":[{"id":12,"name":"ai-decomposed"}]}`
+	srv := httptest.NewServer(fg.handler())
+	t.Cleanup(srv.Close)
+
+	o := newTestOrchestratorWithGitea(t, srv.URL)
+	body := `{
+		"action": "label_updated",
+		"pull_request": {"number": 42, "state": "open", "labels": [{"id": 11, "name": "ai-revise"}], "head": {"ref": "ai/issue-7"}},
+		"repository": {"name": "r", "owner": {"login": "f"}}
+	}`
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if !task.isDecomposed {
+		t.Error("isDecomposed = false, want true (source issue carries ai-decomposed)")
+	}
+	if task.triggerLabel != labelAIReady {
+		t.Errorf("triggerLabel = %q, want %q", task.triggerLabel, labelAIReady)
+	}
+}
+
+// TestPRLabelUpdatedDecomposedCheckFailOpen asserts a failing source-issue fetch
+// (unreachable Gitea) leaves isDecomposed=false and still queues the revision:
+// the webhook must not hard-fail on transient Gitea errors.
+func TestPRLabelUpdatedDecomposedCheckFailOpen(t *testing.T) {
+	o := newTestOrchestrator(t) // Gitea at 127.0.0.1:1 is unreachable on purpose
+	body := prLabelUpdatedPayload(42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}]`)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if task.isDecomposed {
+		t.Error("isDecomposed = true, want false (fail-open on fetch error)")
+	}
+}
+
 // TestPRLabelUpdatedIgnored asserts label_updated events without ai-revise (or
 // with it guarded off) are acked 200 and never queue: no revise label, PR still
 // in progress, closed PR, non-ai branch.
