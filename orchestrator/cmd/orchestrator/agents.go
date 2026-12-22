@@ -256,11 +256,91 @@ func opencodeArgs(agent, brief string) []string {
 	return []string{"run", "--standalone", "--auto", "--print-logs", "--log-level", "info", "--agent", agent, brief}
 }
 
+// headlessPoliciesContent denies the plugins that inject context-mode/compaction
+// tools and instructions into every request. Pipeline roles run on 64k-context
+// models, so the extra system prompt and tool schemas are pure overhead.
+const headlessPoliciesContent = `{"policies":[{"action":"plugin.use","resource":"context-mode","effect":"deny"},{"action":"plugin.use","resource":"arkive-compact","effect":"deny"},{"action":"plugin.use","resource":"@opencode-cockpit/subagents","effect":"deny"}]}`
+
+// headlessFallbackWarnOnce keeps the missing-headless-dir warning to one line
+// per process instead of one per agent stage.
+var headlessFallbackWarnOnce sync.Once
+
+// headlessConfigDir returns the opencode config directory for pipeline runs.
+// deploy.sh provisions ~/.config/opencode/headless with symlinks to agents/ and
+// opencode.json; because it has no AGENTS.md, the interactive global
+// instructions are not loaded into pipeline role sessions. The path can be
+// overridden with OPENCODE_HEADLESS_CONFIG_DIR.
+func headlessConfigDir() string {
+	if dir := strings.TrimSpace(os.Getenv("OPENCODE_HEADLESS_CONFIG_DIR")); dir != "" {
+		return dir
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "opencode", "headless")
+}
+
+// headlessConfigUsable reports whether dir provides the agents directory and
+// opencode.json expected by a headless pipeline run.
+func headlessConfigUsable(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, "agents")); err != nil {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(dir, "opencode.json")); err != nil {
+		return false
+	}
+	return true
+}
+
+// filterEnv returns env without entries whose key is one of keys.
+func filterEnv(env []string, keys ...string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		key, _, _ := strings.Cut(kv, "=")
+		skip := false
+		for _, k := range keys {
+			if key == k {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 // opencodeEnv returns the environment for headless role runs. Project config
 // discovery is disabled so project-level instructions (such as the interactive
-// ai-factory workflow) never reach pipeline sessions.
+// ai-factory workflow) never reach pipeline sessions. The run points opencode
+// at the dedicated headless config dir (no global AGENTS.md) and denies the
+// context-mode/compaction/cockpit plugins via policies. When the headless dir
+// is missing (deploy.sh has not provisioned it yet), it falls back to the
+// global config dir with a one-time warning while still disabling project
+// config and the plugins.
 func opencodeEnv() []string {
-	return append(os.Environ(), "OPENCODE_DISABLE_PROJECT_CONFIG=1")
+	env := filterEnv(os.Environ(),
+		"OPENCODE_DISABLE_PROJECT_CONFIG",
+		"OPENCODE_CONFIG_DIR",
+		"OPENCODE_CONFIG_CONTENT",
+	)
+	env = append(env,
+		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
+		"OPENCODE_CONFIG_CONTENT="+headlessPoliciesContent,
+	)
+	if dir := headlessConfigDir(); headlessConfigUsable(dir) {
+		env = append(env, "OPENCODE_CONFIG_DIR="+dir)
+	} else {
+		headlessFallbackWarnOnce.Do(func() {
+			slog.Warn("headless opencode config dir missing; falling back to global config (run deploy.sh to provision it)", "dir", dir)
+		})
+	}
+	return env
 }
 
 // ---- verdict parsing ----
@@ -302,10 +382,44 @@ func parseVerdict(out string) verdict {
 
 // ---- briefs / bodies ----
 
-// maxRepoConventionsRunes caps the repository conventions block injected into
-// every agent brief (~2000 tokens) so a large CONVENTIONS.md cannot blow up the
-// 64k context of the local models.
-const maxRepoConventionsRunes = 8000
+// Output/handoff caps. Briefs are replayed on every model step of a 64k-context
+// role, so large static blocks or spilled stage outputs are capped to keep the
+// context predictable. The full review diff is always preserved in a file
+// inside the workspace.
+const (
+	// maxRepoConventionsRunes caps the repository conventions block injected into
+	// every agent brief (~750 tokens) so a large CONVENTIONS.md cannot blow up the
+	// 64k context of the local models.
+	maxRepoConventionsRunes = 3000
+	// maxScoutContextRunes caps the scout handoff passed to the architect.
+	maxScoutContextRunes = 6000
+	// maxArchitectPlanRunes caps the architect handoff passed to the coder and
+	// reviewer (the brief asks for 300-600 words; 8000 runes is a runaway guard).
+	maxArchitectPlanRunes = 8000
+	// maxFeedbackRunes caps feedback / previous findings embedded in a brief.
+	maxFeedbackRunes = 6000
+	// maxDiffBriefRunes caps the inline diff in the reviewer brief. The complete
+	// patch is written to reviewDiffPath so nothing is lost.
+	maxDiffBriefRunes = 12000
+)
+
+const (
+	scoutContextTruncatedNote = "... (scout context truncated)"
+	planTruncatedNote         = "... (design plan truncated)"
+	feedbackTruncatedNote     = "... (feedback truncated)"
+	findingsTruncatedNote     = "... (previous findings truncated)"
+	diffTruncatedNote         = "... (diff truncated at a hunk boundary; read the full diff file)"
+)
+
+// capRunes truncates s to at most maxRunes runes and appends a short note when
+// it cuts, so callers can tell a capped handoff from an intentionally short one.
+func capRunes(s string, maxRunes int, note string) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return strings.TrimRight(string(r[:maxRunes]), "\n") + "\n" + note
+}
 
 // loadRepoConventions reads the target repository's convention files from the
 // workspace root, in priority order: CONVENTIONS.md then ARCHITECTURE.md
@@ -354,19 +468,14 @@ func repoContextBlock(repo, conventions string) string {
 // KV-cache reuse (omlx / llama.cpp): a strictly static instruction block, then
 // the repository context (repo name + conventions), and only at the very end
 // the per-task data (issue title/body). Everything before "Task to investigate:"
-// is byte-identical for all tasks of one repository.
+// is byte-identical for all tasks of one repository. The detailed discipline
+// lives in the scout role definition (deploy/opencode/agents/scout.md) so it
+// survives context compaction; this brief keeps a compact reminder for the
+// generic fallback role.
 func buildScoutBrief(index int64, title, body, repo, conventions string) string {
-	b := `You are the context scout. Before the architect designs the solution, gather verified context for the repository.
-Use the code-search MCP tool (search_codebase) to locate the relevant code, then open the files you find and verify them: modules, symbols, types, call sites, configs, tests and conventions. Call it from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed.
-
-All agents communicate with each other only in English. Return a compact context brief in English (never switch to Russian or another language even if the task text is in another language):
-- relevant files and symbols with file:line references;
-- call chains and data flow of the affected parts;
-- existing patterns and conventions the change must follow;
-- existing tests and verification commands found in the repository;
-- risks, constraints and open questions for the architect.
-
-Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.`
+	b := `You are the context scout. Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, then verify matched files with read/grep.
+Return a compact context brief in English with file:line references, call chains, existing patterns, tests and open questions. At most 20 tool calls; never repeat a search and never empirically probe external tools. Follow your role instructions.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask to investigate:\nIssue #%d: %s\n\n%s", index, title, body)
 	return b
@@ -374,48 +483,42 @@ Do not modify any files. Do NOT run git commit or git push; the orchestrator per
 
 // buildArchitectBrief assembles the architect prompt with the same prefix-cache
 // layout: static instructions first, repository context second, and the task
-// data plus the scout context at the very end.
+// data plus the scout context at the very end. The detailed exploration and
+// compaction discipline lives in the architect role definition; the compact
+// copy here keeps fallback runs functional.
 func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventions string) string {
 	context := scoutContext
 	if strings.TrimSpace(context) == "" {
 		context = "No scout context is available — explore the codebase yourself."
 	}
-	b := `You are the software architect. Use the code-search MCP tool (search_codebase) to verify the provided context and find anything missing in the repository. Call it from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed.
-Produce a design and a step-by-step implementation plan for this task. Write your response in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
-
-Response budget:
-- target 300-600 words; hard maximum 1000 words;
-- simple task (1-2 files, no new interfaces or migrations): 300-400 words;
-- do not restate the issue or existing code;
-- do not paste whole files, full diffs, or long code blocks; code is allowed only as fragments of 5-10 lines and only when absolutely necessary.
-
-Response structure: a short solution description, files and functions to change, a numbered plan, risks, and verification criteria.
-
-Exploration budget:
-- gather context with at most 20 tool calls; prefer the scout brief and code-search over broad shell exploration;
-- never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous (e.g. config merge-vs-replace semantics), state it as an explicit assumption and risk in the design instead;
-- if a question cannot be answered from the repository within the budget, write the design with a stated assumption rather than continuing to explore.
-
+	context = capRunes(context, maxScoutContextRunes, scoutContextTruncatedNote)
+	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every claim against actual code.
+Write your response in English — all agents communicate with each other only in English.
+Response budget: target 300-600 words; hard maximum 1000 words; simple task (1-2 files, no new interfaces or migrations): 300-400 words; do not restate the issue or existing code; do not paste whole files, full diffs, or long code blocks (code fragments of 5-10 lines only when necessary).
+Exploration budget: at most 20 tool calls; prefer the scout brief and code-search over broad shell exploration; never repeat an identical search; never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous, state an explicit assumption and risk in the design and write the design with a stated assumption rather than continuing to explore. Follow your role instructions for the full rules.
 ⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)
 	return b
 }
 
-// buildCoderBrief assembles the coder prompt. The prefix up to the "Feedback"
-// section is identical across iterations 1..N of one task (task data and plan
-// do not change between iterations), so only the feedback tail invalidates the
-// KV cache on review-loop iterations. The coder-mid escalation level gets an
-// extra reasoning-discipline note appended at the very end — after the feedback
-// tail — so the cacheable prefix stays byte-identical to the base-coder brief.
+// buildCoderBrief assembles the coder prompt. The prefix up to the "Current
+// feedback" section is identical across iterations 1..N of one task (task data
+// and plan do not change between iterations), so only the feedback tail
+// invalidates the KV cache on review-loop iterations. The caller passes only the
+// latest unresolved feedback (not a growing transcript); the coder-mid
+// escalation level gets an extra reasoning-discipline note appended at the very
+// end — after the feedback tail — so the cacheable prefix stays byte-identical
+// to the base-coder brief.
 func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions, agent string) string {
 	plan := designPlan
 	if strings.TrimSpace(plan) == "" {
 		plan = "No architect plan is required — implement the task directly from the issue description."
 	}
-	b := `You are the implementation coder. First check whether the task is already implemented in the repository. If it is and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the current workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
+	plan = capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
+	b := `You are the implementation coder. If the task is already implemented and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English.
 Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
-When the plan does not name the exact files or you need to locate existing patterns and call sites, use the code-search MCP tool (search_codebase) from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, then read the matched files to verify before editing.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, then read matched files to verify before editing. At most 20 tool calls; never repeat an identical tool call; never empirically probe external tools — state assumptions in your report.
 
 ⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`
 	if conventions != "" {
@@ -423,7 +526,7 @@ When the plan does not name the exact files or you need to locate existing patte
 	}
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nImplementation plan (architect):\n%s", index, title, body, plan)
 	if feedback != "" {
-		b += "\n\nFeedback and errors from previous iterations:\n" + feedback
+		b += "\n\nFeedback and errors from previous iterations:\n" + capRunes(feedback, maxFeedbackRunes, feedbackTruncatedNote)
 	}
 	if agent == coderAgentMid {
 		b += "\n\nReasoning discipline: keep your internal thinking focused and linear. Once you verify a file and decide on an edit, apply it immediately — never re-verify or re-derive the same logic multiple times inside your reasoning block."
@@ -431,12 +534,36 @@ When the plan does not name the exact files or you need to locate existing patte
 	return b
 }
 
-// collectReviewDiff gathers the branch diff (stat + full patch) against
+// composeCoderFeedback combines the persistent human revision requests (present
+// only for ai-revise tasks) with the latest transient stage feedback. Transient
+// feedback (reviewer findings, CI or fast-gate errors) is replaced on every
+// round rather than accumulated, so the coder sees only current unresolved
+// items. buildCoderBrief caps the combined result at maxFeedbackRunes.
+func composeCoderFeedback(humanFeedback, feedback string) string {
+	feedback = strings.TrimSpace(feedback)
+	if humanFeedback == "" {
+		return feedback
+	}
+	humanPart := "[human-review]\n" + capRunes(humanFeedback, maxFeedbackRunes/2, feedbackTruncatedNote) + "\n"
+	if feedback == "" {
+		return humanPart
+	}
+	return humanPart + "\n" + feedback
+}
+
+// reviewDiffPath is where the complete patch for the current review is written.
+// It lives inside .git so the coder's `git add -A` can never stage it.
+func reviewDiffPath(ws string) string {
+	return filepath.Join(ws, ".git", "ai-review.diff")
+}
+
+// collectReviewDiff gathers the full branch diff (stat + compact patch) against
 // origin/main so the reviewer receives ready-made context in its brief instead
 // of exploring the repository with git itself. It falls back to main...HEAD when
 // origin/main is not available (e.g. isolated test workspaces) and returns ""
-// when neither ref resolves. The combined output is capped at 12000 runes to
-// keep the brief small and the stage fast.
+// when neither ref resolves. The complete patch is also written to
+// reviewDiffPath(ws); the inline copy is capped at maxDiffBriefRunes and cut at
+// a hunk/file boundary rather than mid-hunk.
 func collectReviewDiff(ctx context.Context, token, ws string) string {
 	ref := "origin/main...HEAD"
 	stat, err := runGit(ctx, token, ws, "diff", "--stat", ref)
@@ -451,42 +578,122 @@ func collectReviewDiff(ctx context.Context, token, ws string) string {
 	if err != nil {
 		return ""
 	}
-	combined := "Diff stat:\n" + stat + "\n\nFull diff:\n" + diff
-	const truncNote = "\n... (diff truncated; use read/git show for remaining files)"
-	if r := []rune(combined); len(r) > 12000 {
-		combined = string(r[:12000]) + truncNote
-	}
-	return combined
+	return formatReviewDiff(ws, stat, diff)
 }
 
-// buildReviewerBrief assembles the reviewer prompt. The issue title/body and a
-// pre-collected git diff are embedded so the reviewer can start judging right
-// away instead of searching the whole repository; the checklist and the output
-// budget are deliberately narrow to keep the stage fast. Layout follows the
-// prefix-cache scheme: static instructions, then repository conventions, then
-// the task, and only at the end the diff (and the re-iteration note).
-func buildReviewerBrief(index int64, title, body, diffContext, conventions string, iteration int) string {
+// collectReviewDeltaDiff gathers the changes introduced since the previously
+// reviewed commit (iteration > 1). It falls back to the full branch diff when
+// the previous commit is unknown or no longer resolvable.
+func collectReviewDeltaDiff(ctx context.Context, token, ws, fromSHA string) string {
+	if strings.TrimSpace(fromSHA) == "" {
+		return collectReviewDiff(ctx, token, ws)
+	}
+	ref := fromSHA + "..HEAD"
+	stat, err := runGit(ctx, token, ws, "diff", "--stat", ref)
+	if err != nil {
+		return collectReviewDiff(ctx, token, ws)
+	}
+	diff, err := runGit(ctx, token, ws, "diff", ref)
+	if err != nil {
+		return collectReviewDiff(ctx, token, ws)
+	}
+	return formatReviewDiff(ws, stat, diff)
+}
+
+// formatReviewDiff renders the reviewer-facing diff block, saves the complete
+// patch to reviewDiffPath(ws), and caps the inline diff at maxDiffBriefRunes
+// without splitting a hunk or a file.
+func formatReviewDiff(ws, stat, diff string) string {
+	fullPath := reviewDiffPath(ws)
+	if err := os.WriteFile(fullPath, []byte(diff), 0o644); err != nil {
+		slog.Warn("write full review diff", "path", fullPath, "error", err)
+		fullPath = ""
+	}
+	prefix := "Diff stat:\n" + stat + "\n\nFull diff:\n"
+	budget := maxDiffBriefRunes - len([]rune(prefix))
+	if budget < 2000 {
+		budget = 2000
+	}
+	compact, truncated := truncateDiffAtHunk(diff, budget)
+	var b strings.Builder
+	b.WriteString(prefix)
+	b.WriteString(compact)
+	if truncated {
+		if compact != "" {
+			b.WriteString("\n")
+		}
+		if fullPath != "" {
+			b.WriteString(diffTruncatedNote)
+		} else {
+			b.WriteString("... (diff truncated)")
+		}
+	}
+	if fullPath != "" {
+		b.WriteString("\nFull diff saved to: " + fullPath)
+	}
+	return b.String()
+}
+
+// truncateDiffAtHunk caps a unified diff at maxRunes, keeping only complete
+// files/hunks that fit within the limit. When even the first hunk does not fit
+// it returns "" (the caller still has the full diff file path) instead of
+// cutting a hunk in half.
+func truncateDiffAtHunk(diff string, maxRunes int) (string, bool) {
+	r := []rune(diff)
+	if len(r) <= maxRunes {
+		return diff, false
+	}
+	head := string(r[:maxRunes])
+	best := ""
+	for _, marker := range []string{"\ndiff --git ", "\n@@ "} {
+		if before, _, ok := strings.CutLast(head, marker); ok && len(before) > len(best) {
+			best = before
+		}
+	}
+	if best == "" {
+		return "", true
+	}
+	best = strings.TrimRight(best, "\n")
+	if !strings.Contains(best, "\n@@ ") {
+		return "", true
+	}
+	return best, true
+}
+
+// buildReviewerBrief assembles the reviewer prompt. The issue title/body, the
+// design intent and the previous iteration's findings are embedded so the
+// reviewer can judge the change against the requirements and verify that
+// earlier findings were resolved; the diff is rendered by collectReviewDiff /
+// collectReviewDeltaDiff. The full checklist and output rules live in the
+// reviewer role definition; the compact reminder here keeps fallback runs
+// functional. Layout follows the prefix-cache scheme: static instructions, then
+// repository conventions, then the task, then design intent and previous
+// findings, and only at the end the diff and the re-iteration note.
+func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conventions, previousFindings string, iteration int) string {
 	diffBlock := strings.TrimSpace(diffContext)
 	if diffBlock == "" {
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
 	}
-	b := `You are a code inspector, not a test runner. A CI runner already runs the test suite. Do NOT run tests, builds, benchmarks, stress tests or linters. Use the code-search MCP tool (search_codebase) to check the direct call sites of changed functions and layer boundaries — a few focused queries are enough; do not walk the whole repository. Call it from Code Mode (execute) as: await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, and verify every finding by reading the matched files.
-
-Review checklist — keep strict control over both defects and code quality:
-- Bugs & correctness: logic errors, misunderstood requirements, edge cases and boundaries, nil handling (pointers/maps/slices/interfaces/channels), error propagation and wrapping, concurrency races, resource leaks, security, broken call sites, missing or stale tests.
-- Code cleanliness & architecture: clear responsibilities (SRP), DRY (no duplicated logic), low coupling, clean public APIs, layered architecture boundaries (business logic must not leak into transport, handlers, CLI or raw SQL), idiomatic Go naming and conventions.
-
-Write concisely and to the point — aim for 300-500 words — with exact file:line references and a concrete suggested fix for every finding; do not restate the diff. Separate blocking defects from nits.
-
-Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language. Keep code, paths, identifiers and quoted output verbatim.
+	b := `You are a code inspector, not a test runner: a CI runner already runs the tests. Do NOT run tests, builds, benchmarks, stress tests or linters. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every finding by reading the matched files.
+Review Bugs & correctness (logic errors, edge cases, nil handling, error propagation, races, leaks, security, missing tests) and Code cleanliness & architecture (SRP, DRY, low coupling, layered architecture). At most 20 tool calls; never repeat identical calls or probe external tools. Follow your role instructions for the full rules.
+Write concisely — aim for 300-500 words — with file:line references and a concrete suggested fix per finding; separate blocking defects from nits; do not restate the diff.
+Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
 End strictly with one verdict: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`
 	if conventions != "" {
 		b += "\n\nRepository conventions & architecture:\n" + conventions
 	}
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s", index, title, body)
+	if plan := strings.TrimSpace(designPlan); plan != "" {
+		b += "\n\nDesign intent (architect plan — judge the implementation against it):\n" + capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
+	} else {
+		b += "\n\nDesign intent: no architect plan was produced (simple task) — judge against the issue requirements."
+	}
+	if findings := strings.TrimSpace(previousFindings); findings != "" && iteration > 1 {
+		b += "\n\nFindings from the previous review iteration (verify each is resolved; do not repeat resolved items):\n" + capRunes(findings, maxFeedbackRunes, findingsTruncatedNote)
+	}
 	b += "\n\nChanges to review (git diff):\n" + diffBlock
 	if iteration > 1 {
-		b += fmt.Sprintf("\n\nIteration %d: verify that the previous iteration's findings are fixed without new bugs or architectural workarounds; do not open an endless loop of minor nits when the code is clean and meets the criteria.\n", iteration)
+		b += fmt.Sprintf("\n\nIteration %d: the diff covers changes since the previous reviewed commit (or the full branch diff if a delta was unavailable). Verify that every item from the previous iteration's findings is fixed without new bugs or architectural workarounds; do not open an endless loop of minor nits when the code is clean and meets the criteria.\n", iteration)
 	}
 	return b
 }

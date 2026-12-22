@@ -152,11 +152,13 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	}
 
 	branch := fmt.Sprintf("ai/issue-%d", index)
-	var designPlan, scoutContext, coderReport, reviewerOutput, feedback string
+	var designPlan, scoutContext, coderReport, reviewerOutput, feedback, previousReviewFindings string
+	var humanFeedback, prevReviewedSHA string
 
 	// ai-revise: resolve the open PR (the webhook may carry only the issue
-	// number), collect the human's review comments and seed them as the coder's
-	// initial feedback before entering the iteration loop. The branch already
+	// number), collect the human's review comments and keep them as the coder's
+	// revision requirements (prepended to the latest stage feedback) and as the
+	// reviewer's design intent. The branch already
 	// carries the previous session's commits, so initialTree differs from
 	// origin/main and the existing stalledOnEarlierChanges logic covers a coder
 	// iteration that makes no progress.
@@ -172,10 +174,9 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			prIndex = found
 		}
 		o.setRunningStage(t.key, "collecting human feedback", "")
-		humanFeedback, n := o.collectHumanFeedback(client, owner, repo, index, prIndex)
-		if strings.TrimSpace(humanFeedback) != "" {
-			feedback = "[human-review]\n" + humanFeedback + "\n"
-		}
+		var n int
+		humanFeedback, n = o.collectHumanFeedback(client, owner, repo, index, prIndex)
+		humanFeedback = strings.TrimSpace(humanFeedback)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Доработка по метке ai-revise: подхвачено %d замечаний/ревью человека (PR #%d). Запускаю кодера.", n, prIndex))
 	}
 
@@ -281,7 +282,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		}
 
 		coderAgent := selectCoderAgent(iteration)
-		coderBrief := buildCoderBrief(index, title, body, designPlan, feedback, conventions, coderAgent)
+		coderBrief := buildCoderBrief(index, title, body, designPlan, composeCoderFeedback(humanFeedback, feedback), conventions, coderAgent)
 
 		// Capture the base tree before the coder run so changes are decided by
 		// comparing repository tree content, not just whether HEAD moved. A coder
@@ -362,7 +363,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 			commentIssue(client, owner, repo, index, fmt.Sprintf(
 				"⚡ Локальная проверка (gofmt / go vet) не пройдена — пропускаю CI и возвращаю кодеру (итерация %d).", iteration))
-			feedback += "\n[fast-gate]\n" + gateFeedback + "\n"
+			feedback = "[fast-gate]\n" + gateFeedback + "\n"
 			continue
 		}
 
@@ -385,7 +386,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			slog.Warn("CI failed, returning to coder", "iteration", iteration, "feedback", ciFeedback)
 			ciRuns.WithLabelValues(repo, "failure").Inc()
 			commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ CI не прошёл. Возвращаюсь к кодеру (итерация %d).", iteration))
-			feedback += ciFeedback
+			feedback = ciFeedback
 			continue
 		case "none":
 			slog.Info("no CI configured, skipping CI")
@@ -404,10 +405,22 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			commentIssue(client, owner, repo, index, "✅ CI прошёл.")
 		}
 
-		// Reviewer: hand it the issue context and a pre-collected diff so it can
-		// judge immediately instead of exploring the repository itself.
-		diffCtx := collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
-		revBrief := buildReviewerBrief(index, title, body, diffCtx, conventions, iteration)
+		// Reviewer: hand it the issue context, design intent, previous findings and
+		// a pre-collected diff so it can judge immediately instead of exploring the
+		// repository itself. From iteration 2 on, the diff is the delta since the
+		// previous reviewed commit; collectReviewDeltaDiff falls back to the full
+		// branch diff when that commit is not resolvable.
+		var diffCtx string
+		if iteration > 1 && prevReviewedSHA != "" {
+			diffCtx = collectReviewDeltaDiff(ctx, o.cfg.GiteaToken, ws, prevReviewedSHA)
+		} else {
+			diffCtx = collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
+		}
+		designIntent := designPlan
+		if strings.TrimSpace(designIntent) == "" && humanFeedback != "" {
+			designIntent = "Human revision requests:\n" + humanFeedback
+		}
+		revBrief := buildReviewerBrief(index, title, body, designIntent, diffCtx, conventions, previousReviewFindings, iteration)
 		// Post the stage transition unconditionally: CI may be absent, timed out
 		// or have failed to poll, and without this comment the task looks stalled
 		// until the reviewer's first heartbeat or verdict.
@@ -427,6 +440,8 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("ревьюер", revErr))
 		}
 		reviewerOutput = revOut
+		previousReviewFindings = revOut
+		prevReviewedSHA = headSHA
 		v := parseVerdict(revOut)
 		slog.Info("reviewer done", "iteration", iteration, "verdict", v)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Ревьюер (итерация %d): %s.", iteration, v))
@@ -466,7 +481,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 					}
 					commentIssue(client, owner, repo, index, fmt.Sprintf(
 						"❌ CI завершился с ошибкой на финальной проверке (итерация %d). Возвращаю изменения кодеру.", iteration))
-					feedback += fmt.Sprintf("[ci-gate] CI упал после одобрения ревьюера:\n%s\n", gateFeedback)
+					feedback = fmt.Sprintf("[ci-gate] CI упал после одобрения ревьюера:\n%s\n", gateFeedback)
 					continue
 				default:
 					// Still pending when the gate budget ran out — fail-safe: better a
@@ -513,7 +528,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						commentIssue(client, owner, repo, index, fmt.Sprintf(
 							"⚠️ Ветка main обновилась, возник конфликт в файлах (%s). Возвращаю кодеру для разрешения конфликта (итерация %d).",
 							strings.Join(conflictFiles, ", "), iteration+1))
-						feedback += fmt.Sprintf("\n[rebase-conflict] Branch main was updated while this task was running, causing merge conflicts in:\n- %s\nResolve all conflict markers (<<<<<<< / ======= / >>>>>>>) in the working tree while preserving both the main branch changes and this issue's implementation, then run go test and go vet.\n", strings.Join(conflictFiles, "\n- "))
+						feedback = fmt.Sprintf("[rebase-conflict] Branch main was updated while this task was running, causing merge conflicts in:\n- %s\nResolve all conflict markers (<<<<<<< / ======= / >>>>>>>) in the working tree while preserving both the main branch changes and this issue's implementation, then run go test and go vet.\n", strings.Join(conflictFiles, "\n- "))
 						continue
 					}
 				case rebased:
@@ -525,7 +540,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						} else {
 							commentIssue(client, owner, repo, index, fmt.Sprintf(
 								"⚡ Локальная проверка (gofmt / go vet) после ребейза на свежий main не пройдена — возвращаю кодеру (итерация %d).", iteration))
-							feedback += "\n[fast-gate-after-rebase]\n" + gateFeedback + "\n"
+							feedback = "[fast-gate-after-rebase]\n" + gateFeedback + "\n"
 							continue
 						}
 					}
@@ -576,7 +591,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 								} else {
 									commentIssue(client, owner, repo, index, fmt.Sprintf(
 										"⚠️ CI не прошёл после ребейза на свежий main. Возвращаю кодеру (итерация %d).", iteration))
-									feedback += rebaseFb
+									feedback = rebaseFb
 									continue
 								}
 							}
@@ -603,7 +618,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			slog.Warn("reviewer requested changes", "iteration", iteration, "verdict", v.String())
 			reviewLoops.WithLabelValues(repo).Inc()
 			commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Запускаю кодера с замечаниями ревьюера (итерация %d).", iteration+1))
-			feedback += fmt.Sprintf("[reviewer] %s\n", revOut)
+			feedback = fmt.Sprintf("[reviewer] %s\n", revOut)
 		}
 	}
 

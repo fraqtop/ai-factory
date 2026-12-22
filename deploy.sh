@@ -13,6 +13,8 @@
 #   * минимальный ~/.config/opencode/opencode.json с MCP-сервером code-search
 #   * роли opencode из deploy/opencode/: agents/*.md, AGENTS.md, skills/
 #     (идемпотентная копия в ~/.config/opencode/, лишние файлы рядом не трогает)
+#   * ~/.config/opencode/headless: отдельный config dir для headless-ролей
+#     оркестратора (симлинки на agents/ и opencode.json, без глобального AGENTS.md)
 #
 # Ручные шаги (мастер Gitea, токены runner/API, webhook, LLM-провайдер)
 # невозможно автоматизировать — они описаны в README.md.
@@ -385,6 +387,14 @@ done
 sync_file "$ROLES_SRC/AGENTS.md" "$ROLES_DST/AGENTS.md"
 cp -a "$ROLES_SRC/skills/." "$ROLES_DST/skills/"
 echo "  skills/ — развёрнуты из репозитория."
+# Headless-конфиг для оркестратора: отдельный config dir без глобального AGENTS.md,
+# чтобы интерактивные инструкции не попадали в контекст 64k-ролей. Симлинки
+# указывают на уже развёрнутые agents/ и opencode.json.
+HEADLESS_DIR="$ROLES_DST/headless"
+mkdir -p "$HEADLESS_DIR"
+ln -sfn ../agents "$HEADLESS_DIR/agents"
+ln -sfn ../opencode.json "$HEADLESS_DIR/opencode.json"
+echo "  headless/ — конфиг для headless-ролей оркестратора."
 
 # --- 16. Итог -------------------------------------------------------------------------------
 log "Проверка оркестратора"

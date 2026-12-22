@@ -61,7 +61,8 @@ cd ai-factory
 12. systemd user-юнит `ai-orchestrator.service` + `loginctl enable-linger` + запуск.
 13. Shell-команды `ailogs`, `aires-orc`, `aires-mcp`, `aires-ind`, `aires-all` — идемпотентно добавляет `source <repo>/ai-factory.sh` в `~/.bashrc`.
 14. Минимальный `~/.config/opencode/opencode.json` с MCP-сервером `code-search`.
-15. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
+15. Роли opencode (`agents/*.md`, `AGENTS.md`, `skills/`) и `~/.config/opencode/headless` (симлинки на `agents/` и `opencode.json`, без глобального `AGENTS.md`) — канонический источник в `deploy/opencode/`.
+16. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
 
 ## Ручные шаги после деплоя
 
@@ -110,6 +111,15 @@ cd ai-factory
 `./deploy.sh` (шаг 15 копирует их в `~/.config/opencode/`, лишние файлы рядом не
 трогает). Правка живых файлов в `~/.config/opencode/agents/` без переноса в репозиторий
 будет потеряна при следующем запуске deploy.sh.
+
+Для headless-агентов оркестратор дополнительно создаёт отдельный конфиг-каталог
+`~/.config/opencode/headless` (симлинки на `agents/` и `opencode.json`, но без
+глобального `AGENTS.md`) и передаёт `OPENCODE_CONFIG_DIR` + `OPENCODE_CONFIG_CONTENT`
+с `policies`, отключающими плагины `context-mode`, `arkive-compact` и
+`@opencode-cockpit/subagents` — так системный промпт и набор инструментов не
+раздуваются на 64k-контекстных моделях. Если каталога нет, оркестратор пишет
+предупреждение в лог и откатывается на глобальный конфиг (плагины всё равно
+отключаются). Переопределить путь можно через `OPENCODE_HEADLESS_CONFIG_DIR`.
 
 Без провайдера пайплайн не запустится (модель недоступна), но сам оркестратор и Gitea
 будут работать.
@@ -189,7 +199,8 @@ OPENCODE_DB=~/.local/share/ai-factory/opencode.db opencode session list --standa
 ```
 
 Конфиг, агенты, скиллы, MCP и провайдеры по-прежнему читаются из
-`~/.config/opencode` — отдельная база хранит только сессии.
+`~/.config/opencode` (headless-роли — из `~/.config/opencode/headless`) — отдельная
+база хранит только сессии.
 
 ## Диагностика
 

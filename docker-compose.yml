@@ -28,7 +28,7 @@ services:
       # Gitea 28 egress policy: webhooks may only call explicitly allowed hosts.
       # Docker bridge gateway (host orchestrator on :8090) must be an explicit CIDR;
       # the old "*" pattern is rejected at parse time and matches nothing.
-      - GITEA__security__ALLOWED_HOST_LIST=172.17.0.0/16,192.168.0.0/16
+      - GITEA__security__ALLOWED_HOST_LIST=172.17.0.0/16,192.168.0.0/16,192.168.137.2/32
     ports:
       - "3000:3000"
       - "2222:22"

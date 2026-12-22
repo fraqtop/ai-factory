@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -163,7 +165,7 @@ func TestFormatCoderReportComment(t *testing.T) {
 }
 
 func TestBuildReviewerBrief(t *testing.T) {
-	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "Diff stat:\n main.go | 2 +-\n", "", 1)
+	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "", "Diff stat:\n main.go | 2 +-\n", "", "", 1)
 	for _, want := range []string{
 		"Issue #9: Fix the parser",
 		"The parser panics on empty input.",
@@ -190,6 +192,143 @@ func TestBuildReviewerBrief(t *testing.T) {
 	}
 	if strings.Contains(brief, "Iteration 1") {
 		t.Error("first iteration must not carry the re-review focus note")
+	}
+}
+
+// TestBuildReviewerBriefDesignIntentAndFindings asserts the reviewer receives
+// the architect's design intent on every iteration and previous findings on
+// re-review iterations only.
+func TestBuildReviewerBriefDesignIntentAndFindings(t *testing.T) {
+	first := buildReviewerBrief(9, "Fix parser", "Body", "Design intent marker", "diff", "", "earlier finding", 1)
+	if !strings.Contains(first, "Design intent (architect plan") || !strings.Contains(first, "Design intent marker") {
+		t.Error("reviewer brief must contain the design intent")
+	}
+	if strings.Contains(first, "Findings from the previous review iteration") {
+		t.Error("iteration 1 must not carry previous findings")
+	}
+	second := buildReviewerBrief(9, "Fix parser", "Body", "Design intent marker", "diff", "", "Finding A: x.go:1 broken", 2)
+	if !strings.Contains(second, "Findings from the previous review iteration") || !strings.Contains(second, "Finding A: x.go:1 broken") {
+		t.Error("iteration > 1 must carry the previous iteration's findings")
+	}
+	noPlan := buildReviewerBrief(9, "Fix parser", "Body", "   ", "diff", "", "", 1)
+	if !strings.Contains(noPlan, "no architect plan was produced") {
+		t.Error("empty design plan must produce the fallback note")
+	}
+}
+
+// TestBriefHandoffCaps asserts every large handoff embedded in a brief is
+// bounded and marked with its truncation note.
+func TestBriefHandoffCaps(t *testing.T) {
+	bigScout := strings.Repeat("s", maxScoutContextRunes+500)
+	arch := buildArchitectBrief(1, "T", "B", "repo", bigScout, "")
+	if !strings.Contains(arch, scoutContextTruncatedNote) || strings.Contains(arch, bigScout) {
+		t.Error("oversized scout context must be capped in the architect brief")
+	}
+	bigPlan := strings.Repeat("p", maxArchitectPlanRunes+500)
+	coder := buildCoderBrief(1, "T", "B", bigPlan, "", "", defaultCoderAgent)
+	if !strings.Contains(coder, planTruncatedNote) || strings.Contains(coder, bigPlan) {
+		t.Error("oversized design plan must be capped in the coder brief")
+	}
+	reviewer := buildReviewerBrief(1, "T", "B", bigPlan, "diff", "", "", 1)
+	if !strings.Contains(reviewer, planTruncatedNote) || strings.Contains(reviewer, bigPlan) {
+		t.Error("oversized design plan must be capped in the reviewer brief")
+	}
+	bigFeedback := strings.Repeat("f", maxFeedbackRunes+500)
+	coder = buildCoderBrief(1, "T", "B", "plan", bigFeedback, "", defaultCoderAgent)
+	if !strings.Contains(coder, feedbackTruncatedNote) || strings.Contains(coder, bigFeedback) {
+		t.Error("oversized transient feedback must be capped in the coder brief")
+	}
+	bigFindings := strings.Repeat("g", maxFeedbackRunes+500)
+	reviewer = buildReviewerBrief(1, "T", "B", "plan", "diff", "", bigFindings, 2)
+	if !strings.Contains(reviewer, findingsTruncatedNote) || strings.Contains(reviewer, bigFindings) {
+		t.Error("oversized previous findings must be capped in the reviewer brief")
+	}
+}
+
+// TestComposeCoderFeedback asserts human revision requests persist while the
+// transient stage feedback stays a single latest block.
+func TestComposeCoderFeedback(t *testing.T) {
+	if got := composeCoderFeedback("", "  [reviewer] latest  "); got != "[reviewer] latest" {
+		t.Errorf("feedback-only composition = %q", got)
+	}
+	if got := composeCoderFeedback("", ""); got != "" {
+		t.Errorf("empty composition = %q, want empty", got)
+	}
+	got := composeCoderFeedback("fix API", "[reviewer] latest")
+	for _, want := range []string{"[human-review]\nfix API", "[reviewer] latest"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("composed feedback missing %q:\n%s", want, got)
+		}
+	}
+	long := strings.Repeat("h", maxFeedbackRunes*2)
+	got = composeCoderFeedback(long, "[reviewer] latest")
+	if !strings.Contains(got, feedbackTruncatedNote) {
+		t.Error("oversized human feedback must be capped")
+	}
+	if !strings.Contains(got, "[reviewer] latest") {
+		t.Error("latest stage feedback must survive after capped human feedback")
+	}
+}
+
+func envValue(env []string, key string) (string, int) {
+	val := ""
+	count := 0
+	prefix := key + "="
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, prefix); ok {
+			val = v
+			count++
+		}
+	}
+	return val, count
+}
+
+// TestOpencodeEnvHeadlessConfigAndPolicies asserts headless runs use the
+// dedicated config dir, deny the bloating plugins, disable project config, and
+// overwrite any inherited values for those variables.
+func TestOpencodeEnvHeadlessConfigAndPolicies(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "opencode.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENCODE_HEADLESS_CONFIG_DIR", dir)
+	t.Setenv("OPENCODE_CONFIG_DIR", "/old/config")
+	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"old":true}`)
+	t.Setenv("OPENCODE_DISABLE_PROJECT_CONFIG", "0")
+
+	env := opencodeEnv()
+	if v, n := envValue(env, "OPENCODE_DISABLE_PROJECT_CONFIG"); v != "1" || n != 1 {
+		t.Errorf("OPENCODE_DISABLE_PROJECT_CONFIG = (%q, %d), want (\"1\", 1)", v, n)
+	}
+	if v, n := envValue(env, "OPENCODE_CONFIG_DIR"); v != dir || n != 1 {
+		t.Errorf("OPENCODE_CONFIG_DIR = (%q, %d), want (%q, 1)", v, n, dir)
+	}
+	content, n := envValue(env, "OPENCODE_CONFIG_CONTENT")
+	if n != 1 {
+		t.Fatalf("OPENCODE_CONFIG_CONTENT count = %d, want 1", n)
+	}
+	for _, plugin := range []string{"context-mode", "arkive-compact", "@opencode-cockpit/subagents"} {
+		if !strings.Contains(content, `"resource":"`+plugin+`"`) || !strings.Contains(content, `"action":"plugin.use"`) {
+			t.Errorf("policies must deny %s, got %s", plugin, content)
+		}
+	}
+}
+
+// TestOpencodeEnvFallbackWhenHeadlessDirMissing asserts a safe fallback to the
+// default config location (no OPENCODE_CONFIG_DIR override) when the headless
+// dir has not been provisioned yet.
+func TestOpencodeEnvFallbackWhenHeadlessDirMissing(t *testing.T) {
+	t.Setenv("OPENCODE_HEADLESS_CONFIG_DIR", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("OPENCODE_CONFIG_DIR", "/old/config")
+	env := opencodeEnv()
+	if v, n := envValue(env, "OPENCODE_CONFIG_DIR"); n != 0 {
+		t.Errorf("OPENCODE_CONFIG_DIR = (%q, %d), want absent on fallback", v, n)
+	}
+	if content, n := envValue(env, "OPENCODE_CONFIG_CONTENT"); n != 1 || !strings.Contains(content, "plugin.use") {
+		t.Errorf("policies must still apply on fallback, got (%q, %d)", content, n)
 	}
 }
 
@@ -296,7 +435,7 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
-		"reviewer":  buildReviewerBrief(1, "Title", "Body", "diff context", "", 1),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
 	}
 	for name, brief := range briefs {
 		if strings.ContainsFunc(brief, func(r rune) bool { return unicode.Is(unicode.Cyrillic, r) }) {
@@ -313,7 +452,7 @@ func TestAgentBriefsMentionCodeSearch(t *testing.T) {
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
-		"reviewer":  buildReviewerBrief(1, "Title", "Body", "diff context", "", 1),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
 	}
 	for name, brief := range briefs {
 		if !strings.Contains(brief, "search_codebase") {

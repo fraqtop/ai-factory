@@ -865,6 +865,20 @@ func runTestGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
+// runTestGitOut is runTestGit returning stdout for assertions on git output.
+func runTestGitOut(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	full := append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)
+	cmd := exec.Command("git", full...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git %v: %v", args, err)
+	}
+	return string(out)
+}
+
 // TestBootstrapEmptyRepo asserts the empty-repo bootstrap: a commit-less clone
 // gets one initial commit on main pushed to origin; a workspace that already
 // has commits is left untouched; the call is idempotent.
@@ -1236,8 +1250,9 @@ func TestCollectReviewDiff(t *testing.T) {
 	}
 }
 
-// TestCollectReviewDiffTruncation asserts the 12000-rune cap and the
-// truncation note appended to oversized diffs.
+// TestCollectReviewDiffTruncation asserts the compact-diff cap, the inline
+// truncation note, and that the complete patch is preserved inside .git (never
+// staged by the coder's git add -A).
 func TestCollectReviewDiffTruncation(t *testing.T) {
 	ws := t.TempDir()
 	runTestGit(t, ws, "init", "-b", "main")
@@ -1259,19 +1274,94 @@ func TestCollectReviewDiffTruncation(t *testing.T) {
 	runTestGit(t, ws, "commit", "-m", "big")
 
 	got := collectReviewDiff(t.Context(), "", ws)
-	const note = "\n... (diff truncated; use read/git show for remaining files)"
-	if !strings.HasSuffix(got, note) {
-		t.Error("oversized diff must end with the truncation note")
+	if !strings.Contains(got, diffTruncatedNote) {
+		t.Errorf("oversized diff must contain the truncation note:\n%s", got)
 	}
-	if n := len([]rune(strings.TrimSuffix(got, note))); n != 12000 {
-		t.Errorf("truncated diff has %d runes before the note, want 12000", n)
+	fullPath := reviewDiffPath(ws)
+	if !strings.Contains(got, "Full diff saved to: "+fullPath) {
+		t.Errorf("brief must point to the full diff file %s:\n%s", fullPath, got)
+	}
+	full, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatalf("read full review diff: %v", err)
+	}
+	if !strings.Contains(string(full), "+line 19999") {
+		t.Error("full review diff file must contain the complete patch")
+	}
+	if strings.Contains(got, "+line 0") || strings.Contains(got, "+line 19999") {
+		t.Error("an oversized single hunk must not be inlined partially")
+	}
+	if status := runTestGitOut(t, ws, "status", "--porcelain"); strings.TrimSpace(status) != "" {
+		t.Errorf("review diff file must not appear as a working-tree change: %q", status)
+	}
+}
+
+// TestTruncateDiffAtHunk asserts the inline diff is cut only at file or hunk
+// boundaries, and that a single oversized hunk yields no inline diff.
+func TestTruncateDiffAtHunk(t *testing.T) {
+	diff := "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b b/b\n@@ -1 +1 @@\n-old2\n+new2\n"
+	limit := strings.Index(diff, "diff --git a/b") + len("\ndiff --git a/b b") // mid second file header
+	compact, truncated := truncateDiffAtHunk(diff, limit)
+	if !truncated {
+		t.Fatal("oversized diff must be reported as truncated")
+	}
+	if want := "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new"; compact != want {
+		t.Errorf("compact diff = %q, want complete first file %q", compact, want)
+	}
+
+	oneHunk := "diff --git a/big b/big\n@@ -0,0 +1,2 @@\n+line1\n+line2\n"
+	if compact, truncated := truncateDiffAtHunk(oneHunk, 50); !truncated || compact != "" {
+		t.Errorf("truncateDiffAtHunk(single oversized hunk) = (%q, %v), want (\"\", true)", compact, truncated)
+	}
+	if compact, truncated := truncateDiffAtHunk(oneHunk, len([]rune(oneHunk))); truncated || compact != oneHunk {
+		t.Errorf("diff within budget must be returned unchanged, got (%q, %v)", compact, truncated)
+	}
+}
+
+// TestCollectReviewDeltaDiff asserts iteration > 1 gets only the changes since
+// the previously reviewed commit, and falls back to the full branch diff when
+// that commit is unknown.
+func TestCollectReviewDeltaDiff(t *testing.T) {
+	ws := t.TempDir()
+	runTestGit(t, ws, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("line1\n"), 0o644); err != nil {
+		t.Fatalf("write base file: %v", err)
+	}
+	runTestGit(t, ws, "add", ".")
+	runTestGit(t, ws, "commit", "-m", "base")
+	runTestGit(t, ws, "checkout", "-b", "feature")
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatalf("write first change: %v", err)
+	}
+	runTestGit(t, ws, "commit", "-am", "first change")
+	firstSHA := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "HEAD"))
+	if err := os.WriteFile(filepath.Join(ws, "a.txt"), []byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatalf("write second change: %v", err)
+	}
+	runTestGit(t, ws, "commit", "-am", "second change")
+
+	delta := collectReviewDeltaDiff(t.Context(), "", ws, firstSHA)
+	if !strings.Contains(delta, "+line3") || strings.Contains(delta, "+line2") {
+		t.Errorf("delta diff must contain only the second change, got:\n%s", delta)
+	}
+	full, err := os.ReadFile(reviewDiffPath(ws))
+	if err != nil {
+		t.Fatalf("read full delta diff: %v", err)
+	}
+	if !strings.Contains(string(full), "+line3") {
+		t.Error("full delta diff file must contain the second change")
+	}
+
+	fallback := collectReviewDeltaDiff(t.Context(), "", ws, "deadbeefdeadbeef")
+	if !strings.Contains(fallback, "+line2") || !strings.Contains(fallback, "+line3") {
+		t.Errorf("unknown previous commit must fall back to the full branch diff, got:\n%s", fallback)
 	}
 }
 
 // TestBuildReviewerBriefChecklist asserts the brief embeds the issue context,
 // the pre-collected diff and the full bugs + cleanliness/architecture checklist.
 func TestBuildReviewerBriefChecklist(t *testing.T) {
-	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "Diff stat:\n csv.go | 3 +++\n", "", 1)
+	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "", "Diff stat:\n csv.go | 3 +++\n", "", "", 1)
 	for _, want := range []string{
 		"Issue #7: Add export",
 		"Export CSV bodies.",
@@ -1294,11 +1384,11 @@ func TestBuildReviewerBriefChecklist(t *testing.T) {
 // TestBuildReviewerBriefIterationFocus asserts that iteration > 1 adds the
 // re-review focus (verify fixes, no new bugs/workarounds, no endless nits).
 func TestBuildReviewerBriefIterationFocus(t *testing.T) {
-	first := buildReviewerBrief(1, "T", "B", "diff", "", 1)
+	first := buildReviewerBrief(1, "T", "B", "", "diff", "", "", 1)
 	if strings.Contains(first, "previous iteration") {
 		t.Error("iteration 1 must not mention the previous iteration")
 	}
-	second := buildReviewerBrief(2, "T", "B", "diff", "", 2)
+	second := buildReviewerBrief(2, "T", "B", "", "diff", "", "", 2)
 	for _, want := range []string{"Iteration 2", "previous iteration's findings", "nits"} {
 		if !strings.Contains(second, want) {
 			t.Errorf("iteration > 1 brief must mention %q", want)
@@ -1309,7 +1399,7 @@ func TestBuildReviewerBriefIterationFocus(t *testing.T) {
 // TestBuildReviewerBriefEmptyDiff asserts the fallback note when no diff could
 // be collected (e.g. git refs unavailable).
 func TestBuildReviewerBriefEmptyDiff(t *testing.T) {
-	brief := buildReviewerBrief(3, "T", "B", "   ", "", 1)
+	brief := buildReviewerBrief(3, "T", "B", "", "   ", "", "", 1)
 	if !strings.Contains(brief, "No pre-collected diff is available") {
 		t.Error("empty diffContext must produce the fallback note")
 	}
@@ -1377,7 +1467,7 @@ func TestBriefsEmbedConventions(t *testing.T) {
 		buildScoutBrief(1, "T", "B", "demo", conv),
 		buildArchitectBrief(1, "T", "B", "demo", "ctx", conv),
 		buildCoderBrief(1, "T", "B", "plan", "", conv, defaultCoderAgent),
-		buildReviewerBrief(1, "T", "B", "diff", conv, 1),
+		buildReviewerBrief(1, "T", "B", "", "diff", conv, "", 1),
 	}
 	for i, brief := range withConv {
 		if !strings.Contains(brief, "Repository conventions & architecture:\n"+conv) {
@@ -1388,7 +1478,7 @@ func TestBriefsEmbedConventions(t *testing.T) {
 		buildScoutBrief(1, "T", "B", "demo", ""),
 		buildArchitectBrief(1, "T", "B", "demo", "ctx", ""),
 		buildCoderBrief(1, "T", "B", "plan", "", "", defaultCoderAgent),
-		buildReviewerBrief(1, "T", "B", "diff", "", 1),
+		buildReviewerBrief(1, "T", "B", "", "diff", "", "", 1),
 	}
 	for i, brief := range without {
 		if strings.Contains(brief, "Repository conventions") {
