@@ -1,0 +1,13 @@
+[Unit]
+Description=sing-box (headless proxy, mixed inbound 127.0.0.1:12334)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=51200
+
+[Install]
+WantedBy=multi-user.target

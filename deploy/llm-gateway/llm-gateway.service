@@ -1,0 +1,14 @@
+[Unit]
+Description=llm-gateway (OpenAI-compatible failover proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/llm-gateway/env
+ExecStart=/home/fraq/projects/ai-factory/bin/llm-gateway -config /etc/llm-gateway/config.json
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

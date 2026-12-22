@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily sing-box subscription update
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+
+[Install]
+WantedBy=timers.target
