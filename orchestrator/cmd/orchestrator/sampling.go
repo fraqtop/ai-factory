@@ -61,17 +61,24 @@ type samplingOverride struct {
 	TopK        *int     `json:"top_k,omitempty"`
 }
 
-// apply copies every set field of ov into s.
-func (ov samplingOverride) apply(s *sampling) {
+// apply copies every set field of ov into s and reports whether any field was
+// written: an override with all fields nil (e.g. an empty or fully invalid file
+// entry) changes nothing and must not claim a source.
+func (ov samplingOverride) apply(s *sampling) bool {
+	applied := false
 	if ov.Temperature != nil {
 		s.Temperature = *ov.Temperature
+		applied = true
 	}
 	if ov.TopP != nil {
 		s.TopP = *ov.TopP
+		applied = true
 	}
 	if ov.TopK != nil {
 		s.TopK = *ov.TopK
+		applied = true
 	}
+	return applied
 }
 
 // validSamplingRange reports whether a candidate value is acceptable:
@@ -186,25 +193,25 @@ func newSamplingSettings(envRaw, file string) samplingSettings {
 }
 
 // resolve merges default < env < file for the role and reports the resolved
-// values plus the source of the highest-precedence contribution ("default",
-// "env" or "file"). ok is false when no source contributed anything (an
-// unconfigured custom agent): the caller then sends no sampling override.
+// values plus the source of the highest-precedence contribution that actually
+// wrote a field ("default", "env" or "file"): an override whose fields are all
+// nil (empty or fully invalid entry) is applied but does not claim the source.
+// ok is false when no source contributed anything (an unconfigured custom
+// agent): the caller then sends no sampling override.
 func (ss samplingSettings) resolve(role string) (s sampling, source string, ok bool) {
 	if def, found := defaultRoleSampling[role]; found {
 		s = def
 		source = "default"
 		ok = true
 	}
-	if ov, found := ss.env[role]; found {
-		ov.apply(&s)
+	if ov, found := ss.env[role]; found && ov.apply(&s) {
 		source = "env"
 		ok = true
 	}
 	fileOverrides, err := loadRoleSamplingFile(ss.file)
 	if err != nil {
 		slog.Warn("role-sampling file ignored", "error", err)
-	} else if ov, found := fileOverrides[role]; found {
-		ov.apply(&s)
+	} else if ov, found := fileOverrides[role]; found && ov.apply(&s) {
 		source = "file"
 		ok = true
 	}

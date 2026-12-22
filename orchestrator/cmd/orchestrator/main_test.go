@@ -182,6 +182,8 @@ type fakeGitea struct {
 
 	callLog  []string // ordered mutating-call log: "create-issue", "add-dep", "add-label"
 	failDeps bool     // when set, POST dependencies answers 500 (attempts still recorded)
+
+	failDepBlocker int64 // when non-zero, only POST dependencies with this blocker answer 500
 }
 
 // fakeIssue records one POST /issues invocation as the SDK sends it.
@@ -254,7 +256,7 @@ func (fg *fakeGitea) handler() http.Handler {
 			}
 			fg.callLog = append(fg.callLog, "add-dep")
 			fg.depsAdded = append(fg.depsAdded, fakeDepCall{issue: n, blocker: opt.Index, owner: opt.Owner, repo: opt.Repo})
-			if fg.failDeps {
+			if fg.failDeps || (fg.failDepBlocker != 0 && opt.Index == fg.failDepBlocker) {
 				http.Error(w, "dependency backend down", http.StatusInternalServerError)
 				return
 			}

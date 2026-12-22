@@ -316,8 +316,10 @@ func linkSubtaskDependency(ctx context.Context, cfg config, owner, repo string, 
 // be resolved) via addIssueLabel to exactly those subtasks whose dependencies
 // were all wired — only they may enter the pipeline. A dependency that still
 // fails after its retries leaves its subtask untriggered (it must not start
-// ahead of its blocker) and the returned error names the offending subtask and
-// blocker so the caller can fail the parent issue.
+// ahead of its blocker), and the failure propagates transitively: subtasks
+// downstream of an unwired blocker stay untriggered too. The returned error
+// names the offending subtask and blocker so the caller can fail the parent
+// issue.
 func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *codegitea.Client, owner, repo string, parentIndex int64, subs []decomposedSubtask, triggerLabel string) ([]int64, error) {
 	labelIDs := o.ensureRepoLabels(ctx, client, owner, repo)
 	triggerID := labelIDs[triggerLabel]
@@ -348,6 +350,9 @@ func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *cod
 
 	// Step 2: wire every dependency before any subtask can be triggered. Track
 	// the first failure so the error names the problematic subtask and blocker.
+	// A failed link propagates down the chain: a subtask whose blocker is itself
+	// not fully wired is marked unwired too (its own trigger would let it start
+	// ahead of an unfinished blocker), and the pointless network call is skipped.
 	var depErr error
 	wired := make([]bool, len(subs)) // all dependencies wired for this subtask
 	for i, st := range subs {
@@ -355,6 +360,13 @@ func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *cod
 		for _, dep := range st.DependsOn {
 			if dep < 0 || dep >= i {
 				slog.Warn("subtask dependency out of range, skipped", "issue", created[i], "dep", dep)
+				continue
+			}
+			if !wired[dep] {
+				wired[i] = false
+				if depErr == nil {
+					depErr = fmt.Errorf("subtask %q (#%d) depends on blocker #%d whose own dependency failed to wire", st.Title, created[i], created[dep])
+				}
 				continue
 			}
 			blocker := created[dep]

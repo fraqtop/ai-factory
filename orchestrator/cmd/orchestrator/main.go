@@ -598,12 +598,16 @@ func resolveOwner(login, username, name string) string {
 
 // resolveBotUser returns the username owning the configured token, or "" if it
 // cannot be determined (missing token, unreachable Gitea). Best-effort: a failed
-// lookup only means review requests are attempted and may warn.
+// lookup only means review requests are attempted and may warn. The request is
+// bounded by dependencyCheckTimeout so an unresponsive Gitea never delays the
+// HTTP server start.
 func resolveBotUser(cfg config) string {
 	if cfg.GiteaToken == "" || strings.Contains(cfg.GiteaToken, "<GITEA_API_TOKEN>") {
 		return ""
 	}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(cfg.GiteaURL, "/")+"/api/v1/user", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), dependencyCheckTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(cfg.GiteaURL, "/")+"/api/v1/user", nil)
 	if err != nil {
 		return ""
 	}

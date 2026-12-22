@@ -120,6 +120,45 @@ func TestSamplingResolvePrecedence(t *testing.T) {
 	}
 }
 
+// TestSamplingResolveNoOpFileEntryKeepsSource asserts a file entry that writes
+// nothing — an empty object or one whose fields are all dropped by range
+// validation — does not claim the "file" source: it stays "default" (or "env"
+// when env contributed), so the "agent sampling" log never lies.
+func TestSamplingResolveNoOpFileEntryKeepsSource(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "role-sampling.json")
+
+	// Empty object for the role: nothing applied, source stays "default".
+	if err := os.WriteFile(path, []byte(`{"reviewer":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, source, ok := samplingSettings{file: path}.resolve("reviewer")
+	if !ok || source != "default" || s.Temperature != 0.5 || s.TopP != 0.92 || s.TopK != 25 {
+		t.Errorf("empty file entry resolve = (%+v, %q, %v), want unchanged defaults with source %q", s, source, ok, "default")
+	}
+
+	// All fields out of range: every field is dropped by validation, so nothing
+	// is applied and the source stays "default".
+	if err := os.WriteFile(path, []byte(`{"reviewer":{"temperature":9,"top_p":-1,"top_k":-5}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, source, ok = samplingSettings{file: path}.resolve("reviewer")
+	if !ok || source != "default" || s.Temperature != 0.5 || s.TopP != 0.92 || s.TopK != 25 {
+		t.Errorf("out-of-range file entry resolve = (%+v, %q, %v), want unchanged defaults with source %q", s, source, ok, "default")
+	}
+
+	// With an env override present, a no-op file entry must not steal the
+	// source: it stays "env" with the env values.
+	env := parseRoleSamplingEnv("reviewer=0.6:0.9:30")
+	if err := os.WriteFile(path, []byte(`{"reviewer":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, source, ok = samplingSettings{env: env, file: path}.resolve("reviewer")
+	if !ok || source != "env" || s.Temperature != 0.6 || s.TopP != 0.9 || s.TopK != 30 {
+		t.Errorf("empty file entry over env resolve = (%+v, %q, %v), want env values with source %q", s, source, ok, "env")
+	}
+}
+
 func TestOpencodeArgsModel(t *testing.T) {
 	args := opencodeArgs("reviewer", "mac/qwen4-35b-a3b", "brief text")
 	idx := slices.Index(args, "--model")

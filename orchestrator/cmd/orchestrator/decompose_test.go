@@ -276,6 +276,66 @@ func TestCreateDecomposedSubtasksDependencyFailure(t *testing.T) {
 	}
 }
 
+// TestCreateDecomposedSubtasksTransitiveDependencyFailure asserts a failed link
+// propagates down the chain: with 0 <- 1 <- 2 and the 0 -> 1 wiring failing,
+// subtask 1 stays untriggered (direct failure) AND subtask 2 stays untriggered
+// (its blocker 1 never got wired), while only subtask 0 gets the trigger label.
+// The pointless 1 -> 2 network call is skipped entirely.
+func TestCreateDecomposedSubtasksTransitiveDependencyFailure(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	// The fake hands out issue numbers 1, 2, 3 in creation order; the failing
+	// link is subtask B (#2) depending on blocker A (#1).
+	fg.failDepBlocker = 1
+	srv := httptest.NewServer(fg.handler())
+	t.Cleanup(srv.Close)
+	o := newDepTestOrchestrator(t, srv.URL)
+	client, err := codegitea.NewClient(srv.URL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	subs := []decomposedSubtask{
+		{Title: "A", Body: "a"},
+		{Title: "B", Body: "b", DependsOn: []int{0}},
+		{Title: "C", Body: "c", DependsOn: []int{1}},
+	}
+	created, err := o.createDecomposedSubtasks(context.Background(), client, "f", "r", 7, subs, labelAIAuto)
+	if err == nil {
+		t.Fatal("expected error when the dependency never lands")
+	}
+	if !strings.Contains(err.Error(), "B") || !strings.Contains(err.Error(), "#1") {
+		t.Errorf("error must name the subtask and blocker, got: %v", err)
+	}
+	if len(created) != 3 || created[0] != 1 || created[1] != 2 || created[2] != 3 {
+		t.Fatalf("created = %v, want [1 2 3]", created)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	// Only the failing A <- B link is attempted (initial + 2 retries); the
+	// transitively blocked B -> C pair is skipped without a network call.
+	if len(fg.depsAdded) != 3 {
+		t.Errorf("dependency attempts = %d, want 3 (only A <- B, retried)", len(fg.depsAdded))
+	}
+	for _, dep := range fg.depsAdded {
+		if dep.issue != created[1] || dep.blocker != created[0] {
+			t.Errorf("unexpected dependency call %+v, want issue=%d blocker=%d", dep, created[1], created[0])
+		}
+	}
+	// Trigger label: only A (no dependencies) gets it; B fails directly and C
+	// fails transitively through its unwired blocker.
+	if !slices.Contains(fg.added[created[0]], 9) {
+		t.Errorf("subtask A (#%d) missing trigger label; added = %v", created[0], fg.added[created[0]])
+	}
+	if slices.Contains(fg.added[created[1]], 9) {
+		t.Errorf("subtask B (#%d) got trigger label despite unwired dependency; added = %v", created[1], fg.added[created[1]])
+	}
+	if slices.Contains(fg.added[created[2]], 9) {
+		t.Errorf("subtask C (#%d) got trigger label despite transitively unwired blocker; added = %v", created[2], fg.added[created[2]])
+	}
+}
+
 // ---- buildDecomposeBrief ----
 
 func TestBuildDecomposeBrief(t *testing.T) {
