@@ -461,7 +461,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		o.setRunningStage(t.key, fmt.Sprintf("reviewer (iteration %d)", iteration), nodeMac)
 		finishStage = beginStage("reviewer")
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
-			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.FallbackAgent, revBrief, onNodeSwitch)
+			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.ReviewerFallbackAgent, revBrief, onNodeSwitch)
 		})
 		finishStage()
 		if revErr != nil {

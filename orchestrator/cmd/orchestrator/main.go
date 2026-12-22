@@ -50,6 +50,11 @@ const (
 	defaultReviewerAgent  = "reviewer"
 	defaultFallbackAgent  = "fallback"
 
+	// defaultReviewerFallbackAgent is the RTX-hosted reviewer fallback
+	// (rtx/tiel-coder): it shares the reviewer sampling role but runs on the
+	// other node, so it gets its own agent name instead of the generic fallback.
+	defaultReviewerFallbackAgent = "reviewer-fallback"
+
 	// Coder escalation ladder (agent roles, not model names): the first two
 	// attempts use the base coder (the second one is an extra chance to fix the
 	// first review's findings), a third iteration escalates to coder-mid and
@@ -209,6 +214,15 @@ type config struct {
 	ArchitectAgent     string
 	ReviewerAgent      string
 	FallbackAgent      string
+
+	// ReviewerFallbackAgent is the reviewer stage's fallback agent (RTX-hosted);
+	// it shares the reviewer sampling role but is a distinct agent name.
+	ReviewerFallbackAgent string
+
+	// Sampling holds the per-role sampling configuration: env values parsed at
+	// startup (restart to change) plus the hot-reloaded override file path.
+	Sampling samplingSettings
+
 	WorkspacesDir      string
 	MaxReviewLoops     int
 	MaxConcurrentTasks int
@@ -264,6 +278,11 @@ func loadConfig() config {
 		ArchitectAgent:     getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
 		ReviewerAgent:      getEnv("REVIEWER_AGENT", defaultReviewerAgent),
 		FallbackAgent:      getEnv("FALLBACK_AGENT", defaultFallbackAgent),
+
+		ReviewerFallbackAgent: getEnv("REVIEWER_FALLBACK_AGENT", defaultReviewerFallbackAgent),
+
+		Sampling: newSamplingSettings(os.Getenv("ROLE_SAMPLING"), getEnv("ROLE_SAMPLING_FILE", defaultRoleSamplingFilePath())),
+
 		WorkspacesDir:      workspacesDir,
 		MaxReviewLoops:     maxLoops,
 		MaxConcurrentTasks: maxTasks,
