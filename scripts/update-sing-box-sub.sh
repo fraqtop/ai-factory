@@ -11,7 +11,8 @@
 # Использование: update-sing-box-sub.sh [url-file] [--dry-run] [--filter NAME]
 # Переменные: SUBSCRIPTION_URL_FILE, CONFIG_TEMPLATE, OUTPUT_FILE, SING_BOX_BIN,
 # DRY_RUN=1 (сухой прогон для тестов: пишет в явно заданный OUTPUT_FILE,
-# не трогает систему; без OUTPUT_FILE отказывает, чтобы не перезаписать живой конфиг).
+# не трогает систему; без OUTPUT_FILE отказывает, чтобы не перезаписать живой конфиг),
+# RESTART_SERVICE=1 (принудительно перезапустить sing-box даже при кастомном OUTPUT_FILE).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -90,6 +91,7 @@ done <<< "$decoded"
 
 # Разбор vless://UUID@HOST:PORT?params#fragment
 rest="${selected#vless://}"
+orig_rest="$rest"
 uuid="${rest%%@*}"
 rest="${rest#*@}"
 hostport="${rest%%\?*}"
@@ -104,6 +106,24 @@ else
   host="${hostport%%:*}"
   port="${hostport##*:}"
 fi
+
+# Валидация узла до подстановки в jq: --argjson port падает на нечисловом
+# порте, а пустой uuid/host дали бы нерабочий конфиг.
+if [[ -z "$uuid" || "$uuid" == "$orig_rest" ]]; then
+  echo "invalid vless URL: missing or empty uuid (expected vless://UUID@HOST:PORT)" >&2
+  exit 1
+fi
+if [[ -z "$host" ]]; then
+  echo "invalid vless URL: empty host (expected vless://UUID@HOST:PORT)" >&2
+  exit 1
+fi
+if [[ "$hostport" == \[* ]]; then
+  [[ "$hostport" == *":]"* ]] || { echo "invalid vless URL: missing port separator ']:' after IPv6 host" >&2; exit 1; }
+else
+  [[ "$hostport" == *:* ]] || { echo "invalid vless URL: missing port separator ':' (expected vless://UUID@HOST:PORT)" >&2; exit 1; }
+fi
+[[ "$port" =~ ^[0-9]+$ ]] || { echo "invalid port '$port' in vless URL (expected digits)" >&2; exit 1; }
+(( port >= 1 && port <= 65535 )) || { echo "port $port out of range 1..65535" >&2; exit 1; }
 
 get_param() {
   local q="$1" key="$2" pair
@@ -204,5 +224,12 @@ fi
 mv -f "$tmp" "$OUTPUT_FILE"
 chmod 0600 "$OUTPUT_FILE"
 trap - EXIT
-systemctl restart sing-box
-echo "updated $OUTPUT_FILE and restarted sing-box"
+# systemctl есть только на живом узле: перезапускаем сервис лишь для дефолтного
+# конфига (или при явно заданном RESTART_SERVICE=1), чтобы запись в кастомный
+# OUTPUT_FILE при DRY_RUN=0 не падала на systemctl.
+if [[ "$OUTPUT_FILE" == "/etc/sing-box/config.json" || "${RESTART_SERVICE:-0}" == "1" ]]; then
+  systemctl restart sing-box
+  echo "updated $OUTPUT_FILE and restarted sing-box"
+else
+  echo "updated $OUTPUT_FILE (sing-box restart skipped)"
+fi

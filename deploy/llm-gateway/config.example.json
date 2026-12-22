@@ -14,32 +14,58 @@
   "roles": {
     "scout": [
       {
-        "name": "gemini",
+        "name": "gemini-flash",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "api_key_env": "GEMINI_API_KEY",
+        "model": "gemini-2.5-flash",
         "use_proxy": true
       },
       {
-        "name": "openrouter",
+        "name": "sambanova-deepseek-v3-1",
+        "base_url": "https://api.sambanova.ai/v1",
+        "api_key_env": "SAMBANOVA_API_KEY",
+        "model": "DeepSeek-V3.1",
+        "use_proxy": true
+      },
+      {
+        "name": "openrouter-qwen3-coder-free",
         "base_url": "https://openrouter.ai/api/v1",
         "api_key_env": "OPENROUTER_API_KEY",
+        "model": "qwen/qwen3-coder:free",
         "use_proxy": true
       },
       {
-        "name": "groq",
+        "name": "sambanova-gpt-oss-120b",
+        "base_url": "https://api.sambanova.ai/v1",
+        "api_key_env": "SAMBANOVA_API_KEY",
+        "model": "gpt-oss-120b",
+        "use_proxy": true
+      },
+      {
+        "name": "groq-gpt-oss-120b",
         "base_url": "https://api.groq.com/openai/v1",
         "api_key_env": "GROQ_API_KEY",
+        "model": "openai/gpt-oss-120b",
         "use_proxy": true
       },
       {
         "name": "opencode-free",
         "base_url": "https://opencode.ai/inference/openai/v1",
         "api_key_env": "OPENCODE_API_KEY",
+        "model": "big-pickle",
         "use_proxy": true
       },
       {
-        "name": "llama-swap-node2",
+        "name": "groq-llama-3-3-70b-last-resort",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "GROQ_API_KEY",
+        "model": "llama-3.3-70b-versatile",
+        "use_proxy": true
+      },
+      {
+        "name": "rtx-scout",
         "base_url": "http://192.168.137.1:<PORT>/v1",
+        "model": "scout",
         "use_proxy": false
       }
     ],

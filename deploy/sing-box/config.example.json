@@ -4,8 +4,12 @@
     "timestamp": true
   },
   "dns": {
-    "type": "local",
-    "tag": "dns-local"
+    "servers": [
+      {
+        "type": "local",
+        "tag": "dns-local"
+      }
+    ]
   },
   "inbounds": [
     {
@@ -55,7 +59,8 @@
           "opencode.ai",
           "mistral.ai",
           "cerebras.ai",
-          "cohere.com"
+          "cohere.com",
+          "sambanova.ai"
         ],
         "outbound": "proxy"
       }
