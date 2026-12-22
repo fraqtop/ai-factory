@@ -9,6 +9,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,9 +19,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -31,7 +34,8 @@ const (
 	defaultFreeLimitCooldownSec = 1800
 	defaultQuotaCooldownSec     = 21600
 	defaultErrorCooldownSec     = 15
-	maxBufferedBody             = 1 << 20 // 1 MiB — предел буферизации тела ошибки
+	maxBufferedBody             = 1 << 20  // 1 MiB — предел буферизации тела ошибки
+	maxRequestBody              = 32 << 20 // 32 MiB — предел тела запроса
 	streamBufSize               = 32 * 1024
 )
 
@@ -132,10 +136,12 @@ func targetKey(t Target) string {
 }
 
 // upstreamURL склеивает base_url и путь запроса, не дублируя /v1
-// (для base с суффиксом /v1 или /openai).
+// (для base с суффиксом /v1 или /openai: у Gemini OpenAI-compat базой служит
+// .../v1beta/openai, и путь /v1/chat/completions даёт .../openai/chat/completions).
 func upstreamURL(base, path string) string {
 	base = strings.TrimRight(base, "/")
-	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(path, "/v1") {
+	if (strings.HasSuffix(base, "/v1") || strings.HasSuffix(base, "/openai")) &&
+		(path == "/v1" || strings.HasPrefix(path, "/v1/")) {
 		path = strings.TrimPrefix(path, "/v1")
 	}
 	return base + path
@@ -211,7 +217,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBody))
 	if err != nil {
 		http.Error(w, `{"error":"read request body"}`, http.StatusBadRequest)
 		return
@@ -250,7 +256,8 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			g.cooldown.set(targetKey(t), time.Duration(g.cfg.ErrorCooldownSec)*time.Second)
 			lastStatus = http.StatusBadGateway
-			lastBody = []byte(fmt.Sprintf(`{"error":"upstream %s unreachable: %v"}`, t.Name, err))
+			msg := fmt.Sprintf("upstream %s unreachable: %v", t.Name, err)
+			lastBody, _ = json.Marshal(map[string]string{"error": msg})
 			continue
 		}
 
@@ -321,7 +328,11 @@ func (g *gateway) forward(r *http.Request, t Target, body []byte) (*http.Respons
 	if t.UseProxy && g.proxy != nil {
 		client = g.proxy
 	}
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL(t.BaseURL, r.URL.Path), bytes.NewReader(body))
+	reqURL := upstreamURL(t.BaseURL, r.URL.Path)
+	if r.URL.RawQuery != "" {
+		reqURL += "?" + r.URL.RawQuery
+	}
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, reqURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -332,11 +343,22 @@ func (g *gateway) forward(r *http.Request, t Target, body []byte) (*http.Respons
 	return client.Do(req)
 }
 
+// hopHeaders — заголовки перехода (hop-by-hop), которые не копируются
+// в ответ клиенту при стриминге.
+var hopHeaders = map[string]bool{
+	"Connection":        true,
+	"Transfer-Encoding": true,
+	"Keep-Alive":        true,
+}
+
 // streamResponse копирует заголовки апстрима, выставляет X-Gateway-* и
 // стримит тело через http.Flusher (SSE-безопасно).
 func streamResponse(w http.ResponseWriter, resp *http.Response, upstreamName, sentModel string) {
 	defer resp.Body.Close()
 	for k, vs := range resp.Header {
+		if hopHeaders[k] {
+			continue
+		}
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
@@ -374,10 +396,27 @@ func main() {
 	if err != nil {
 		log.Fatalf("init gateway: %v", err)
 	}
+	if cfg.ProxyURL == "" {
+		log.Printf("warning: proxy_url is empty — targets with use_proxy=true will go direct")
+	}
 
 	srv := &http.Server{Addr: cfg.Listen, Handler: gw}
-	log.Printf("llm-gateway listening on %s", cfg.Listen)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("serve: %v", err)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	go func() {
+		log.Printf("llm-gateway listening on %s", cfg.Listen)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("serve: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("shutdown signal received")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("graceful shutdown failed: %v", err)
 	}
 }
