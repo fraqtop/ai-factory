@@ -1,0 +1,65 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "dns": {
+    "type": "local",
+    "tag": "dns-local"
+  },
+  "inbounds": [
+    {
+      "type": "mixed",
+      "tag": "mixed-in",
+      "listen": "127.0.0.1",
+      "listen_port": 12334
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "HOST",
+      "server_port": 443,
+      "uuid": "UUID",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "SNI",
+        "alpn": ["http/1.1"],
+        "utls": {
+          "enabled": true,
+          "fingerprint": "firefox"
+        }
+      }
+    }
+  ],
+  "route": {
+    "default_domain_resolver": "dns-local",
+    "rules": [
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "domain_suffix": [
+          "openrouter.ai",
+          "groq.com",
+          "generativelanguage.googleapis.com",
+          "ai.google.dev",
+          "aistudio.google.com",
+          "opencode.ai",
+          "mistral.ai",
+          "cerebras.ai",
+          "cohere.com"
+        ],
+        "outbound": "proxy"
+      }
+    ],
+    "final": "direct"
+  }
+}

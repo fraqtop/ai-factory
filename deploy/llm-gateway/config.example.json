@@ -1,0 +1,89 @@
+{
+  "listen": "127.0.0.1:8318",
+  "header_timeout_sec": 25,
+  "default_cooldown_sec": 60,
+  "free_limit_cooldown_sec": 1800,
+  "quota_cooldown_sec": 21600,
+  "error_cooldown_sec": 15,
+  "proxy_url": "http://127.0.0.1:12334",
+  "default_target": {
+    "name": "llama-swap-node2",
+    "base_url": "http://192.168.137.1:<PORT>/v1",
+    "use_proxy": false
+  },
+  "roles": {
+    "scout": [
+      {
+        "name": "gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "api_key_env": "GEMINI_API_KEY",
+        "use_proxy": true
+      },
+      {
+        "name": "openrouter",
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key_env": "OPENROUTER_API_KEY",
+        "use_proxy": true
+      },
+      {
+        "name": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key_env": "GROQ_API_KEY",
+        "use_proxy": true
+      },
+      {
+        "name": "opencode-free",
+        "base_url": "https://opencode.ai/inference/openai/v1",
+        "api_key_env": "OPENCODE_API_KEY",
+        "use_proxy": true
+      },
+      {
+        "name": "llama-swap-node2",
+        "base_url": "http://192.168.137.1:<PORT>/v1",
+        "use_proxy": false
+      }
+    ],
+    "coder": [
+      {
+        "name": "llama-swap-node2",
+        "base_url": "http://192.168.137.1:<PORT>/v1",
+        "use_proxy": false
+      }
+    ],
+    "coder-mid": [
+      {
+        "name": "llama-swap-node2",
+        "base_url": "http://192.168.137.1:<PORT>/v1",
+        "use_proxy": false
+      }
+    ],
+    "coder-heavy": [
+      {
+        "name": "llama-swap-node2",
+        "base_url": "http://192.168.137.1:<PORT>/v1",
+        "use_proxy": false
+      }
+    ],
+    "fallback": [
+      {
+        "name": "llama-swap-node2",
+        "base_url": "http://192.168.137.1:<PORT>/v1",
+        "use_proxy": false
+      }
+    ],
+    "architect": [
+      {
+        "name": "omlx-node1",
+        "base_url": "http://192.168.3.7:<PORT>/v1",
+        "use_proxy": false
+      }
+    ],
+    "reviewer": [
+      {
+        "name": "omlx-node1",
+        "base_url": "http://192.168.3.7:<PORT>/v1",
+        "use_proxy": false
+      }
+    ]
+  }
+}
