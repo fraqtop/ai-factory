@@ -175,6 +175,26 @@ type fakeGitea struct {
 	issueCommentsJSON  map[int64]string           // issue/PR number -> GET comments response
 	reviewsJSON        map[int64]string           // PR index -> GET reviews response
 	reviewCommentsJSON map[int64]map[int64]string // PR index -> review ID -> inline comments
+
+	createdIssues []fakeIssue   // POST /issues calls, in creation order
+	depsAdded     []fakeDepCall // POST dependencies calls, in call order
+	nextIssueNum  int64         // number handed out by the next POST /issues
+}
+
+// fakeIssue records one POST /issues invocation as the SDK sends it.
+type fakeIssue struct {
+	number int64
+	title  string
+	body   string
+	labels []int64
+}
+
+// fakeDepCall records one POST dependencies invocation: issue depends on blocker.
+type fakeDepCall struct {
+	issue   int64
+	blocker int64
+	owner   string
+	repo    string
 }
 
 func newFakeGitea() *fakeGitea {
@@ -218,6 +238,33 @@ func (fg *fakeGitea) handler() http.Handler {
 			n, _ := strconv.ParseInt(parts[1], 10, 64)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, fg.depsJSON[n])
+		case len(parts) == 3 && parts[0] == "issues" && parts[2] == "dependencies" && r.Method == http.MethodPost:
+			n, _ := strconv.ParseInt(parts[1], 10, 64)
+			var opt struct {
+				Index int64  `json:"index"`
+				Owner string `json:"owner"`
+				Repo  string `json:"repo"`
+			}
+			if err := json.UnmarshalRead(r.Body, &opt); err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			fg.depsAdded = append(fg.depsAdded, fakeDepCall{issue: n, blocker: opt.Index, owner: opt.Owner, repo: opt.Repo})
+			w.WriteHeader(http.StatusCreated)
+		case len(parts) == 1 && parts[0] == "issues" && r.Method == http.MethodPost:
+			var opt struct {
+				Title  string  `json:"title"`
+				Body   string  `json:"body"`
+				Labels []int64 `json:"labels"`
+			}
+			if err := json.UnmarshalRead(r.Body, &opt); err != nil {
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			fg.nextIssueNum++
+			fg.createdIssues = append(fg.createdIssues, fakeIssue{number: fg.nextIssueNum, title: opt.Title, body: opt.Body, labels: opt.Labels})
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"number":%d}`, fg.nextIssueNum)
 		case len(parts) == 3 && parts[0] == "issues" && parts[2] == "labels" && r.Method == http.MethodPost:
 			n, _ := strconv.ParseInt(parts[1], 10, 64)
 			var opt struct {
@@ -349,7 +396,8 @@ const allLabelsJSON = `[
 	{"id":8,"name":"ai-blocked","color":"#e99695"},
 	{"id":9,"name":"ai-auto","color":"#1a7f37"},
 	{"id":10,"name":"ai-simple-auto","color":"#8250df"},
-	{"id":11,"name":"ai-revise","color":"#e36209"}
+	{"id":11,"name":"ai-revise","color":"#e36209"},
+	{"id":12,"name":"ai-decomposed","color":"#006b75"}
 ]`
 
 // newDepTestOrchestrator builds an orchestrator pointed at a fake Gitea, with

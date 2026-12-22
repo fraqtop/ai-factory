@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -500,6 +501,75 @@ Exploration budget: at most 20 tool calls; prefer the scout brief and code-searc
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)
 	return b
+}
+
+// decomposedSubtask is one subtask produced by the architect when a coder times
+// out on an issue that has not been decomposed before. DependsOn holds 0-based
+// indexes of earlier subtasks in the same array (strictly dep < i), which
+// guarantees a DAG without cycles.
+type decomposedSubtask struct {
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	DependsOn []int  `json:"depends_on"`
+}
+
+// buildDecomposeBrief assembles the architect prompt for auto-decomposition of
+// a timed-out issue, with the same prefix-cache layout as the other briefs:
+// static instructions first, repository context second, and the task data plus
+// any available handoff context at the very end. The architect must return a
+// strict JSON array of 2-5 atomic subtasks; parseDecomposedSubtasks tolerates
+// markdown fences around it.
+func buildDecomposeBrief(index int64, title, body, repo, scoutContext, designPlan, coderPartial, conventions string) string {
+	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every claim against actual code.
+Write your response in English — all agents communicate with each other only in English.
+The implementation coder hit its stage timeout trying to complete this task in one pass. Decompose it into 2-5 small, atomic subtasks that are independent or strictly sequential; each must touch one module/service or a narrow layer and fit comfortably into a single 10-15 minute coder run.
+For every subtask write a self-contained technical body: which files/functions to change, which tests to add, and the exact verification commands.
+depends_on is an array of 0-based indexes of earlier subtasks that must finish first (strictly dep < current index; no cycles).
+Return ONLY a strictly valid JSON array of objects [{"title": "...", "body": "...", "depends_on": [...]}] — no markdown fences, no prose outside the JSON.`
+	b += repoContextBlock(repo, conventions)
+	b += fmt.Sprintf("\n\nTask that timed out:\nIssue #%d: %s\n\n%s", index, title, capRunes(body, maxFeedbackRunes, feedbackTruncatedNote))
+	if strings.TrimSpace(scoutContext) != "" {
+		b += "\n\nContext brief from the scout:\n" + capRunes(scoutContext, maxScoutContextRunes, scoutContextTruncatedNote)
+	}
+	if strings.TrimSpace(designPlan) != "" {
+		b += "\n\nArchitect design plan:\n" + capRunes(designPlan, maxArchitectPlanRunes, planTruncatedNote)
+	}
+	if strings.TrimSpace(coderPartial) != "" {
+		b += "\n\nPartial coder output before the timeout:\n" + capRunes(coderPartial, maxFeedbackRunes, feedbackTruncatedNote)
+	}
+	return b
+}
+
+// parseDecomposedSubtasks extracts the architect's subtask JSON array from raw
+// model output. It takes the text between the first "[" and the last "]" (so a
+// ```json fence or stray prose around the array is tolerated), decodes it and
+// validates: 2-6 items, non-empty trimmed Title and Body, and every depends_on
+// index satisfies 0 <= dep < i (forward/self references would create cycles).
+func parseDecomposedSubtasks(raw string) ([]decomposedSubtask, error) {
+	s := strings.TrimSpace(raw)
+	i := strings.Index(s, "[")
+	j := strings.LastIndex(s, "]")
+	if i < 0 || j <= i {
+		return nil, fmt.Errorf("no JSON array found in decomposition output")
+	}
+	var subs []decomposedSubtask
+	if err := json.UnmarshalRead(strings.NewReader(s[i:j+1]), &subs); err != nil {
+		return nil, fmt.Errorf("decode subtasks: %w", err)
+	}
+	if len(subs) < 2 || len(subs) > 6 {
+		return nil, fmt.Errorf("decomposition produced %d subtasks, want 2-6", len(subs))
+	}
+	for idx, st := range subs {
+		if strings.TrimSpace(st.Title) == "" || strings.TrimSpace(st.Body) == "" {
+			return nil, fmt.Errorf("subtask %d has an empty title or body", idx)
+		}
+		for _, dep := range st.DependsOn {
+			if dep < 0 || dep >= idx {
+				return nil, fmt.Errorf("subtask %d depends on invalid index %d (must satisfy 0 <= dep < %d)", idx, dep, idx)
+			}
+		}
+	}
+	return subs, nil
 }
 
 // buildCoderBrief assembles the coder prompt. The prefix up to the "Current

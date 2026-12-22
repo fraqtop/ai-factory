@@ -247,6 +247,87 @@ func formatIssueRefs(nums []int64) string {
 	return strings.Join(parts, ", ")
 }
 
+// createIssueDependency makes issue index depend on depIndex (depIndex blocks
+// index). Gitea's dependency endpoint needs the owner/repo in the body even
+// though they are in the URL path (same as bin/gitea-issue); 201/204 are the
+// success statuses.
+func createIssueDependency(ctx context.Context, cfg config, owner, repo string, index, depIndex int64) error {
+	url := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues/%d/dependencies", strings.TrimRight(cfg.GiteaURL, "/"), owner, repo, index)
+	ctx, cancel := context.WithTimeout(ctx, dependencyCheckTimeout)
+	defer cancel()
+	body, err := json.Marshal(struct {
+		Index int64  `json:"index"`
+		Owner string `json:"owner"`
+		Repo  string `json:"repo"`
+	}{Index: depIndex, Owner: owner, Repo: repo})
+	if err != nil {
+		return fmt.Errorf("encode dependency body: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("build dependency request: %w", err)
+	}
+	req.Header.Set("Authorization", "token "+cfg.GiteaToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("create dependency: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("create dependency: unexpected status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// createDecomposedSubtasks creates the architect's subtasks as new issues in
+// owner/repo. Each subtask gets the parent's trigger label (so it re-enters the
+// pipeline with the original routing; ai-ready is the fallback when the label
+// cannot be resolved) plus ai-decomposed (so a coder timeout on a subtask goes
+// to ai-failed instead of decomposing again), and its body links back to the
+// parent issue. Dependencies are wired right after each issue is created —
+// depends_on indexes always point at earlier, already-created subtasks — so the
+// dependency gate sees them before the next trigger webhook can fire. A failed
+// dependency call is logged, not fatal: the gate re-checks when blockers close.
+func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *codegitea.Client, owner, repo string, parentIndex int64, subs []decomposedSubtask, triggerLabel string) ([]int64, error) {
+	labelIDs := o.ensureRepoLabels(ctx, client, owner, repo)
+	triggerID := labelIDs[triggerLabel]
+	if triggerID <= 0 {
+		triggerID = labelIDs[labelAIReady]
+	}
+	decomposedID := labelIDs[labelAIDecomposed]
+
+	created := make([]int64, 0, len(subs))
+	for _, st := range subs {
+		labels := make([]int64, 0, 2)
+		if triggerID > 0 {
+			labels = append(labels, triggerID)
+		}
+		if decomposedID > 0 {
+			labels = append(labels, decomposedID)
+		}
+		issue, _, err := client.CreateIssue(owner, repo, codegitea.CreateIssueOption{
+			Title:  st.Title,
+			Body:   fmt.Sprintf("Parent issue: #%d\n\n%s", parentIndex, st.Body),
+			Labels: labels,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("create subtask %q: %w", st.Title, err)
+		}
+		created = append(created, issue.Index)
+		for _, dep := range st.DependsOn {
+			if dep < 0 || dep >= len(created)-1 {
+				slog.Warn("subtask dependency out of range, skipped", "issue", issue.Index, "dep", dep)
+				continue
+			}
+			if err := createIssueDependency(ctx, o.cfg, owner, repo, issue.Index, created[dep]); err != nil {
+				slog.Warn("create subtask dependency", "issue", issue.Index, "blocker", created[dep], "error", err)
+			}
+		}
+	}
+	return created, nil
+}
+
 // unblockDependents re-queues every ai-blocked issue in the repo whose blockers
 // are all closed now. Driven by the issues "closed" webhook; runs on reindexWg
 // so shutdown waits for it and cancels its context on exit. Re-queueing happens

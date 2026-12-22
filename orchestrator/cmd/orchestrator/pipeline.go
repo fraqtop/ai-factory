@@ -307,6 +307,33 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				return outcomeNone, ctx.Err()
 			}
 			slog.Error("coder stage failed", "iteration", iteration, "error", err)
+			// A coder timeout on an issue that has not been decomposed before is
+			// handed to the architect for auto-decomposition instead of going
+			// straight to ai-failed. The isDecomposed guard stops a subtask from
+			// being decomposed again after its own timeout: it fails normally.
+			if shouldAutoDecompose(err, t) {
+				commentIssue(client, owner, repo, index, "⏱️ Кодер упёрся в таймаут — передаю задачу архитектору для автоматической декомпозиции.")
+				nt.moveTo(nodeMac, "architect (декомпозиция)", nodeRTX)
+				o.setRunningStage(t.key, "decompose", nodeMac)
+				createdNums, derr := o.decomposeTimedOutIssue(ctx, client, ws, t, title, body, scoutContext, designPlan, out, conventions, onNodeSwitch)
+				if derr == nil {
+					removeWorkspace(o.cfg, repo, index)
+					removeInProgressLabel(ctx, client, owner, repo, index)
+					if decID := labelIDs[labelAIDecomposed]; decID > 0 {
+						if err := addIssueLabel(ctx, client, owner, repo, index, decID); err != nil {
+							slog.Warn("add ai-decomposed label", "error", err)
+						}
+					}
+					commentIssue(client, owner, repo, index, fmt.Sprintf("🧩 Задача автоматически разбита архитектором на подзадачи: %s. Каждая поставлена в очередь с исходной триггер-меткой и ссылкой на родительскую задачу.", formatIssueRefs(createdNums)))
+					o.pushTelegram(fmt.Sprintf("🧩 Задача %s/%s #%d (%s) упёрлась в таймаут кодера и автоматически разбита архитектором на %d подзадач: %s", owner, repo, index, title, len(createdNums), formatIssueRefs(createdNums)))
+					outcomeRecorded = true
+					tasksTotal.WithLabelValues(repo, "decomposed").Inc()
+					slog.Info("issue decomposed into subtasks", "issue", index, "subtasks", createdNums)
+					return outcomeCompleted, nil
+				}
+				slog.Warn("auto-decomposition failed", "issue", index, "error", derr)
+				return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("кодер упёрся в таймаут (%d мин), и автоматическая декомпозиция также не удалась: %v", int(o.cfg.AgentTimeout.Minutes()), derr))
+			}
 			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("кодер", err))
 		}
 		coderReport = out
@@ -992,6 +1019,37 @@ func collectStatuses(status *codegitea.CombinedStatus) string {
 }
 
 // ---- failure handling ----
+
+// shouldAutoDecompose reports whether a failed coder stage should trigger auto-
+// decomposition: only on a timeout (errAgentTimeout, which also covers the
+// both-attempts-failed join), and never for an issue that already carries
+// ai-decomposed — a subtask whose own coder times out goes to ai-failed instead
+// of being decomposed again.
+func shouldAutoDecompose(err error, t task) bool {
+	return errors.Is(err, errAgentTimeout) && !t.isDecomposed
+}
+
+// decomposeTimedOutIssue runs the architect on a timed-out issue and creates the
+// resulting subtasks in Gitea; it returns the created issue numbers. The agent
+// stage reuses the workspace of the failed task. Any error (architect timeout,
+// invalid JSON, Gitea failure) is returned so the caller can fall back to
+// markFailed with an explanatory reason.
+func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codegitea.Client, ws string, t task, title, body, scoutContext, designPlan, coderPartial, conventions string, onNodeSwitch func(primary, fallbackAgent string)) ([]int64, error) {
+	brief := buildDecomposeBrief(t.index, title, body, t.repo, scoutContext, designPlan, coderPartial, conventions)
+	finishStage := beginStage("architect")
+	out, err := runWithHeartbeat(ctx, client, t.owner, t.repo, t.index, 1, "архитектор (декомпозиция)", func() (string, error) {
+		return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, onNodeSwitch)
+	})
+	finishStage()
+	if err != nil {
+		return nil, fmt.Errorf("architect decomposition stage: %w", err)
+	}
+	subs, err := parseDecomposedSubtasks(out)
+	if err != nil {
+		return nil, err
+	}
+	return o.createDecomposedSubtasks(ctx, client, t.owner, t.repo, t.index, subs, t.triggerLabel)
+}
 
 // removeInProgressLabel best-effort removes ai-in-progress from the issue once
 // the pipeline has reached a terminal outcome.

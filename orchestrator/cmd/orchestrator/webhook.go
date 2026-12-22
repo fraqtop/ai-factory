@@ -164,6 +164,11 @@ func (o *orchestrator) clearPaused(key string) {
 // ai-revise task: an open PR is sent back to the coder with the human's review
 // comments; prIndex is the open PR number when known from the webhook (0 when
 // the label landed on the issue and processIssue must resolve it).
+// triggerLabel is the exact trigger-label name that launched the task (for
+// revisions it is mapped to a new-issue trigger: ai-auto when autoMerge, else
+// ai-ready, because decomposed subtasks are new issues, not PR revisions);
+// isDecomposed is true when the issue already carries ai-decomposed, which
+// blocks a second auto-decomposition after another coder timeout.
 type task struct {
 	key           string
 	owner, repo   string
@@ -173,6 +178,30 @@ type task struct {
 	autoMerge     bool
 	isRevision    bool
 	prIndex       int64
+	triggerLabel  string
+	isDecomposed  bool
+}
+
+// taskTriggerLabel maps the trigger labels present on an issue to the exact
+// trigger-label name that launched it. ai-revise is a revision of an existing
+// PR, so for subtask creation (new issues) it maps to ai-auto when autoMerge,
+// else ai-ready.
+func taskTriggerLabel(hasRevise, hasSimpleAuto, hasSimple, hasAuto bool) string {
+	switch {
+	case hasRevise:
+		if hasAuto || hasSimpleAuto {
+			return labelAIAuto
+		}
+		return labelAIReady
+	case hasSimpleAuto:
+		return labelAISimpleAuto
+	case hasSimple:
+		return labelAISimple
+	case hasAuto:
+		return labelAIAuto
+	default:
+		return labelAIReady
+	}
 }
 
 func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
@@ -273,7 +302,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	key := fmt.Sprintf("%s/%s#%d", owner, repo, index)
 
 	hasReady, hasInProgress, hasSimple, hasPaused, hasBlocked := false, false, false, false, false
-	hasAuto, hasSimpleAuto, hasRevise := false, false, false
+	hasAuto, hasSimpleAuto, hasRevise, hasDecomposed := false, false, false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -292,6 +321,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasPaused = true
 		case labelAIBlocked:
 			hasBlocked = true
+		case labelAIDecomposed:
+			hasDecomposed = true
 		}
 	}
 
@@ -379,6 +410,8 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		skipArchitect: hasSimple || hasSimpleAuto || hasRevise,
 		autoMerge:     hasAuto || hasSimpleAuto,
 		isRevision:    hasRevise,
+		triggerLabel:  taskTriggerLabel(hasRevise, hasSimpleAuto, hasSimple, hasAuto),
+		isDecomposed:  hasDecomposed,
 	}
 	select {
 	case o.taskQueue <- t:
@@ -802,6 +835,10 @@ func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullR
 		return
 	}
 
+	triggerLabel := labelAIReady
+	if hasAuto || hasSimpleAuto {
+		triggerLabel = labelAIAuto
+	}
 	t := task{
 		key:           key,
 		owner:         owner,
@@ -811,6 +848,7 @@ func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullR
 		isRevision:    true,
 		autoMerge:     hasAuto || hasSimpleAuto,
 		prIndex:       int64(payload.PullRequest.Number),
+		triggerLabel:  triggerLabel,
 	}
 	select {
 	case o.taskQueue <- t:

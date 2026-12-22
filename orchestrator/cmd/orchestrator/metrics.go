@@ -74,7 +74,7 @@ var knownStages = []string{"scout", "architect", "coder", "ci", "reviewer", "ind
 // `increase(...[$__range])` silently drops the first increment (a counter
 // series born at 1 has nothing to increase from).
 var (
-	knownTaskStatuses = []string{"success", "failed", "no_changes"}
+	knownTaskStatuses = []string{"success", "failed", "no_changes", "decomposed"}
 	knownCIResults    = []string{"success", "failure", "timeout", "skipped", "gate-failure", "gate-timeout"}
 )
 

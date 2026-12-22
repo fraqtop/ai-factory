@@ -166,6 +166,10 @@ const (
 	labelAIBlocked = "ai-blocked"
 	colorAIBlocked = "#e99695"
 	descAIBlocked  = "Task is blocked by open dependency issues; will auto-start when resolved."
+
+	labelAIDecomposed = "ai-decomposed"
+	colorAIDecomposed = "#006b75"
+	descAIDecomposed  = "Issue was decomposed by the architect after a coder timeout, or is a subtask of one."
 )
 
 // labelSpec describes one pipeline label: its name, colour and description.
@@ -189,6 +193,7 @@ var pipelineLabels = []labelSpec{
 	{labelAINoChanges, colorAINoChanges, descAINoChanges},
 	{labelAIPaused, colorAIPaused, descAIPaused},
 	{labelAIBlocked, colorAIBlocked, descAIBlocked},
+	{labelAIDecomposed, colorAIDecomposed, descAIDecomposed},
 }
 
 // config holds the daemon configuration, read from the environment.
