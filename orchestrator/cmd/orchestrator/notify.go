@@ -209,13 +209,13 @@ const (
 )
 
 // nodeForRole maps a pipeline agent role to the machine it runs on: Mac hosts
-// architect/reviewer, RTX hosts scout, the coder ladder and the fallback.
-// Unknown roles map to themselves.
+// architect/reviewer, RTX hosts scout, the coder ladder, the fallback and the
+// reviewer-fallback (rtx/tiel-coder). Unknown roles map to themselves.
 func nodeForRole(role string) string {
 	switch role {
 	case defaultArchitectAgent, defaultReviewerAgent:
 		return nodeMac
-	case defaultScoutAgent, defaultCoderAgent, coderAgentMid, coderAgentHeavy, defaultFallbackAgent:
+	case defaultScoutAgent, defaultCoderAgent, coderAgentMid, coderAgentHeavy, defaultFallbackAgent, defaultReviewerFallbackAgent:
 		return nodeRTX
 	default:
 		return role

@@ -299,7 +299,7 @@ func TestOpencodeEnvHeadlessConfigAndPolicies(t *testing.T) {
 	t.Setenv("OPENCODE_CONFIG_CONTENT", `{"old":true}`)
 	t.Setenv("OPENCODE_DISABLE_PROJECT_CONFIG", "0")
 
-	env := opencodeEnv()
+	env := opencodeEnv(headlessPoliciesContent)
 	if v, n := envValue(env, "OPENCODE_DISABLE_PROJECT_CONFIG"); v != "1" || n != 1 {
 		t.Errorf("OPENCODE_DISABLE_PROJECT_CONFIG = (%q, %d), want (\"1\", 1)", v, n)
 	}
@@ -323,7 +323,7 @@ func TestOpencodeEnvHeadlessConfigAndPolicies(t *testing.T) {
 func TestOpencodeEnvFallbackWhenHeadlessDirMissing(t *testing.T) {
 	t.Setenv("OPENCODE_HEADLESS_CONFIG_DIR", filepath.Join(t.TempDir(), "missing"))
 	t.Setenv("OPENCODE_CONFIG_DIR", "/old/config")
-	env := opencodeEnv()
+	env := opencodeEnv(headlessPoliciesContent)
 	if v, n := envValue(env, "OPENCODE_CONFIG_DIR"); n != 0 {
 		t.Errorf("OPENCODE_CONFIG_DIR = (%q, %d), want absent on fallback", v, n)
 	}
@@ -333,7 +333,7 @@ func TestOpencodeEnvFallbackWhenHeadlessDirMissing(t *testing.T) {
 }
 
 func TestOpencodeArgsIsolateProjectConfig(t *testing.T) {
-	args := opencodeArgs("coder", "brief text")
+	args := opencodeArgs("coder", "", "brief text")
 	if args[0] != "run" {
 		t.Errorf("first arg = %q, want run", args[0])
 	}
@@ -350,7 +350,7 @@ func TestOpencodeArgsIsolateProjectConfig(t *testing.T) {
 }
 
 func TestOpencodeEnvDisablesProjectConfig(t *testing.T) {
-	if env := opencodeEnv(); !slices.Contains(env, "OPENCODE_DISABLE_PROJECT_CONFIG=1") {
+	if env := opencodeEnv(headlessPoliciesContent); !slices.Contains(env, "OPENCODE_DISABLE_PROJECT_CONFIG=1") {
 		t.Error("headless runs must disable project config discovery")
 	}
 }

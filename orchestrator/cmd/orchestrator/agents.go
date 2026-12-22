@@ -57,7 +57,7 @@ func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, bri
 		if remaining <= 0 {
 			return "", fmt.Errorf("opencode %s: %w: stage deadline exceeded", agent, errAgentTimeout)
 		}
-		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, remaining)
+		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, remaining, o.cfg.Sampling)
 	})
 }
 
@@ -191,7 +191,7 @@ func agentANSIColor(role string) int {
 		return 93 // bright yellow
 	case defaultCoderAgent, coderAgentMid, coderAgentHeavy:
 		return 92 // bright green
-	case defaultReviewerAgent:
+	case defaultReviewerAgent, defaultReviewerFallbackAgent:
 		return 95 // bright magenta
 	case defaultFallbackAgent:
 		return 94 // bright blue
@@ -200,19 +200,31 @@ func agentANSIColor(role string) int {
 	}
 }
 
-func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout time.Duration) (string, error) {
+func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout time.Duration, ss samplingSettings) (string, error) {
 	parentDeadline, hasParentDeadline := ctx.Deadline()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	agentDeadline, _ := ctx.Deadline()
+	// Resolve the per-role sampling and the model from the agent frontmatter so
+	// the same model in different roles gets role-specific parameters. The file
+	// override is re-read on every run (hot reload without a service restart).
+	role := roleForAgent(agent)
+	s, source, ok := ss.resolve(role)
+	model := agentModel(activeConfigDir(), agent)
+	content := headlessPoliciesContent
+	if ok {
+		content = headlessConfigContent(agent, &s)
+	}
+	slog.Info("agent sampling", "role", role, "agent", agent, "model", model,
+		"temperature", s.Temperature, "top_p", s.TopP, "top_k", s.TopK, "source", source)
 	// --standalone gives this run a private server, so the environment flag
 	// below is honored even when the shared background server is already
 	// running. Project config discovery is disabled so interactive ai-factory
 	// workflow instructions do not leak into pipeline role sessions; each role
 	// follows only its self-contained brief.
-	cmd := exec.CommandContext(ctx, bin, opencodeArgs(agent, brief)...)
+	cmd := exec.CommandContext(ctx, bin, opencodeArgs(agent, model, brief)...)
 	cmd.Dir = dir
-	cmd.Env = opencodeEnv()
+	cmd.Env = opencodeEnv(content)
 	// Run in a private process group and kill the whole group on cancellation
 	// or timeout: --standalone spawns a private server, and agents spawn test
 	// runners / MCP children that would otherwise outlive the parent PID.
@@ -252,9 +264,16 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout tim
 	return strings.TrimSpace(out.String()), nil
 }
 
-// opencodeArgs builds the headless invocation for a pipeline role.
-func opencodeArgs(agent, brief string) []string {
-	return []string{"run", "--standalone", "--auto", "--print-logs", "--log-level", "info", "--agent", agent, brief}
+// opencodeArgs builds the headless invocation for a pipeline role. --model is
+// passed explicitly (from the agent frontmatter) so the run pins the role's
+// model even when local configs drift; an empty model omits the flag and lets
+// opencode pick its own default.
+func opencodeArgs(agent, model, brief string) []string {
+	args := []string{"run", "--standalone", "--auto", "--print-logs", "--log-level", "info", "--agent", agent}
+	if strings.TrimSpace(model) != "" {
+		args = append(args, "--model", model)
+	}
+	return append(args, brief)
 }
 
 // headlessPoliciesContent denies the plugins that inject context-mode/compaction
@@ -316,15 +335,33 @@ func filterEnv(env []string, keys ...string) []string {
 	return out
 }
 
-// opencodeEnv returns the environment for headless role runs. Project config
-// discovery is disabled so project-level instructions (such as the interactive
-// ai-factory workflow) never reach pipeline sessions. The run points opencode
-// at the dedicated headless config dir (no global AGENTS.md) and denies the
-// context-mode/compaction/cockpit plugins via policies. When the headless dir
-// is missing (deploy.sh has not provisioned it yet), it falls back to the
-// global config dir with a one-time warning while still disabling project
-// config and the plugins.
-func opencodeEnv() []string {
+// activeConfigDir returns the config directory whose agents/ definitions the
+// pipeline runs use: the headless dir when deploy.sh has provisioned it,
+// otherwise the global opencode config dir (opencode's own default), with a
+// one-time warning.
+func activeConfigDir() string {
+	if dir := headlessConfigDir(); headlessConfigUsable(dir) {
+		return dir
+	}
+	headlessFallbackWarnOnce.Do(func() {
+		slog.Warn("headless opencode config dir missing; falling back to global config (run deploy.sh to provision it)", "dir", headlessConfigDir())
+	})
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".config", "opencode")
+}
+
+// opencodeEnv returns the environment for headless role runs with the given
+// OPENCODE_CONFIG_CONTENT (policies plus the per-role sampling override).
+// Project config discovery is disabled so project-level instructions (such as
+// the interactive ai-factory workflow) never reach pipeline sessions. The run
+// points opencode at the dedicated headless config dir (no global AGENTS.md);
+// when it is missing (deploy.sh has not provisioned it yet), opencode falls
+// back to the global config dir with a one-time warning while project config
+// and the plugins stay disabled.
+func opencodeEnv(configContent string) []string {
 	env := filterEnv(os.Environ(),
 		"OPENCODE_DISABLE_PROJECT_CONFIG",
 		"OPENCODE_CONFIG_DIR",
@@ -332,14 +369,10 @@ func opencodeEnv() []string {
 	)
 	env = append(env,
 		"OPENCODE_DISABLE_PROJECT_CONFIG=1",
-		"OPENCODE_CONFIG_CONTENT="+headlessPoliciesContent,
+		"OPENCODE_CONFIG_CONTENT="+configContent,
 	)
 	if dir := headlessConfigDir(); headlessConfigUsable(dir) {
 		env = append(env, "OPENCODE_CONFIG_DIR="+dir)
-	} else {
-		headlessFallbackWarnOnce.Do(func() {
-			slog.Warn("headless opencode config dir missing; falling back to global config (run deploy.sh to provision it)", "dir", dir)
-		})
 	}
 	return env
 }

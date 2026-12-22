@@ -364,7 +364,7 @@ func TestRunOpencodeTimeout(t *testing.T) {
 		t.Fatalf("write slow agent script: %v", err)
 	}
 	t.Run("own budget is labeled errAgentTimeout", func(t *testing.T) {
-		_, err := runOpencode(t.Context(), slowAgent, dir, "reviewer", "brief", 100*time.Millisecond)
+		_, err := runOpencode(t.Context(), slowAgent, dir, "reviewer", "brief", 100*time.Millisecond, samplingSettings{})
 		if !errors.Is(err, errAgentTimeout) {
 			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
 		}
@@ -372,7 +372,7 @@ func TestRunOpencodeTimeout(t *testing.T) {
 	t.Run("an earlier parent deadline is not an agent timeout", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute)
+		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute, samplingSettings{})
 		if errors.Is(err, errAgentTimeout) {
 			t.Fatalf("error = %v, must not be labeled errAgentTimeout for a parent deadline", err)
 		}
@@ -383,7 +383,7 @@ func TestRunOpencodeTimeout(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			cancel()
 		}()
-		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute)
+		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute, samplingSettings{})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want it to wrap context.Canceled", err)
 		}
@@ -404,7 +404,7 @@ func TestRunOpencodeKillsProcessGroup(t *testing.T) {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatalf("write spawner script: %v", err)
 	}
-	_, err := runOpencode(t.Context(), script, dir, "reviewer", "brief", 500*time.Millisecond)
+	_, err := runOpencode(t.Context(), script, dir, "reviewer", "brief", 500*time.Millisecond, samplingSettings{})
 	if !errors.Is(err, errAgentTimeout) {
 		t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
 	}
