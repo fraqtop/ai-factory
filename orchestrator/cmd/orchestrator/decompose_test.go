@@ -4,11 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	codegitea "code.gitea.io/sdk/gitea"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // ---- parseDecomposedSubtasks ----
@@ -43,13 +49,27 @@ func TestParseDecomposedSubtasks(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects more than 6 subtasks", func(t *testing.T) {
-		items := make([]string, 0, 7)
-		for i := range 7 {
+	t.Run("rejects more than 5 subtasks", func(t *testing.T) {
+		items := make([]string, 0, 6)
+		for i := range 6 {
 			items = append(items, fmt.Sprintf(`{"title":"T%d","body":"b","depends_on":[]}`, i))
 		}
 		if _, err := parseDecomposedSubtasks("[" + strings.Join(items, ",") + "]"); err == nil {
-			t.Fatal("expected error for 7 subtasks")
+			t.Fatal("expected error for 6 subtasks (contract is 2-5)")
+		}
+	})
+
+	t.Run("accepts exactly 5 subtasks", func(t *testing.T) {
+		items := make([]string, 0, 5)
+		for i := range 5 {
+			items = append(items, fmt.Sprintf(`{"title":"T%d","body":"b","depends_on":[]}`, i))
+		}
+		subs, err := parseDecomposedSubtasks("[" + strings.Join(items, ",") + "]")
+		if err != nil {
+			t.Fatalf("parse 5 subtasks: %v", err)
+		}
+		if len(subs) != 5 {
+			t.Fatalf("len = %d, want 5", len(subs))
 		}
 	})
 
@@ -143,18 +163,11 @@ func TestCreateDecomposedSubtasks(t *testing.T) {
 		t.Fatalf("POST /issues calls = %d, want 2", len(fg.createdIssues))
 	}
 	for i, iss := range fg.createdIssues {
-		// Trigger label (ai-auto = id 9) plus ai-decomposed (id 12) on every subtask.
-		hasTrigger, hasDecomposed := false, false
-		for _, id := range iss.labels {
-			switch id {
-			case 9:
-				hasTrigger = true
-			case 12:
-				hasDecomposed = true
-			}
-		}
-		if !hasTrigger || !hasDecomposed {
-			t.Errorf("subtask %d labels = %v, want ai-auto (9) and ai-decomposed (12)", i, iss.labels)
+		// Creation carries ONLY ai-decomposed (id 12): the trigger label must not
+		// be on the issue yet, or an early issues webhook could start the
+		// subtask before its dependencies exist.
+		if len(iss.labels) != 1 || iss.labels[0] != 12 {
+			t.Errorf("subtask %d creation labels = %v, want only ai-decomposed (12)", i, iss.labels)
 		}
 		if !strings.Contains(iss.body, "Parent issue: #7") {
 			t.Errorf("subtask %d body missing parent link: %q", i, iss.body)
@@ -167,6 +180,19 @@ func TestCreateDecomposedSubtasks(t *testing.T) {
 	dep := fg.depsAdded[0]
 	if dep.issue != created[1] || dep.blocker != created[0] || dep.owner != "f" || dep.repo != "r" {
 		t.Errorf("dependency call = %+v, want issue=%d blocker=%d owner=f repo=r", dep, created[1], created[0])
+	}
+	// The trigger label (ai-auto = id 9) lands afterwards via POST labels on both
+	// fully-wired subtasks.
+	for i, num := range created {
+		if !slices.Contains(fg.added[num], 9) {
+			t.Errorf("subtask %d (#%d) missing trigger label ai-auto (9); added = %v", i, num, fg.added[num])
+		}
+	}
+	// Call order: both issues created first, then the dependency, then the
+	// trigger labels — never a trigger label before its dependencies are wired.
+	wantLog := []string{"create-issue", "create-issue", "add-dep", "add-label", "add-label"}
+	if !slices.Equal(fg.callLog, wantLog) {
+		t.Errorf("call log = %v, want %v", fg.callLog, wantLog)
 	}
 }
 
@@ -192,18 +218,61 @@ func TestCreateDecomposedSubtasksUnknownTriggerFallsBackToReady(t *testing.T) {
 	fg.mu.Lock()
 	defer fg.mu.Unlock()
 	for i, iss := range fg.createdIssues {
-		hasReady, hasDecomposed := false, false
-		for _, id := range iss.labels {
-			switch id {
-			case 1: // ai-ready
-				hasReady = true
-			case 12: // ai-decomposed
-				hasDecomposed = true
-			}
+		// Creation carries only ai-decomposed; the resolved fallback trigger
+		// (ai-ready = id 1) is added afterwards via POST labels.
+		if len(iss.labels) != 1 || iss.labels[0] != 12 {
+			t.Errorf("subtask %d creation labels = %v, want only ai-decomposed (12)", i, iss.labels)
 		}
-		if !hasReady || !hasDecomposed {
-			t.Errorf("subtask %d labels = %v, want ai-ready (1) fallback and ai-decomposed (12)", i, iss.labels)
+		if !slices.Contains(fg.added[iss.number], 1) {
+			t.Errorf("subtask %d (#%d) missing ai-ready (1) fallback trigger; added = %v", i, iss.number, fg.added[iss.number])
 		}
+	}
+}
+
+// TestCreateDecomposedSubtasksDependencyFailure asserts a dependency that never
+// lands after its retries: the subtask is NOT triggered (it must not start ahead
+// of its blocker), the fully-wired sibling still gets its trigger label, and the
+// error names the problematic subtask and blocker.
+func TestCreateDecomposedSubtasksDependencyFailure(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.failDeps = true
+	srv := httptest.NewServer(fg.handler())
+	t.Cleanup(srv.Close)
+	o := newDepTestOrchestrator(t, srv.URL)
+	client, err := codegitea.NewClient(srv.URL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	subs := []decomposedSubtask{
+		{Title: "First part", Body: "implement X"},
+		{Title: "Second part", Body: "implement Y", DependsOn: []int{0}},
+	}
+	created, err := o.createDecomposedSubtasks(context.Background(), client, "f", "r", 7, subs, labelAIAuto)
+	if err == nil {
+		t.Fatal("expected error when the dependency never lands")
+	}
+	if !strings.Contains(err.Error(), "Second part") || !strings.Contains(err.Error(), "#1") {
+		t.Errorf("error must name the subtask and blocker, got: %v", err)
+	}
+	if len(created) != 2 {
+		t.Fatalf("created = %v, want 2 issues (creation itself succeeded)", created)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	// One dependency, retried up to 2 times: 3 POST attempts.
+	if len(fg.depsAdded) != 3 {
+		t.Errorf("dependency attempts = %d, want 3 (initial + 2 retries)", len(fg.depsAdded))
+	}
+	// The blocked subtask (#2) must NOT carry the trigger label; the fully-wired
+	// sibling (#1) keeps it.
+	if slices.Contains(fg.added[created[1]], 9) {
+		t.Errorf("blocked subtask #%d got trigger label despite unwired dependency; added = %v", created[1], fg.added[created[1]])
+	}
+	if !slices.Contains(fg.added[created[0]], 9) {
+		t.Errorf("fully-wired subtask #%d missing trigger label; added = %v", created[0], fg.added[created[0]])
 	}
 }
 
@@ -229,4 +298,185 @@ func TestBuildDecomposeBrief(t *testing.T) {
 	if strings.Index(brief, "Repository: f/r") > strings.Index(brief, "Issue #42") {
 		t.Error("repo context must precede task data in the brief")
 	}
+}
+
+// ---- processIssue auto-decomposition branch (shouldAutoDecompose) ----
+
+// writeFakeOpencode writes a fake opencode binary playing every pipeline role:
+// scout and the regular architect return canned text; the architect's decompose
+// run (recognized by the "hit its stage timeout" marker unique to
+// buildDecomposeBrief) returns decomposeOut verbatim; coder sleeps far longer
+// than the test AgentTimeout, so it is killed with errAgentTimeout.
+func writeFakeOpencode(t *testing.T, decomposeOut string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "opencode-fake")
+	script := `#!/bin/sh
+agent=""
+brief=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--agent" ] && agent="$a"
+  brief="$a"
+  prev="$a"
+done
+case "$agent" in
+  scout) echo "scout context" ;;
+  architect)
+    case "$brief" in
+      *"hit its stage timeout"*) printf '%s\n' '` + decomposeOut + `' ;;
+      *) echo "design plan" ;;
+    esac ;;
+  coder*) sleep 30 ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake opencode script: %v", err)
+	}
+	return bin
+}
+
+// newDecomposePipelineServer serves a bare git repo over dumb HTTP (so
+// prepareWorkspace can clone f/r.git) and the fake Gitea API under /api/v1 on
+// one server, returning its URL.
+func newDecomposePipelineServer(t *testing.T, fg *fakeGitea) string {
+	t.Helper()
+	root := t.TempDir()
+	ownerDir := filepath.Join(root, "f")
+	if err := os.MkdirAll(ownerDir, 0o755); err != nil {
+		t.Fatalf("mkdir owner dir: %v", err)
+	}
+	bare := filepath.Join(ownerDir, "r.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", bare, seed)
+	runTestGit(t, seed, "config", "user.name", "Test")
+	runTestGit(t, seed, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("X\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", ".")
+	runTestGit(t, seed, "commit", "-m", "X")
+	runTestGit(t, seed, "push", "origin", "main")
+	runTestGit(t, bare, "update-server-info")
+
+	api := fg.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			api.ServeHTTP(w, r)
+			return
+		}
+		http.FileServer(http.Dir(root)).ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// counterValue reads one counter series from the default registry; a series
+// that does not exist yet (pre-initialized only when its first task starts)
+// reads as 0.
+func counterValue(t *testing.T, name string, labels map[string]string) float64 {
+	t.Helper()
+	families, err := prometheus.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("gather metrics: %v", err)
+	}
+	for _, f := range families {
+		if f.GetName() != name {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			match := true
+			for _, l := range m.GetLabel() {
+				if want, ok := labels[l.GetName()]; ok && l.GetValue() != want {
+					match = false
+					break
+				}
+			}
+			if match {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
+}
+
+// TestProcessIssueAutoDecompose covers the shouldAutoDecompose branch inside
+// processIssue: a coder timeout on a fresh issue hands the task to the
+// architect. Valid decomposition JSON removes ai-in-progress, adds
+// ai-decomposed, deletes the workspace and counts
+// tasks_total{status="decomposed"}; invalid architect output sends the task
+// through markFailed instead.
+func TestProcessIssueAutoDecompose(t *testing.T) {
+	const decomposedJSON = `[{"title":"A","body":"a","depends_on":[]},{"title":"B","body":"b","depends_on":[0]}]`
+
+	t.Run("valid decomposition", func(t *testing.T) {
+		fg := newFakeGitea()
+		fg.labelsJSON = allLabelsJSON
+		o := newDepTestOrchestrator(t, newDecomposePipelineServer(t, fg))
+		o.cfg.ScoutAgent = defaultScoutAgent
+		o.cfg.ArchitectAgent = defaultArchitectAgent
+		o.cfg.MaxReviewLoops = 1         // run the iteration loop once: scout → architect → coder
+		o.cfg.AgentTimeout = time.Second // coder sleeps far longer -> errAgentTimeout
+		o.cfg.OpenCodeBin = writeFakeOpencode(t, decomposedJSON)
+
+		before := counterValue(t, "ai_factory_tasks_total", map[string]string{"repo": "r", "status": "decomposed"})
+		outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"})
+		if err != nil {
+			t.Fatalf("processIssue: %v", err)
+		}
+		if outcome != outcomeCompleted {
+			t.Errorf("outcome = %d, want outcomeCompleted", outcome)
+		}
+
+		fg.mu.Lock()
+		defer fg.mu.Unlock()
+		if !slices.Contains(fg.removed[7], 2) {
+			t.Errorf("ai-in-progress (2) not removed from issue 7; removed = %v", fg.removed[7])
+		}
+		if !slices.Contains(fg.added[7], 12) {
+			t.Errorf("ai-decomposed (12) not added to issue 7; added = %v", fg.added[7])
+		}
+		if len(fg.createdIssues) != 2 {
+			t.Fatalf("subtasks created = %d, want 2", len(fg.createdIssues))
+		}
+		for _, iss := range fg.createdIssues {
+			if len(iss.labels) != 1 || iss.labels[0] != 12 {
+				t.Errorf("subtask #%d creation labels = %v, want only ai-decomposed (12)", iss.number, iss.labels)
+			}
+		}
+		if after := counterValue(t, "ai_factory_tasks_total", map[string]string{"repo": "r", "status": "decomposed"}); after-before != 1 {
+			t.Errorf("tasks_total{status=decomposed} delta = %v, want 1", after-before)
+		}
+		if _, err := os.Stat(workspaceDir(o.cfg.WorkspacesDir, "r", 7)); !os.IsNotExist(err) {
+			t.Errorf("workspace not removed after decomposition (stat err = %v)", err)
+		}
+	})
+
+	t.Run("invalid architect JSON fails the issue", func(t *testing.T) {
+		fg := newFakeGitea()
+		fg.labelsJSON = allLabelsJSON
+		o := newDepTestOrchestrator(t, newDecomposePipelineServer(t, fg))
+		o.cfg.ScoutAgent = defaultScoutAgent
+		o.cfg.ArchitectAgent = defaultArchitectAgent
+		o.cfg.MaxReviewLoops = 1
+		o.cfg.AgentTimeout = time.Second
+		o.cfg.OpenCodeBin = writeFakeOpencode(t, "not a json array")
+
+		outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"})
+		if err != nil {
+			t.Fatalf("processIssue: %v", err)
+		}
+		if outcome != outcomeFailed {
+			t.Errorf("outcome = %d, want outcomeFailed", outcome)
+		}
+
+		fg.mu.Lock()
+		defer fg.mu.Unlock()
+		if len(fg.createdIssues) != 0 {
+			t.Errorf("subtasks created despite invalid JSON: %v", fg.createdIssues)
+		}
+		if !slices.Contains(fg.added[7], 4) {
+			t.Errorf("ai-failed (4) not added to issue 7; added = %v", fg.added[7])
+		}
+	})
 }

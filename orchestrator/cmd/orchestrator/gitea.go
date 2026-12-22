@@ -280,15 +280,44 @@ func createIssueDependency(ctx context.Context, cfg config, owner, repo string, 
 	return nil
 }
 
+// dependencyRetryPause is the short wait between createIssueDependency attempts;
+// a transient Gitea hiccup usually clears within it.
+const dependencyRetryPause = 300 * time.Millisecond
+
+// linkSubtaskDependency wires issue index to depend on blocker, retrying up to
+// two times with dependencyRetryPause between attempts (cancellation-aware).
+// A dependency that never lands is NOT optional: the caller must leave its
+// subtask without the trigger label so it cannot start ahead of its blocker.
+func linkSubtaskDependency(ctx context.Context, cfg config, owner, repo string, index, blocker int64) error {
+	const attempts = 3 // initial attempt + 2 retries
+	var err error
+	for attempt := range attempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(dependencyRetryPause):
+			}
+		}
+		if err = createIssueDependency(ctx, cfg, owner, repo, index, blocker); err == nil {
+			return nil
+		}
+		slog.Warn("create subtask dependency failed, retrying", "issue", index, "blocker", blocker, "attempt", attempt+1, "error", err)
+	}
+	return err
+}
+
 // createDecomposedSubtasks creates the architect's subtasks as new issues in
-// owner/repo. Each subtask gets the parent's trigger label (so it re-enters the
-// pipeline with the original routing; ai-ready is the fallback when the label
-// cannot be resolved) plus ai-decomposed (so a coder timeout on a subtask goes
-// to ai-failed instead of decomposing again), and its body links back to the
-// parent issue. Dependencies are wired right after each issue is created —
-// depends_on indexes always point at earlier, already-created subtasks — so the
-// dependency gate sees them before the next trigger webhook can fire. A failed
-// dependency call is logged, not fatal: the gate re-checks when blockers close.
+// owner/repo. The ordering is deliberate to close a race with the issues
+// webhook: step 1 creates every subtask with ONLY ai-decomposed (no trigger
+// label), so an early "issues" webhook cannot enqueue a subtask before its
+// blockers exist; step 2 wires all depends_on links (with retries); step 3 adds
+// the resolved trigger label (ai-ready fallback when the original label cannot
+// be resolved) via addIssueLabel to exactly those subtasks whose dependencies
+// were all wired — only they may enter the pipeline. A dependency that still
+// fails after its retries leaves its subtask untriggered (it must not start
+// ahead of its blocker) and the returned error names the offending subtask and
+// blocker so the caller can fail the parent issue.
 func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *codegitea.Client, owner, repo string, parentIndex int64, subs []decomposedSubtask, triggerLabel string) ([]int64, error) {
 	labelIDs := o.ensureRepoLabels(ctx, client, owner, repo)
 	triggerID := labelIDs[triggerLabel]
@@ -297,12 +326,12 @@ func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *cod
 	}
 	decomposedID := labelIDs[labelAIDecomposed]
 
+	// Step 1: create every subtask with ai-decomposed only (so a coder timeout
+	// on it goes to ai-failed instead of decomposing again); the body links back
+	// to the parent issue. No trigger label yet.
 	created := make([]int64, 0, len(subs))
 	for _, st := range subs {
-		labels := make([]int64, 0, 2)
-		if triggerID > 0 {
-			labels = append(labels, triggerID)
-		}
+		labels := make([]int64, 0, 1)
 		if decomposedID > 0 {
 			labels = append(labels, decomposedID)
 		}
@@ -315,17 +344,41 @@ func (o *orchestrator) createDecomposedSubtasks(ctx context.Context, client *cod
 			return nil, fmt.Errorf("create subtask %q: %w", st.Title, err)
 		}
 		created = append(created, issue.Index)
+	}
+
+	// Step 2: wire every dependency before any subtask can be triggered. Track
+	// the first failure so the error names the problematic subtask and blocker.
+	var depErr error
+	wired := make([]bool, len(subs)) // all dependencies wired for this subtask
+	for i, st := range subs {
+		wired[i] = true
 		for _, dep := range st.DependsOn {
-			if dep < 0 || dep >= len(created)-1 {
-				slog.Warn("subtask dependency out of range, skipped", "issue", issue.Index, "dep", dep)
+			if dep < 0 || dep >= i {
+				slog.Warn("subtask dependency out of range, skipped", "issue", created[i], "dep", dep)
 				continue
 			}
-			if err := createIssueDependency(ctx, o.cfg, owner, repo, issue.Index, created[dep]); err != nil {
-				slog.Warn("create subtask dependency", "issue", issue.Index, "blocker", created[dep], "error", err)
+			blocker := created[dep]
+			if err := linkSubtaskDependency(ctx, o.cfg, owner, repo, created[i], blocker); err != nil {
+				wired[i] = false
+				if depErr == nil {
+					depErr = fmt.Errorf("subtask %q (#%d) depends on blocker #%d: %w", st.Title, created[i], blocker, err)
+				}
 			}
 		}
 	}
-	return created, nil
+
+	// Step 3: trigger only the fully-wired subtasks; a subtask with an unwired
+	// dependency stays without the trigger label so it cannot start ahead of its
+	// blocker.
+	for i := range subs {
+		if !wired[i] || triggerID <= 0 {
+			continue
+		}
+		if err := addIssueLabel(ctx, client, owner, repo, created[i], triggerID); err != nil {
+			slog.Warn("add trigger label to subtask", "issue", created[i], "error", err)
+		}
+	}
+	return created, depErr
 }
 
 // unblockDependents re-queues every ai-blocked issue in the repo whose blockers

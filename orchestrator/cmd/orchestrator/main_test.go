@@ -179,6 +179,9 @@ type fakeGitea struct {
 	createdIssues []fakeIssue   // POST /issues calls, in creation order
 	depsAdded     []fakeDepCall // POST dependencies calls, in call order
 	nextIssueNum  int64         // number handed out by the next POST /issues
+
+	callLog  []string // ordered mutating-call log: "create-issue", "add-dep", "add-label"
+	failDeps bool     // when set, POST dependencies answers 500 (attempts still recorded)
 }
 
 // fakeIssue records one POST /issues invocation as the SDK sends it.
@@ -249,7 +252,12 @@ func (fg *fakeGitea) handler() http.Handler {
 				http.Error(w, "bad body", http.StatusBadRequest)
 				return
 			}
+			fg.callLog = append(fg.callLog, "add-dep")
 			fg.depsAdded = append(fg.depsAdded, fakeDepCall{issue: n, blocker: opt.Index, owner: opt.Owner, repo: opt.Repo})
+			if fg.failDeps {
+				http.Error(w, "dependency backend down", http.StatusInternalServerError)
+				return
+			}
 			w.WriteHeader(http.StatusCreated)
 		case len(parts) == 1 && parts[0] == "issues" && r.Method == http.MethodPost:
 			var opt struct {
@@ -262,6 +270,7 @@ func (fg *fakeGitea) handler() http.Handler {
 				return
 			}
 			fg.nextIssueNum++
+			fg.callLog = append(fg.callLog, "create-issue")
 			fg.createdIssues = append(fg.createdIssues, fakeIssue{number: fg.nextIssueNum, title: opt.Title, body: opt.Body, labels: opt.Labels})
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"number":%d}`, fg.nextIssueNum)
@@ -274,6 +283,7 @@ func (fg *fakeGitea) handler() http.Handler {
 				http.Error(w, "bad body", http.StatusBadRequest)
 				return
 			}
+			fg.callLog = append(fg.callLog, "add-label")
 			fg.added[n] = append(fg.added[n], opt.Labels...)
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprint(w, "[]")

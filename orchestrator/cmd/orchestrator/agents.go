@@ -543,8 +543,9 @@ Return ONLY a strictly valid JSON array of objects [{"title": "...", "body": "..
 // parseDecomposedSubtasks extracts the architect's subtask JSON array from raw
 // model output. It takes the text between the first "[" and the last "]" (so a
 // ```json fence or stray prose around the array is tolerated), decodes it and
-// validates: 2-6 items, non-empty trimmed Title and Body, and every depends_on
-// index satisfies 0 <= dep < i (forward/self references would create cycles).
+// validates: 2-5 items (the same range buildDecomposeBrief promises), non-empty
+// trimmed Title and Body, and every depends_on index satisfies 0 <= dep < i
+// (forward/self references would create cycles).
 func parseDecomposedSubtasks(raw string) ([]decomposedSubtask, error) {
 	s := strings.TrimSpace(raw)
 	i := strings.Index(s, "[")
@@ -556,8 +557,8 @@ func parseDecomposedSubtasks(raw string) ([]decomposedSubtask, error) {
 	if err := json.UnmarshalRead(strings.NewReader(s[i:j+1]), &subs); err != nil {
 		return nil, fmt.Errorf("decode subtasks: %w", err)
 	}
-	if len(subs) < 2 || len(subs) > 6 {
-		return nil, fmt.Errorf("decomposition produced %d subtasks, want 2-6", len(subs))
+	if len(subs) < 2 || len(subs) > 5 {
+		return nil, fmt.Errorf("decomposition produced %d subtasks, want 2-5", len(subs))
 	}
 	for idx, st := range subs {
 		if strings.TrimSpace(st.Title) == "" || strings.TrimSpace(st.Body) == "" {

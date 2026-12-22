@@ -835,6 +835,12 @@ func (o *orchestrator) handlePRLabelUpdated(w http.ResponseWriter, payload pullR
 		return
 	}
 
+	// Trigger for the re-queued revision: ai-revise alone falls back to ai-ready;
+	// a PR also carrying ai-auto/ai-simple-auto gets ai-auto (full pipeline +
+	// auto-merge). Deliberately NOT ai-simple-auto: if the coder times out during
+	// this revision, its auto-decomposed subtasks inherit this trigger label and
+	// must run the full cycle with the architect — a decomposed subtask is a new
+	// issue that must not skip the design step.
 	triggerLabel := labelAIReady
 	if hasAuto || hasSimpleAuto {
 		triggerLabel = labelAIAuto

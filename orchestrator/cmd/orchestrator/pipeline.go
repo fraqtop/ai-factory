@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,7 +44,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		}
 	}()
 
-	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
+	// Bounded HTTP client: a Gitea call (CreateIssue, labels, comments) must not
+	// hang the pipeline forever when the API is unreachable — every request gets
+	// the same cap as the dependency check.
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
+		codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
 	if err != nil {
 		return outcomeNone, fmt.Errorf("create gitea client: %w", err)
 	}
@@ -1036,7 +1041,7 @@ func shouldAutoDecompose(err error, t task) bool {
 // markFailed with an explanatory reason.
 func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codegitea.Client, ws string, t task, title, body, scoutContext, designPlan, coderPartial, conventions string, onNodeSwitch func(primary, fallbackAgent string)) ([]int64, error) {
 	brief := buildDecomposeBrief(t.index, title, body, t.repo, scoutContext, designPlan, coderPartial, conventions)
-	finishStage := beginStage("architect")
+	finishStage := beginStage("decompose")
 	out, err := runWithHeartbeat(ctx, client, t.owner, t.repo, t.index, 1, "архитектор (декомпозиция)", func() (string, error) {
 		return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, onNodeSwitch)
 	})

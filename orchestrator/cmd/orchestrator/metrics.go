@@ -66,7 +66,7 @@ var (
 // knownStages lists every stage label used by the pipeline. The in-flight
 // collector emits one series per known stage even when idle (value 0), so a
 // scrape always exposes the metric and dashboards can filter it with `> 0`.
-var knownStages = []string{"scout", "architect", "coder", "ci", "reviewer", "indexer"}
+var knownStages = []string{"scout", "architect", "decompose", "coder", "ci", "reviewer", "indexer"}
 
 // knownTaskStatuses and knownCIResults enumerate every label value of the
 // task and CI counters. preinitializeRepoMetrics creates their zero series so
