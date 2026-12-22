@@ -8,6 +8,9 @@
 #   aires-mcp   — rebuild mcp-search, kill it; opencode respawns it on the next MCP tool call
 #   aires-ind   — rebuild indexer, kill any in-flight indexer run (indexer is one-shot per task)
 #   aires-all   — aires-orc + aires-mcp + aires-ind
+#   aisync-roles — sync opencode roles (agents/*.md, AGENTS.md, skills/) from
+#                 deploy/opencode/ into ~/.config/opencode (= deploy.sh step 15,
+#                 without the full deploy); headless symlinks are ensured too
 #   ai-notify-on / ai-notify-off / ai-notify-status — toggle and inspect the
 #                 Mac/RTX node-switch Telegram notifications via the orchestrator
 #   aistatus    — print the factory status: running task(s) with stage/node,
@@ -53,6 +56,32 @@ aires-all() {
 	aires-orc
 	aires-mcp
 	aires-ind
+}
+
+# Sync opencode roles from the repo into ~/.config/opencode (deploy.sh step 15
+# only): agents/*.md and AGENTS.md are copied when they differ, skills/ is
+# copied wholesale; extra files in the config dir are left alone. Headless
+# symlinks (agents -> ../agents, opencode.json -> ../opencode.json) are ensured.
+aisync-roles() {
+	local src="$AI_FACTORY_ROOT/deploy/opencode" dst="$HOME/.config/opencode" f rel
+	[ -d "$src/agents" ] || { echo "aisync-roles: $src/agents not found — update the repo" >&2; return 1; }
+	mkdir -p "$dst/agents" "$dst/skills" "$dst/headless"
+	for f in "$src"/agents/*.md "$src/AGENTS.md"; do
+		[ -f "$f" ] || continue
+		rel="${f#"$src"/}"
+		if [ -f "$dst/$rel" ] && cmp -s "$f" "$dst/$rel"; then
+			echo "$rel: up to date"
+		else
+			cp "$f" "$dst/$rel"
+			echo "$rel: deployed from repo"
+		fi
+	done
+	if [ -d "$src/skills" ]; then
+		cp -a "$src/skills/." "$dst/skills/" && echo "skills/: deployed from repo"
+	fi
+	ln -sfn ../agents "$dst/headless/agents"
+	ln -sfn ../opencode.json "$dst/headless/opencode.json"
+	echo "headless: symlinks ensured (agents, opencode.json)"
 }
 
 ai-notify-on() {

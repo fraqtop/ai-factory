@@ -154,6 +154,7 @@ cd ai-factory
 | `aires-mcp` | убить `mcp-search`; opencode поднимет его заново при следующем MCP-вызове |
 | `aires-ind` | убить запущенный `indexer` (он одноразовый, запускается оркестратором на задачу) |
 | `aires-all` | все три подряд |
+| `aisync-roles` | синхронизировать роли из `deploy/opencode/` в `~/.config/opencode` (`agents/*.md`, `AGENTS.md`, `skills/`) — то же, что шаг 15 `deploy.sh`, без полного деплоя; headless-симлинки гарантируются |
 | `ai-notify-on` | включить Telegram-уведомления о перемещении задачи между нодами |
 | `ai-notify-off` | выключить их (состояние переживает рестарт демона) |
 | `ai-notify-status` | текущее состояние: `on` / `off` |
