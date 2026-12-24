@@ -293,6 +293,87 @@ func TestEnsureGeminiThoughtSignatures(t *testing.T) {
 	}
 }
 
+func TestClampMaxTokens(t *testing.T) {
+	tests := []struct {
+		name   string
+		body   string
+		capVal int
+		want   map[string]int // ожидаемые числовые значения после clamp; nil — изменений нет
+	}{
+		{name: "cap_zero_noop", body: `{"max_completion_tokens":32768,"max_tokens":16385}`, capVal: 0},
+		{name: "cap_negative_noop", body: `{"max_completion_tokens":32768,"max_tokens":16385}`, capVal: -1},
+		{name: "below_cap_unchanged", body: `{"max_completion_tokens":1024,"max_tokens":1024}`, capVal: 16384},
+		{name: "equal_cap_unchanged", body: `{"max_completion_tokens":16384,"max_tokens":16384}`, capVal: 16384},
+		{name: "above_cap_clamped", body: `{"max_completion_tokens":16385,"max_tokens":32768}`, capVal: 16384, want: map[string]int{"max_completion_tokens": 16384, "max_tokens": 16384}},
+		{name: "malformed_types_ignored", body: `{"max_completion_tokens":"16384","max_tokens":true,"extra":null}`, capVal: 16384},
+		{name: "missing_keys_noop", body: `{"messages":[{"role":"user"}]}`, capVal: 16384},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var m map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(tt.body), &m); err != nil {
+				t.Fatalf("unmarshal body: %v", err)
+			}
+			changed := clampMaxTokens(m, tt.capVal)
+			if tt.want == nil {
+				if changed {
+					t.Error("clampMaxTokens reported a change, want none")
+				}
+				return
+			}
+			if !changed {
+				t.Fatalf("clampMaxTokens reported no change, want clamped values %v", tt.want)
+			}
+			for key, wantVal := range tt.want {
+				var got int
+				if err := json.Unmarshal(m[key], &got); err != nil {
+					t.Errorf("%s: unmarshal clamped value: %v", key, err)
+					continue
+				}
+				if got != wantVal {
+					t.Errorf("%s = %d, want %d", key, got, wantVal)
+				}
+			}
+		})
+	}
+}
+
+func TestPrepareBodyClampsMaxTokens(t *testing.T) {
+	body := []byte(`{"model":"x","max_completion_tokens":32768,"max_tokens":16385}`)
+	local := Target{BaseURL: "http://local/v1"}
+
+	// Без cap тело проходит без перекодировки.
+	out, _ := prepareBody(body, "x", local, false)
+	if !bytes.Equal(out, body) {
+		t.Errorf("no cap: body changed: %s", out)
+	}
+
+	// С cap оба поля урезаются до потолка.
+	out, _ = prepareBody(body, "x", Target{BaseURL: "http://local/v1", MaxCompletionTokensCap: 16384}, false)
+	var m map[string]any
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("unmarshal clamped body: %v (body=%s)", err, out)
+	}
+	if m["max_completion_tokens"] != float64(16384) || m["max_tokens"] != float64(16384) {
+		t.Errorf("clamped = %v/%v, want 16384/16384", m["max_completion_tokens"], m["max_tokens"])
+	}
+}
+
+func TestNewGatewayHeaderTimeouts(t *testing.T) {
+	gw, err := newGateway(Config{HeaderTimeoutSec: 25, ProxyURL: "http://127.0.0.1:9"})
+	if err != nil {
+		t.Fatalf("newGateway: %v", err)
+	}
+	direct := gw.direct.Transport.(*http.Transport)
+	if direct.ResponseHeaderTimeout < 90*time.Second {
+		t.Errorf("direct ResponseHeaderTimeout = %v, want >= 90s (grace для холодной загрузки локальных целей)", direct.ResponseHeaderTimeout)
+	}
+	proxy := gw.proxy.Transport.(*http.Transport)
+	if proxy.ResponseHeaderTimeout != 25*time.Second {
+		t.Errorf("proxy ResponseHeaderTimeout = %v, want 25s (настроенный header_timeout_sec)", proxy.ResponseHeaderTimeout)
+	}
+}
+
 func TestUnknownRoleGoesToDefaultTargetWithoutSubstitution(t *testing.T) {
 	up := echoUpstream(t, "")
 	defer up.Close()
@@ -1197,6 +1278,37 @@ func TestLoadConfigTargetsAndRefs(t *testing.T) {
 	}
 }
 
+func TestLoadConfigMaxCompletionTokensCap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := `{
+		"default_target": "rtx",
+		"targets": {
+			"groq": {"base_url": "http://groq/v1", "model": "gm", "max_completion_tokens_cap": 16384},
+			"rtx": {"base_url": "http://rtx/v1", "model": "rm"}
+		},
+		"roles": {
+			"scout": ["groq"],
+			"fallback": ["groq", "rtx"]
+		}
+	}`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if got := cfg.Roles["scout"][0].MaxCompletionTokensCap; got != 16384 {
+		t.Errorf("scout[0].MaxCompletionTokensCap = %d, want 16384 (cap должен резолвиться через строковую ссылку)", got)
+	}
+	if got := cfg.Roles["fallback"][0].MaxCompletionTokensCap; got != 16384 {
+		t.Errorf("fallback[0].MaxCompletionTokensCap = %d, want 16384", got)
+	}
+	if got := cfg.Roles["fallback"][1].MaxCompletionTokensCap; got != 0 {
+		t.Errorf("fallback[1].MaxCompletionTokensCap = %d, want 0 (цель без cap)", got)
+	}
+}
+
 func TestSharedCooldownAcrossRoles(t *testing.T) {
 	sharedHits := 0
 	shared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1275,6 +1387,27 @@ func TestLoadConfigUnknownTargetRef(t *testing.T) {
 	})
 	t.Run("null_target", func(t *testing.T) {
 		path := write(`{"roles": {"scout": [null]}}`)
+		_, err := loadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), "null") {
+			t.Errorf("err = %v, want ошибку про null", err)
+		}
+	})
+	t.Run("fallback_unknown_ref", func(t *testing.T) {
+		path := write(`{"roles": {"fallback": ["nope"]}}`)
+		_, err := loadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), "fallback") || !strings.Contains(err.Error(), "nope") {
+			t.Errorf("err = %v, want ошибку с fallback и nope", err)
+		}
+	})
+	t.Run("fallback_empty_ref", func(t *testing.T) {
+		path := write(`{"roles": {"fallback": [""]}}`)
+		_, err := loadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), "fallback") {
+			t.Errorf("err = %v, want ошибку с именем роли fallback", err)
+		}
+	})
+	t.Run("fallback_null_target", func(t *testing.T) {
+		path := write(`{"roles": {"fallback": [null]}}`)
 		_, err := loadConfig(path)
 		if err == nil || !strings.Contains(err.Error(), "null") {
 			t.Errorf("err = %v, want ошибку про null", err)

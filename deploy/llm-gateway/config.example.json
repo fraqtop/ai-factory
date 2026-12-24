@@ -26,7 +26,8 @@
       "api_key_env": "GROQ_API_KEY",
       "model": "qwen/qwen3.8-27b",
       "use_proxy": true,
-      "max_body_bytes": 45000
+      "max_body_bytes": 45000,
+      "max_completion_tokens_cap": 16384
     },
     "groq-gpt-oss-120b": {
       "base_url": "https://api.groq.com/openai/v1",
@@ -90,7 +91,16 @@
     "coder": ["rtx-scout"],
     "coder-mid": ["rtx-coder-mid"],
     "coder-heavy": ["rtx-coder-heavy"],
-    "fallback": ["rtx-scout"],
+    "fallback": [
+      "gemini-3-5-flash-lite",
+      "groq-qwen3-8-27b",
+      "groq-gpt-oss-120b",
+      "opencode-free",
+      "gemini-4-hydrogen",
+      "groq-gpt-oss-20b",
+      "gemini-gemma-4-31b",
+      "rtx-scout"
+    ],
     "architect": [
       "gemini-4-hydrogen",
       "groq-qwen3-8-27b",

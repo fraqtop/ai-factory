@@ -434,6 +434,7 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 	briefs := map[string]string{
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
+		"decompose": buildDecomposeBrief(1, "Title", "Body", "demo", "", "Plan", "partial", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
 		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
 	}
@@ -446,11 +447,14 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 
 // TestAgentBriefsMentionCodeSearch enforces that every headless brief points
 // agents at the code-search MCP tool and shows the exact Code Mode call form,
-// since the tool is not exposed as a native top-level tool.
+// since the tool is not exposed as a native top-level tool. It also forbids the
+// bare search(...) hints: groq-gpt-oss models turn them into tool-call
+// validation failures ("attempted to call tool 'search'").
 func TestAgentBriefsMentionCodeSearch(t *testing.T) {
 	briefs := map[string]string{
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
+		"decompose": buildDecomposeBrief(1, "Title", "Body", "demo", "", "Plan", "partial", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
 		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
 	}
@@ -460,6 +464,37 @@ func TestAgentBriefsMentionCodeSearch(t *testing.T) {
 		}
 		if !strings.Contains(brief, `tools["code-search"].search_codebase`) {
 			t.Errorf("%s brief must show the Code Mode call syntax", name)
+		}
+		if strings.Contains(brief, `search({ namespace:`) || strings.Contains(brief, `search("search_codebase")`) {
+			t.Errorf("%s brief must not hint at a bare search tool", name)
+		}
+		if !strings.Contains(brief, "namespace discovery via the built-in search function is allowed") {
+			t.Errorf("%s brief must allow in-execute namespace discovery (ban applies only to top-level calls)", name)
+		}
+	}
+}
+
+// TestAgentBriefsEmptyInputsOmitBareSearch checks that briefs built from empty
+// context inputs (repo, conventions, scoutContext, designPlan, coderPartial)
+// stay valid and never reintroduce a bare search( hint.
+func TestAgentBriefsEmptyInputsOmitBareSearch(t *testing.T) {
+	briefs := map[string]string{
+		"scout":     buildScoutBrief(1, "Title", "Body", "", ""),
+		"architect": buildArchitectBrief(1, "Title", "Body", "", "", ""),
+		"decompose": buildDecomposeBrief(1, "Title", "Body", "", "", "", "", ""),
+		"coder":     buildCoderBrief(1, "Title", "Body", "", "", "", defaultCoderAgent),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "", "", "", 1),
+	}
+	for name, brief := range briefs {
+		if strings.TrimSpace(brief) == "" {
+			t.Errorf("%s brief must not be empty", name)
+			continue
+		}
+		if !strings.Contains(brief, `tools["code-search"].search_codebase`) {
+			t.Errorf("%s brief must still show the Code Mode call syntax", name)
+		}
+		if strings.Contains(brief, "search(") {
+			t.Errorf("%s brief must not reintroduce a bare search( hint", name)
 		}
 	}
 }

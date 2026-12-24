@@ -32,6 +32,11 @@ import (
 const (
 	defaultListen               = "127.0.0.1:8318"
 	defaultHeaderTimeoutSec     = 25
+	// defaultLocalHeaderTimeoutSec — нижняя граница ResponseHeaderTimeout для
+	// direct-транспорта (локальные цели): холодная загрузка модели на llama-swap/
+	// omlx может занимать десятки секунд, облачные цели идут через proxy со своим
+	// значением header_timeout_sec.
+	defaultLocalHeaderTimeoutSec = 90
 	defaultCooldownSec          = 60
 	defaultFreeLimitCooldownSec = 1800
 	defaultQuotaCooldownSec     = 21600
@@ -66,6 +71,11 @@ type Target struct {
 	// cooldown (например, бесплатный тариф Groq с потолком 8000 TPM:
 	// раздутая история ловит HTTP 413 и блокирует цель на 60 с).
 	MaxBodyBytes int `json:"max_body_bytes,omitempty"`
+	// MaxCompletionTokensCap — потолок max_completion_tokens/max_tokens в теле
+	// запроса: превышение урезается до cap до отправки (например, Groq-цель
+	// qwen/qwen3.8-27b отклоняет max_completion_tokens > 16384 с HTTP 400 и
+	// уходит в cooldown). 0 — не задано, значения не трогаются.
+	MaxCompletionTokensCap int `json:"max_completion_tokens_cap,omitempty"`
 }
 
 // UnmarshalJSON допускает два формата элемента roles/default_target:
@@ -505,12 +515,15 @@ type gateway struct {
 // Транспорты клонируются из http.DefaultTransport, сохраняя DialContext,
 // TLSHandshakeTimeout и IdleConnTimeout (иначе зависание TCP/TLS ждало бы
 // системного таймаута ядра); поверх выставляется только Proxy и
-// ResponseHeaderTimeout, чтобы не обрывать SSE.
+// ResponseHeaderTimeout, чтобы не обрывать SSE. Direct получает щедрый
+// таймаут заголовков (не меньше defaultLocalHeaderTimeoutSec): локальные цели
+// могут холодно грузить модель десятки секунд; proxy-целям (облако) остаётся
+// настроенный header_timeout_sec.
 func newGateway(cfg Config) (*gateway, error) {
 	headerTimeout := time.Duration(cfg.HeaderTimeoutSec) * time.Second
 	directTransport := http.DefaultTransport.(*http.Transport).Clone()
 	directTransport.Proxy = nil
-	directTransport.ResponseHeaderTimeout = headerTimeout
+	directTransport.ResponseHeaderTimeout = max(headerTimeout, time.Duration(defaultLocalHeaderTimeoutSec)*time.Second)
 	proxyTransport := directTransport
 	if cfg.ProxyURL != "" {
 		u, err := url.Parse(cfg.ProxyURL)
@@ -519,6 +532,7 @@ func newGateway(cfg Config) (*gateway, error) {
 		}
 		pt := directTransport.Clone()
 		pt.Proxy = http.ProxyURL(u)
+		pt.ResponseHeaderTimeout = headerTimeout
 		proxyTransport = pt
 	}
 	metrics := newModelMetrics()
@@ -937,15 +951,43 @@ func hasGeminiThoughtSignature(raw json.RawMessage) bool {
 	return extra.Google.ThoughtSignature != ""
 }
 
+// clampMaxTokens урезает числовые max_completion_tokens и max_tokens в теле до
+// capVal, если они больше (например, потолок 16384 у Groq-цели qwen/qwen3.8-27b:
+// превышение даёт HTTP 400 и cooldown цели). Значения меньше или равные capVal,
+// отсутствующие ключи и нецелочисленные значения (строки, bool, null, float) не
+// трогаются. Возвращает true, если что-то изменено; capVal <= 0 — no-op.
+func clampMaxTokens(m map[string]json.RawMessage, capVal int) bool {
+	if capVal <= 0 {
+		return false
+	}
+	changed := false
+	for _, key := range []string{"max_completion_tokens", "max_tokens"} {
+		raw, ok := m[key]
+		if !ok {
+			continue
+		}
+		var n int
+		if err := json.Unmarshal(raw, &n); err != nil {
+			continue
+		}
+		if n > capVal {
+			m[key] = json.RawMessage(strconv.Itoa(capVal))
+			changed = true
+		}
+	}
+	return changed
+}
+
 // prepareBody подменяет model в JSON-теле, если у цели задан model, для
 // не-Gemini целей (base_url без generativelanguage.googleapis.com) вырезает
 // extra_content из messages — независимо от substitute (в т.ч. при откате на
 // default_target), а для Gemini-целей проставляет заглушку thought_signature
 // элементам tool_calls без реальной подписи — тоже независимо от substitute.
 // При substitute=true вырезает из messages поля reasoning_content и reasoning
-// (ответ reasoning-модели ломает схему у следующего провайдера). Остальные
-// поля сохраняются байт-в-байт (map[string]json.RawMessage); если ничего не
-// изменилось — тело не перекодируется.
+// (ответ reasoning-модели ломает схему у следующего провайдера). Если у цели
+// задан MaxCompletionTokensCap, max_completion_tokens/max_tokens выше потолка
+// урезаются до него. Остальные поля сохраняются байт-в-байт
+// (map[string]json.RawMessage); если ничего не изменилось — тело не перекодируется.
 func prepareBody(body []byte, model string, t Target, substitute bool) ([]byte, string) {
 	isGemini := strings.Contains(t.BaseURL, "generativelanguage.googleapis.com")
 	stripExtra := !isGemini
@@ -968,6 +1010,9 @@ func prepareBody(body []byte, model string, t Target, substitute bool) ([]byte, 
 		changed = true
 	}
 	if isGemini && ensureGeminiThoughtSignatures(m) {
+		changed = true
+	}
+	if clampMaxTokens(m, t.MaxCompletionTokensCap) {
 		changed = true
 	}
 	if !changed {

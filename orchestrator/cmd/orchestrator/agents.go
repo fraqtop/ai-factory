@@ -521,7 +521,7 @@ func repoContextBlock(repo, conventions string) string {
 // generic fallback role.
 func buildScoutBrief(index int64, title, body, repo, conventions string) string {
 	b := `You are the context scout. Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, then verify matched files with read/grep.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); then verify matched files with read/grep.
 Return a compact context brief in English with file:line references, call chains, existing patterns, tests and open questions. At most 20 tool calls; never repeat a search and never empirically probe external tools. Follow your role instructions.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask to investigate:\nIssue #%d: %s\n\n%s", index, title, body)
@@ -539,7 +539,7 @@ func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventio
 		context = "No scout context is available — explore the codebase yourself."
 	}
 	context = capRunes(context, maxScoutContextRunes, scoutContextTruncatedNote)
-	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every claim against actual code.
+	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every claim against actual code.
 Write your response in English — all agents communicate with each other only in English.
 Response budget: target 300-600 words; hard maximum 1000 words; simple task (1-2 files, no new interfaces or migrations): 300-400 words; do not restate the issue or existing code; do not paste whole files, full diffs, or long code blocks (code fragments of 5-10 lines only when necessary).
 Exploration budget: at most 10 tool calls; prefer the scout brief and code-search over broad shell exploration; treat signatures, file:line references and excerpts from the scout brief as verified — do not re-read the same files without a specific contradiction or gap; never repeat an identical search; never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous, state an explicit assumption and risk in the design and write the design with a stated assumption rather than continuing to explore. Follow your role instructions for the full rules.
@@ -566,7 +566,7 @@ type decomposedSubtask struct {
 // strict JSON array of 2-5 atomic subtasks; parseDecomposedSubtasks tolerates
 // markdown fences around it.
 func buildDecomposeBrief(index int64, title, body, repo, scoutContext, designPlan, coderPartial, conventions string) string {
-	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every claim against actual code.
+	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every claim against actual code.
 Write your response in English — all agents communicate with each other only in English.
 The implementation coder hit its stage timeout trying to complete this task in one pass. Decompose it into 2-5 small, atomic subtasks that are independent or strictly sequential; each must touch one module/service or a narrow layer and fit comfortably into a single 10-15 minute coder run.
 For every subtask write a self-contained technical body: which files/functions to change, which tests to add, and the exact verification commands.
@@ -635,7 +635,7 @@ func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions
 	plan = capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
 	b := `You are the implementation coder. If the task is already implemented and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English.
 Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed, then read matched files to verify before editing. At most 20 tool calls; never repeat an identical tool call; never empirically probe external tools — state assumptions in your report.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); then read matched files to verify before editing. At most 20 tool calls; never repeat an identical tool call; never empirically probe external tools — state assumptions in your report.
 
 ⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`
 	if conventions != "" {
@@ -791,7 +791,7 @@ func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conve
 	if diffBlock == "" {
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
 	}
-	b := `You are a code inspector, not a test runner: a CI runner already runs the tests. Do NOT run tests, builds, benchmarks, stress tests or linters. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every finding by reading the matched files.
+	b := `You are a code inspector, not a test runner: a CI runner already runs the tests. Do NOT run tests, builds, benchmarks, stress tests or linters. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every finding by reading the matched files.
 Review Bugs & correctness (logic errors, edge cases, nil handling, error propagation, races, leaks, security, missing tests) and Code cleanliness & architecture (SRP, DRY, low coupling, layered architecture). At most 20 tool calls; never repeat identical calls or probe external tools. Follow your role instructions for the full rules.
 Write concisely — aim for 300-500 words — with file:line references and a concrete suggested fix per finding; separate blocking defects from nits; do not restate the diff.
 Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.

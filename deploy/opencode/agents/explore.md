@@ -41,7 +41,7 @@ The brief may ask for quick, medium or very thorough exploration. Match the effo
 
 ## Tools
 
-- Primary search tool: the code-search MCP tool `search_codebase` (MCP server `code-search`) — semantic search over indexed code chunks (`query` required; optional `repo`, `limit` default 8, max 50). Call it from Code Mode (`execute` tool) as `const r = await tools["code-search"].search_codebase({ query: "...", repo: "<repo>", limit: 8 });`; discover the namespace first with `search({ namespace: "code-search" })` if needed.
+- Primary search tool: the code-search MCP tool `search_codebase` (MCP server `code-search`) — semantic search over indexed code chunks (`query` required; optional `repo`, `limit` default 8, max 50). Only tools declared in `request.tools` may be called; there is no bare `search` tool — never call `search(...)` directly. Inside Code Mode (`execute`), namespace discovery via the built-in `search()` function is allowed — the ban applies only to top-level tool calls. Call it inside Code Mode (`execute` tool) as `const r = await tools["code-search"].search_codebase({ query: "...", repo: "<repo>", limit: 8 });`.
 - `read`, `glob`, `grep` for local files.
 - `shell` for read-only discovery: `rg`, `git log/show/diff`, `go doc`, `go list`, `find`, `jq`, `tree`. Never use shell to modify anything.
 - `webfetch`/`websearch` only when the brief asks about external docs or upstream behavior; prefer the repository.

@@ -20,7 +20,7 @@ You are the implementation engineer. You change code and verify it; you do not r
 ## Tools
 
 - Use the code-search MCP tool `search_codebase` when the brief does not name the exact files or you need to find existing patterns and call sites.
-- Call it from Code Mode (`execute` tool) as `const r = await tools["code-search"].search_codebase({ query: "...", repo: "<repo>", limit: 8 });`. If the `code-search` namespace is not loaded yet, discover it first with `search({ namespace: "code-search" })` or `search("search_codebase")`.
+- Only tools declared in `request.tools` may be called; there is no bare `search` tool — never call `search(...)` directly. Inside Code Mode (`execute`), namespace discovery via the built-in `search()` function is allowed — the ban applies only to top-level tool calls. Call the MCP tool inside Code Mode (`execute` tool) as `const r = await tools["code-search"].search_codebase({ query: "...", repo: "<repo>", limit: 8 });`.
 - Read the matched files and their neighbors before editing; fall back to `grep`/`glob`/`read` if code-search returns nothing useful.
 
 ## Exploration budget
