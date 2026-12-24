@@ -377,7 +377,7 @@ func TestBuildArchitectBriefExplorationBudget(t *testing.T) {
 	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context", "")
 	for _, want := range []string{
 		"Exploration budget:",
-		"at most 20 tool calls",
+		"at most 10 tool calls",
 		"prefer the scout brief and code-search",
 		"never empirically verify behavior of external tools",
 		"no fake servers, request capture, or experiments against them",

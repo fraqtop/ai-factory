@@ -16,10 +16,14 @@ go build -o ../bin/llm-gateway ./cmd/llm-gateway
 
 ## Конфигурация llm-gateway (Node 3)
 
-1. `deploy/llm-gateway/config.example.json` → `/etc/llm-gateway/config.json`,
-   заменить `<PORT>` на реальные порты llama-swap (Node 2) и omlx (Node 1).
+Опционально ставится интерактивным шагом `./deploy.sh` (вопрос «Установить
+llm-gateway? [y/N]»): bootstrap'ит `config.local.json`/`.env` из шаблонов и
+вызывает `deploy/llm-gateway/deploy.sh`. Ручная установка:
+
+1. `deploy/llm-gateway/config.example.json` → `/etc/llm-gateway/config.json`
+   (реальные порты llama-swap 8080 и omlx 8000 уже прописаны в шаблоне).
 2. `deploy/llm-gateway/env.example` → `/etc/llm-gateway/env`, подставить реальные
-   ключи (`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`).
+   ключи (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `OMLX_API_KEY`).
 3. Установить юнит и запустить:
 
 ```bash
@@ -29,9 +33,28 @@ sudo systemctl enable --now llm-gateway
 curl -s http://127.0.0.1:8318/healthz   # ok
 ```
 
-Цели с `use_proxy: true` (Gemini, OpenRouter, Groq, OpenCode Free) идут через
+Цели с `use_proxy: true` (Gemini, Groq, OpenCode Free) идут через
 HTTP-прокси `http://127.0.0.1:12334`; локальные цели (llama-swap, omlx) — всегда
 напрямую, игнорируя `HTTP_PROXY`/`HTTPS_PROXY`.
+## Перевыкат llm-gateway
+Одним скриптом `deploy/llm-gateway/deploy.sh` (или `ailgw-deploy` после
+`source ai-factory.sh`), от обычного пользователя с sudo:
+1. Собирает `bin/llm-gateway` из исходников.
+2. Ставит конфиг из `deploy/llm-gateway/config.local.json` (gitignored — источник
+   истины с реальными портами; живой `/etc`-конфиг руками не правится).
+3. Копирует env-ключи из gitignored `deploy/llm-gateway/.env` (обновляет
+   существующие, добавляет недостающие); если `.env` нет — живой env не меняется.
+4. Ставит юнит (если изменился), `daemon-reload`, рестарт.
+5. Проверка после рестарта: `healthz`; при неудаче автоматически восстанавливает
+   бэкап `/etc/llm-gateway/config.json.bak`.
+
+Одноразовая миграция живого конфига и env в репозиторий:
+```bash
+sudo cp /etc/llm-gateway/config.json deploy/llm-gateway/config.local.json
+sudo chown "$USER" deploy/llm-gateway/config.local.json && chmod 600 deploy/llm-gateway/config.local.json
+sudo cp /etc/llm-gateway/env deploy/llm-gateway/.env
+sudo chown "$USER" deploy/llm-gateway/.env && chmod 600 deploy/llm-gateway/.env
+```
 
 ## sing-box (Node 3)
 
@@ -72,9 +95,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sing-box-update.time
 
 ```bash
 # облако через прокси sing-box:
-curl -x http://127.0.0.1:12334 -sS https://openrouter.ai/api/v1/models | head -c 200
+curl -x http://127.0.0.1:12334 -sS https://api.groq.com/openai/v1/models | head -c 200
 # локальная нода напрямую (без прокси):
-curl -s http://192.168.137.1:<PORT>/v1/models | head -c 200
+curl -s http://192.168.137.1:8080/v1/models | head -c 200
 ```
 
 ## OpenCode

@@ -1,7 +1,7 @@
 ---
 description: Implementation specialist. Writes and changes code from an approved design or task, follows project conventions, runs builds/tests/formatters, and reports exactly what changed. Use after the architect and before the reviewer.
 mode: subagent
-model: rtx/qwen4#medium
+model: llm-gateway/coder-heavy
 color: "#51cf66"
 permissions:
   - action: subagent

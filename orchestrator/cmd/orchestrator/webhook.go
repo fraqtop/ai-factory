@@ -90,6 +90,13 @@ func (s *store) release(key string) {
 	delete(s.inFlight, key)
 }
 
+// contains reports whether key is currently tracked (queued or running).
+func (s *store) contains(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inFlight[key]
+}
+
 // setCancel records the cancel function of a running task under its key so the
 // webhook can abort it when a human adds the ai-paused label. The map is
 // lazily initialized because the orchestrator is constructed without one.
@@ -325,14 +332,17 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasDecomposed = true
 		}
 	}
+	hasTrigger := hasReady || hasSimple || hasAuto || hasSimpleAuto || hasRevise
 
 	// Manual pause: ai-paused without ANY trigger label aborts the in-flight task
 	// (its context is cancelled; runTask then marks the issue paused instead of
-	// failed). Ack and return so the task is not re-queued while ai-paused sits
-	// on it. ai-paused together with any of the five trigger labels (including
-	// ai-revise) is a resume: it falls through to the normal queueing path, and
-	// processIssue takes ai-paused off at start.
-	if hasPaused && !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto && !hasRevise {
+	// failed). ai-paused together with a trigger label is a resume only when no
+	// task is tracked for the issue: a queued task still carries its trigger
+	// label, so adding ai-paused to it yields both labels and must pause it
+	// instead of being mistaken for a resume (the pipeline would otherwise start
+	// and only abort after stripping the trigger label). Ack and return so the
+	// task is not re-queued while ai-paused sits on it.
+	if hasPaused && (!hasTrigger || o.store.contains(key)) {
 		// Mark the key before aborting: abortTask only cancels a pipeline that
 		// is already running, while a task still queued (or one that has not
 		// yet registered its cancel function) must be skipped when a worker
@@ -350,7 +360,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	// A trigger label alongside ai-paused is a resume. Drop any pause marker
 	// left by a pause that landed while the task was queued, so the resumed
 	// task is not immediately paused again when it starts.
-	if hasReady || hasSimple || hasAuto || hasSimpleAuto || hasRevise {
+	if hasTrigger {
 		o.clearPaused(key)
 	}
 
@@ -456,8 +466,15 @@ func (o *orchestrator) runWorker(ctx context.Context) {
 			// it without starting the pipeline. runTask re-checks the marker
 			// after registering its cancel function to close the start race.
 			if o.takePaused(t.key) {
-				o.store.release(t.key)
 				slog.Info("dropped paused task", "key", t.key)
+				// Normalize the issue before releasing the dedup key: removing
+				// the preserved trigger label keeps a later unrelated label
+				// update from looking like a resume, and the pause comment
+				// matches the running-task pause path.
+				if client, cerr := giteaNotifyClient(o); cerr == nil {
+					pauseIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index)
+				}
+				o.store.release(t.key)
 				continue
 			}
 			o.activeWorkers.Add(1)

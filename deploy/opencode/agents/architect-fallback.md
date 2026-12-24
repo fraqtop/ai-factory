@@ -1,7 +1,7 @@
 ---
 description: Fallback software architect on RTX Swift Qwen 4. Same design workflow as `architect`; use it from the orchestrator in headless mode when the primary architect or main orchestrator is unavailable.
 mode: subagent
-model: rtx/swift-qwen4-35b-a3b-gsq-rco-iq3_s
+model: llm-gateway/fallback
 color: "#4dabf7"
 steps: 20
 permissions:

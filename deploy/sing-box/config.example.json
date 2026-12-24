@@ -51,16 +51,11 @@
       },
       {
         "domain_suffix": [
-          "openrouter.ai",
           "groq.com",
           "generativelanguage.googleapis.com",
           "ai.google.dev",
           "aistudio.google.com",
-          "opencode.ai",
-          "mistral.ai",
-          "cerebras.ai",
-          "cohere.com",
-          "sambanova.ai"
+          "opencode.ai"
         ],
         "outbound": "proxy"
       }

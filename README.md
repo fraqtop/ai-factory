@@ -29,6 +29,9 @@ cd ai-factory
 ./deploy.sh
 ```
 
+Запускайте от обычного пользователя, НЕ от root: привилегированные шаги скрипт
+выполняет сам через `sudo` (в начале запросит пароль), запуск от root отклоняется.
+
 Скрипт идемпотентен: повторный запуск не ломает существующую установку
 (существующие `.env`, `orchestrator.env`, `opencode.json` не перезаписываются).
 
@@ -62,7 +65,8 @@ cd ai-factory
 13. Shell-команды `ailogs`, `aires-orc`, `aires-mcp`, `aires-ind`, `aires-all` — идемпотентно добавляет `source <repo>/ai-factory.sh` в `~/.bashrc`.
 14. Минимальный `~/.config/opencode/opencode.json` с MCP-сервером `code-search`.
 15. Роли opencode (`agents/*.md`, `AGENTS.md`, `skills/`) и `~/.config/opencode/headless` (симлинки на `agents/` и `opencode.json`, без глобального `AGENTS.md`) — канонический источник в `deploy/opencode/`.
-16. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
+16. llm-gateway (опционально, спросит): сборка бинарника, установка конфига из gitignored `config.local.json` + env из `.env` в `/etc/llm-gateway`, systemd-юнит, enable+restart, проверка healthz (`deploy/llm-gateway/deploy.sh` / `ailgw-deploy`).
+17. Проверка `http://127.0.0.1:8090/health` и итоговая сводка.
 
 ## Ручные шаги после деплоя
 
@@ -171,12 +175,16 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 
 | Команда | Действие |
 |---|---|
+| `aihelp` | справка: все команды фабрики с описаниями по категориям |
 | `ailogs` | живой журнал оркестратора; вывод агентов строками `[agent:<роль>:out]` / `[agent:<роль>:err]` (аргументы уходят в journalctl, напр. `ailogs -n 200`) |
 | `aires-orc` | перезапуск `ai-orchestrator.service` (штатно дожидается текущих задач) |
 | `aires-mcp` | убить `mcp-search`; opencode поднимет его заново при следующем MCP-вызове |
 | `aires-ind` | убить запущенный `indexer` (он одноразовый, запускается оркестратором на задачу) |
 | `aires-all` | все три подряд |
 | `aisync-roles` | синхронизировать роли из `deploy/opencode/` в `~/.config/opencode` (`agents/*.md`, `AGENTS.md`, `skills/`) — то же, что шаг 15 `deploy.sh`, без полного деплоя; headless-симлинки гарантируются |
+| `ailgw-deploy` | перевыкат llm-gateway: сборка бинарника, конфиг из gitignored `config.local.json`, env-ключи из gitignored `.env` (нет `.env` — живой env не трогаем), юнит, рестарт, проверка healthz с авто-восстановлением бэкапа при неудаче (`deploy/llm-gateway/deploy.sh`) |
+| `ailgw-models [окно]` | сводка по целям llm-gateway из журнала systemd (окно `journalctl --since`, по умолчанию «24 hours ago»): счётчики 200/429/402/404+410/5xx и время последнего успеха на пару (target, model); цели с 404/410/402 помечены как кандидаты на удаление из конфигов |
+| `ailgw-trace [окно]` | наглядная сводка этапов по ролям и моделям из журнала llm-gateway (окно `journalctl --since`, по умолчанию «1 hour ago»): группы `(role, target, model)` в хронологическом порядке первого события (этапы задачи scout → architect → coder → reviewer), счётчики OK/SKIP/DEAD+FAIL и средний ms |
 | `ai-notify-on` | включить Telegram-уведомления о перемещении задачи между нодами |
 | `ai-notify-off` | выключить их (состояние переживает рестарт демона) |
 | `ai-notify-status` | текущее состояние: `on` / `off` |

@@ -1151,13 +1151,29 @@ func failIssue(ctx context.Context, client *codegitea.Client, cfg config, owner,
 	return nil
 }
 
-// pauseIssue records a human pause (ai-paused): it takes ai-in-progress off the
-// issue, puts ai-paused on and comments. The workspace and task branch are
-// deliberately preserved on disk so a later ai-ready resumes where the pipeline
-// stopped. cfg is part of the failIssue/markFailed signature family; pauseIssue
-// needs no config because it never removes the workspace.
+// pauseIssue records a human pause (ai-paused): it takes ai-in-progress and
+// any trigger label off the issue, puts ai-paused on and comments. The
+// workspace and task branch are deliberately preserved on disk so a later
+// ai-ready resumes where the pipeline stopped. Removing the trigger labels
+// keeps the paused issue in its canonical ai-paused-only state, so unrelated
+// label updates cannot be mistaken for a resume. cfg is part of the
+// failIssue/markFailed signature family; pauseIssue needs no config because it
+// never removes the workspace.
 func pauseIssue(ctx context.Context, client *codegitea.Client, cfg config, owner, repo string, index int64) {
 	removeInProgressLabel(ctx, client, owner, repo, index)
+
+	if issue, _, err := client.GetIssue(owner, repo, index); err != nil {
+		slog.Warn("pause: fetch issue labels", "error", err)
+	} else {
+		for _, l := range issue.Labels {
+			switch l.Name {
+			case labelAIReady, labelAISimple, labelAIAuto, labelAISimpleAuto, labelAIRevise:
+				if err := removeIssueLabel(ctx, client, owner, repo, index, l.ID); err != nil {
+					slog.Warn("pause: remove trigger label", "label", l.Name, "error", err)
+				}
+			}
+		}
+	}
 
 	pausedID, err := ensureLabel(ctx, client, owner, repo, labelAIPaused, colorAIPaused, descAIPaused)
 	if err != nil {

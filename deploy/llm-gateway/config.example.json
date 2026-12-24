@@ -1,115 +1,115 @@
 {
-  "listen": "127.0.0.1:8318",
+  "listen": "0.0.0.0:8318",
   "header_timeout_sec": 25,
   "default_cooldown_sec": 60,
   "free_limit_cooldown_sec": 1800,
   "quota_cooldown_sec": 21600,
   "error_cooldown_sec": 15,
   "proxy_url": "http://127.0.0.1:12334",
-  "default_target": {
-    "name": "llama-swap-node2",
-    "base_url": "http://192.168.137.1:<PORT>/v1",
-    "use_proxy": false
+  "default_target": "rtx-scout",
+  "targets": {
+    "gemini-3-5-flash-lite": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "model": "gemini-3.5-flash-lite",
+      "use_proxy": true
+    },
+    "gemini-4-hydrogen": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "model": "gemini-4-hydrogen",
+      "use_proxy": true,
+      "min_interval_ms": 12500
+    },
+    "groq-qwen3-8-27b": {
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "model": "qwen/qwen3.8-27b",
+      "use_proxy": true,
+      "max_body_bytes": 45000
+    },
+    "groq-gpt-oss-120b": {
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "model": "openai/gpt-oss-120b",
+      "use_proxy": true,
+      "max_body_bytes": 45000
+    },
+    "opencode-free": {
+      "base_url": "https://opencode.ai/inference/openai/v1",
+      "api_key_env": "OPENCODE_API_KEY",
+      "model": "big-pickle",
+      "use_proxy": true
+    },
+    "groq-gpt-oss-20b": {
+      "base_url": "https://api.groq.com/openai/v1",
+      "api_key_env": "GROQ_API_KEY",
+      "model": "openai/gpt-oss-20b",
+      "use_proxy": true,
+      "max_body_bytes": 45000
+    },
+    "gemini-gemma-4-31b": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api_key_env": "GEMINI_API_KEY",
+      "model": "gemma-4-31b-it",
+      "use_proxy": true
+    },
+    "rtx-scout": {
+      "base_url": "http://192.168.137.1:8080/v1",
+      "model": "swift-qwen4-35b-a3b-gsq-rco-iq3_s",
+      "use_proxy": false
+    },
+    "rtx-coder-mid": {
+      "base_url": "http://192.168.137.1:8080/v1",
+      "model": "tiel-coder-35b-a3b-ud-q4_k_xl",
+      "use_proxy": false
+    },
+    "rtx-coder-heavy": {
+      "base_url": "http://192.168.137.1:8080/v1",
+      "model": "qwen4-35b-a3b-ud-q4_k_xl",
+      "use_proxy": false
+    },
+    "omlx-node1": {
+      "base_url": "http://192.168.3.7:8000/v1",
+      "model": "Qwen4-35B-A3B-oQ4e-mtp",
+      "api_key_env": "OMLX_API_KEY",
+      "use_proxy": false
+    }
   },
   "roles": {
     "scout": [
-      {
-        "name": "gemini-flash",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-        "api_key_env": "GEMINI_API_KEY",
-        "model": "gemini-2.5-flash",
-        "use_proxy": true
-      },
-      {
-        "name": "sambanova-deepseek-v3-1",
-        "base_url": "https://api.sambanova.ai/v1",
-        "api_key_env": "SAMBANOVA_API_KEY",
-        "model": "DeepSeek-V3.1",
-        "use_proxy": true
-      },
-      {
-        "name": "openrouter-qwen3-coder-free",
-        "base_url": "https://openrouter.ai/api/v1",
-        "api_key_env": "OPENROUTER_API_KEY",
-        "model": "qwen/qwen3-coder:free",
-        "use_proxy": true
-      },
-      {
-        "name": "sambanova-gpt-oss-120b",
-        "base_url": "https://api.sambanova.ai/v1",
-        "api_key_env": "SAMBANOVA_API_KEY",
-        "model": "gpt-oss-120b",
-        "use_proxy": true
-      },
-      {
-        "name": "groq-gpt-oss-120b",
-        "base_url": "https://api.groq.com/openai/v1",
-        "api_key_env": "GROQ_API_KEY",
-        "model": "openai/gpt-oss-120b",
-        "use_proxy": true
-      },
-      {
-        "name": "opencode-free",
-        "base_url": "https://opencode.ai/inference/openai/v1",
-        "api_key_env": "OPENCODE_API_KEY",
-        "model": "big-pickle",
-        "use_proxy": true
-      },
-      {
-        "name": "groq-llama-3-3-70b-last-resort",
-        "base_url": "https://api.groq.com/openai/v1",
-        "api_key_env": "GROQ_API_KEY",
-        "model": "llama-3.3-70b-versatile",
-        "use_proxy": true
-      },
-      {
-        "name": "rtx-scout",
-        "base_url": "http://192.168.137.1:<PORT>/v1",
-        "model": "scout",
-        "use_proxy": false
-      }
+      "groq-qwen3-8-27b",
+      "groq-gpt-oss-120b",
+      "gemini-3-5-flash-lite",
+      "opencode-free",
+      "gemini-4-hydrogen",
+      "groq-gpt-oss-20b",
+      "gemini-gemma-4-31b",
+      "rtx-scout"
     ],
-    "coder": [
-      {
-        "name": "llama-swap-node2",
-        "base_url": "http://192.168.137.1:<PORT>/v1",
-        "use_proxy": false
-      }
-    ],
-    "coder-mid": [
-      {
-        "name": "llama-swap-node2",
-        "base_url": "http://192.168.137.1:<PORT>/v1",
-        "use_proxy": false
-      }
-    ],
-    "coder-heavy": [
-      {
-        "name": "llama-swap-node2",
-        "base_url": "http://192.168.137.1:<PORT>/v1",
-        "use_proxy": false
-      }
-    ],
-    "fallback": [
-      {
-        "name": "llama-swap-node2",
-        "base_url": "http://192.168.137.1:<PORT>/v1",
-        "use_proxy": false
-      }
-    ],
+    "coder": ["rtx-scout"],
+    "coder-mid": ["rtx-coder-mid"],
+    "coder-heavy": ["rtx-coder-heavy"],
+    "fallback": ["rtx-scout"],
     "architect": [
-      {
-        "name": "omlx-node1",
-        "base_url": "http://192.168.3.7:<PORT>/v1",
-        "use_proxy": false
-      }
+      "gemini-4-hydrogen",
+      "groq-qwen3-8-27b",
+      "gemini-3-5-flash-lite",
+      "groq-gpt-oss-120b",
+      "opencode-free",
+      "groq-gpt-oss-20b",
+      "gemini-gemma-4-31b",
+      "omlx-node1"
     ],
     "reviewer": [
-      {
-        "name": "omlx-node1",
-        "base_url": "http://192.168.3.7:<PORT>/v1",
-        "use_proxy": false
-      }
+      "gemini-3-5-flash-lite",
+      "gemini-4-hydrogen",
+      "groq-qwen3-8-27b",
+      "groq-gpt-oss-120b",
+      "opencode-free",
+      "groq-gpt-oss-20b",
+      "gemini-gemma-4-31b",
+      "omlx-node1"
     ]
   }
 }

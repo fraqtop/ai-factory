@@ -580,6 +580,50 @@ func TestWebhookPauseQueuedTaskIsDropped(t *testing.T) {
 	}
 }
 
+// TestWebhookPauseQueuedTaskWithTriggerIsDropped asserts the real Gitea label
+// set for pausing a queued issue — ai-paused still alongside the preserved
+// trigger label (ai-ready here) — is treated as a pause while the task is
+// tracked, not as a resume. The worker must drop it without running the
+// pipeline and release the dedup key for a later resume.
+func TestWebhookPauseQueuedTaskWithTriggerIsDropped(t *testing.T) {
+	o := newTestOrchestrator(t)
+	body := issueLabelsPayload("fraq", "demo", 7, `[{"id": 1, "name": "ai-ready"}]`)
+	if rec := postWebhook(o, "issues", signPayload([]byte(body)), body); rec.Code != http.StatusAccepted {
+		t.Fatalf("queue task: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	pauseBody := issueLabelsPayload("fraq", "demo", 7, `[{"id": 1, "name": "ai-ready"}, {"id": 7, "name": "ai-paused"}]`)
+	if rec := postWebhook(o, "issues", signPayload([]byte(pauseBody)), pauseBody); rec.Code != http.StatusOK {
+		t.Fatalf("pause queued task with trigger: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+
+	ran := make(chan struct{})
+	o.processTask = func(task) taskOutcome {
+		close(ran)
+		return outcomeNone
+	}
+	cancel := startWorker(o)
+	defer func() {
+		cancel()
+		o.workersWg.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(o.taskQueue) > 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := len(o.taskQueue); n != 0 {
+		t.Fatalf("len(taskQueue) = %d, want 0 (worker must drain the paused task)", n)
+	}
+	select {
+	case <-ran:
+		t.Error("paused queued task was processed")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if !o.store.try("fraq/demo#7") {
+		t.Error("dedup key for the paused task was not released")
+	}
+}
+
 // TestWebhookResumeClearsPauseMarker asserts a trigger label next to ai-paused
 // clears a stale pause marker, so a resumed task is not paused again when it
 // starts.

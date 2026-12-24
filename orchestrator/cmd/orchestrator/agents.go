@@ -426,7 +426,9 @@ const (
 	// 64k context of the local models.
 	maxRepoConventionsRunes = 3000
 	// maxScoutContextRunes caps the scout handoff passed to the architect.
-	maxScoutContextRunes = 6000
+	// Sized for the scout brief's exact signatures, call sites and short
+	// verbatim fragments so they survive the handoff uncapped.
+	maxScoutContextRunes = 9000
 	// maxArchitectPlanRunes caps the architect handoff passed to the coder and
 	// reviewer (the brief asks for 300-600 words; 8000 runes is a runaway guard).
 	maxArchitectPlanRunes = 8000
@@ -529,7 +531,7 @@ func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventio
 	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); discover the namespace with search({ namespace: "code-search" }) if needed; verify every claim against actual code.
 Write your response in English — all agents communicate with each other only in English.
 Response budget: target 300-600 words; hard maximum 1000 words; simple task (1-2 files, no new interfaces or migrations): 300-400 words; do not restate the issue or existing code; do not paste whole files, full diffs, or long code blocks (code fragments of 5-10 lines only when necessary).
-Exploration budget: at most 20 tool calls; prefer the scout brief and code-search over broad shell exploration; never repeat an identical search; never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous, state an explicit assumption and risk in the design and write the design with a stated assumption rather than continuing to explore. Follow your role instructions for the full rules.
+Exploration budget: at most 10 tool calls; prefer the scout brief and code-search over broad shell exploration; treat signatures, file:line references and excerpts from the scout brief as verified — do not re-read the same files without a specific contradiction or gap; never repeat an identical search; never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous, state an explicit assumption and risk in the design and write the design with a stated assumption rather than continuing to explore. Follow your role instructions for the full rules.
 ⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)

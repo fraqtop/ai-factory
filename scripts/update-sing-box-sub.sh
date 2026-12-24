@@ -7,6 +7,9 @@
 # собирает outbound "proxy" и подставляет его в шаблон
 # deploy/sing-box/config.example.json через jq. Чужой конфиг целиком никогда
 # не используется — чтобы не подтянуть tun-инбаунд или системные маршруты.
+# Перед заменой живого конфига сохраняется бэкап config.json.bak; после
+# перезапуска sing-box выполняется смоук-проверка туннеля, и при её провале
+# конфиг автоматически откатывается к бэкапу.
 #
 # Использование: update-sing-box-sub.sh [url-file] [--dry-run] [--filter NAME]
 # Переменные: SUBSCRIPTION_URL_FILE, CONFIG_TEMPLATE, OUTPUT_FILE, SING_BOX_BIN,
@@ -118,7 +121,7 @@ if [[ -z "$host" ]]; then
   exit 1
 fi
 if [[ "$hostport" == \[* ]]; then
-  [[ "$hostport" == *":]"* ]] || { echo "invalid vless URL: missing port separator ']:' after IPv6 host" >&2; exit 1; }
+  [[ "$hostport" == *"]:"* ]] || { echo "invalid vless URL: missing port separator ']:' after IPv6 host" >&2; exit 1; }
 else
   [[ "$hostport" == *:* ]] || { echo "invalid vless URL: missing port separator ':' (expected vless://UUID@HOST:PORT)" >&2; exit 1; }
 fi
@@ -221,6 +224,11 @@ if [[ -n "$SING_BOX_BIN" ]] && command -v "$SING_BOX_BIN" >/dev/null 2>&1; then
   fi
 fi
 
+# Резервная копия живого конфига для авто-отката, если туннель не поднимется —
+# строго до замены, иначе в .bak попадёт новый конфиг и откат вернёт его же.
+if [[ -f "$OUTPUT_FILE" ]]; then
+  cp -a "$OUTPUT_FILE" "$OUTPUT_FILE.bak"
+fi
 mv -f "$tmp" "$OUTPUT_FILE"
 chmod 0600 "$OUTPUT_FILE"
 trap - EXIT
@@ -229,6 +237,24 @@ trap - EXIT
 # OUTPUT_FILE при DRY_RUN=0 не падала на systemctl.
 if [[ "$OUTPUT_FILE" == "/etc/sing-box/config.json" || "${RESTART_SERVICE:-0}" == "1" ]]; then
   systemctl restart sing-box
+  # Смоук-проверка туннеля: любой HTTP-код больше 000 (включая 401) подтверждает
+  # рабочий прокси и TLS до провайдера; 000 — туннель не поднялся.
+  smoke_ok=0
+  for attempt in 1 2 3; do
+    code="$(curl -s -o /dev/null --max-time 8 -x http://127.0.0.1:12334 \
+      -w '%{http_code}' https://api.groq.com/openai/v1/models || true)"
+    if [[ "$code" != "000" ]]; then
+      smoke_ok=1
+      break
+    fi
+    if (( attempt < 3 )); then sleep 1; fi
+  done
+  if (( smoke_ok == 0 )) && [[ -f "$OUTPUT_FILE.bak" ]]; then
+    cp -a "$OUTPUT_FILE.bak" "$OUTPUT_FILE"
+    systemctl restart sing-box
+    echo "smoke check failed (tunnel down), rolled back to $OUTPUT_FILE.bak" >&2
+    exit 1
+  fi
   echo "updated $OUTPUT_FILE and restarted sing-box"
 else
   echo "updated $OUTPUT_FILE (sing-box restart skipped)"

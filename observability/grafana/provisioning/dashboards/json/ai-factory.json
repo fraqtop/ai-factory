@@ -235,6 +235,33 @@
           "refId": "A"
         }
       ]
+    },
+    {
+      "id": 9,
+      "type": "bargauge",
+      "title": "Время работы моделей из targets за период",
+      "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 32 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "decimals": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "showUnfilled": true
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "eg75n6qxv4q2oe" },
+          "expr": "sum by (target, model) (increase(llm_gateway_request_duration_seconds_sum[$__range]))",
+          "legendFormat": "{{target}} ({{model}})",
+          "refId": "A"
+        }
+      ]
     }
   ]
 }

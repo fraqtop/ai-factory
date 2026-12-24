@@ -1,7 +1,7 @@
 ---
 description: Code reviewer. Inspects diffs and changesets for potential problems — correctness, regressions, security, concurrency and convention violations — returning severity-ordered findings with file:line references. Read-only; does not run tests, builds or benchmarks (a CI runner does that). Use before declaring work done.
 mode: subagent
-model: mac/qwen4-35b-a3b
+model: llm-gateway/reviewer
 color: "#ffa94d"
 steps: 15
 permissions:

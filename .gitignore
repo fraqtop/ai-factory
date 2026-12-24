@@ -4,6 +4,8 @@
 .env.*
 !.env.example
 *.env
+# llm-gateway: живой конфиг (реальные порты) — источник истины для ailgw-deploy
+deploy/llm-gateway/config.local.json
 
 # === Данные контейнеров (создаются docker-compose, owned by root/nobody) ===
 pgdata/

@@ -396,7 +396,31 @@ ln -sfn ../agents "$HEADLESS_DIR/agents"
 ln -sfn ../opencode.json "$HEADLESS_DIR/opencode.json"
 echo "  headless/ — конфиг для headless-ролей оркестратора."
 
-# --- 16. Итог -------------------------------------------------------------------------------
+# --- 16. llm-gateway (опционально) -----------------------------------------------------------
+log "llm-gateway (опционально)"
+GW_ANS=""
+if read -r -p "Установить llm-gateway? OpenAI-совместимый failover-шлюз для LLM-ролей оркестратора (systemd-юнит + /etc/llm-gateway). [y/N] " GW_ANS; then :; else GW_ANS=""; fi
+case "$GW_ANS" in
+  y|Y|yes|YES|д|Д)
+    # Bootstrap источников истины из шаблонов, если ещё не мигрированы.
+    if [ ! -f "$ROOT/deploy/llm-gateway/config.local.json" ]; then
+      cp "$ROOT/deploy/llm-gateway/config.example.json" "$ROOT/deploy/llm-gateway/config.local.json"
+      chmod 600 "$ROOT/deploy/llm-gateway/config.local.json"
+      warn "config.local.json создан из шаблона — подставьте реальные порты вместо <PORT> и повторите ailgw-deploy."
+    fi
+    if [ ! -f "$ROOT/deploy/llm-gateway/.env" ]; then
+      cp "$ROOT/deploy/llm-gateway/env.example" "$ROOT/deploy/llm-gateway/.env"
+      chmod 600 "$ROOT/deploy/llm-gateway/.env"
+      warn ".env создан из env.example — подставьте реальные ключи вместо change-me."
+    fi
+    bash "$ROOT/deploy/llm-gateway/deploy.sh" || warn "llm-gateway: деплой завершился с ошибкой — смотрите вывод выше."
+    ;;
+  *)
+    echo "  пропущен (позже: ailgw-deploy)."
+    ;;
+esac
+
+# --- 17. Итог -------------------------------------------------------------------------------
 log "Проверка оркестратора"
 for _ in $(seq 1 10); do
   curl -fsS "http://127.0.0.1:8090/health" >/dev/null 2>&1 && break
@@ -417,6 +441,7 @@ Prometheus: http://${HOST_IP}:9090
 Оркестратор: http://${HOST_IP}:8090/health
 
 Команды в новом терминале: ailogs | aires-orc | aires-mcp | aires-ind | aires-all
+llm-gateway (опция): ailgw-deploy; источники истины — deploy/llm-gateway/config.local.json + .env
 
 Далее вручную (подробно в README.md):
   1. Мастер Gitea: http://${HOST_IP}:3000/install — создайте админа.

@@ -1,7 +1,7 @@
 ---
 description: Generic fallback agent on RTX Swift Qwen 4 35B-A3B IQ3_S. The orchestrator falls back to it when the model of any other role (scout, architect, coder, reviewer, etc.) is unavailable. Follows the brief and produces its output in the required format.
 mode: subagent
-model: rtx/swift-qwen4-35b-a3b-gsq-rco-iq3_s
+model: llm-gateway/fallback
 color: "#e599f7"
 permissions:
   - action: subagent
