@@ -55,7 +55,8 @@
           "generativelanguage.googleapis.com",
           "ai.google.dev",
           "aistudio.google.com",
-          "opencode.ai"
+          "opencode.ai",
+          "api.cloudflare.com"
         ],
         "outbound": "proxy"
       }

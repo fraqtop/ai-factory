@@ -1755,3 +1755,38 @@ func TestActiveEndpoint(t *testing.T) {
 		t.Fatalf("/active after request = %s, want []", raw)
 	}
 }
+
+func TestLoadConfigExampleCanonical(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "deploy", "llm-gateway", "config.example.json")
+	cfg, err := loadConfig(path)
+	if err != nil {
+		t.Fatalf("loadConfig(example): %v", err)
+	}
+	cf, ok := cfg.Targets["cf-glm-4-7-flash"]
+	if !ok {
+		t.Fatal("target cf-glm-4-7-flash missing")
+	}
+	if cf.Model != "@cf/zai-org/glm-4.7-flash" || cf.APIKeyEnv != "CLOUDFLARE_API_TOKEN" || !cf.UseProxy {
+		t.Errorf("cf-glm-4-7-flash = %+v", cf)
+	}
+	for _, role := range []string{"scout", "architect", "reviewer", "fallback"} {
+		found := false
+		for _, tgt := range cfg.Roles[role] {
+			if tgt.Name == "cf-glm-4-7-flash" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("role %s missing cf-glm-4-7-flash", role)
+		}
+	}
+	for _, name := range []string{"groq-qwen3-8-27b", "groq-gpt-oss-120b", "groq-gpt-oss-20b"} {
+		if got := cfg.Targets[name].MaxBodyBytes; got != 34000 {
+			t.Errorf("%s max_body_bytes = %d, want 34000", name, got)
+		}
+	}
+	if got := cfg.Targets["groq-qwen3-8-27b"].MaxCompletionTokensCap; got != 16384 {
+		t.Errorf("groq-qwen3-8-27b max_completion_tokens_cap = %d, want 16384", got)
+	}
+}

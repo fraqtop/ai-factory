@@ -26,7 +26,7 @@
       "api_key_env": "GROQ_API_KEY",
       "model": "qwen/qwen3.8-27b",
       "use_proxy": true,
-      "max_body_bytes": 45000,
+      "max_body_bytes": 34000,
       "max_completion_tokens_cap": 16384
     },
     "groq-gpt-oss-120b": {
@@ -34,7 +34,7 @@
       "api_key_env": "GROQ_API_KEY",
       "model": "openai/gpt-oss-120b",
       "use_proxy": true,
-      "max_body_bytes": 45000
+      "max_body_bytes": 34000
     },
     "opencode-free": {
       "base_url": "https://opencode.ai/inference/openai/v1",
@@ -47,7 +47,7 @@
       "api_key_env": "GROQ_API_KEY",
       "model": "openai/gpt-oss-20b",
       "use_proxy": true,
-      "max_body_bytes": 45000
+      "max_body_bytes": 34000
     },
     "gemini-gemma-4-31b": {
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -75,6 +75,12 @@
       "model": "Qwen4-35B-A3B-oQ4e-mtp",
       "api_key_env": "OMLX_API_KEY",
       "use_proxy": false
+    },
+    "cf-glm-4-7-flash": {
+      "base_url": "https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1",
+      "api_key_env": "CLOUDFLARE_API_TOKEN",
+      "model": "@cf/zai-org/glm-4.7-flash",
+      "use_proxy": true
     }
   },
   "roles": {
@@ -82,6 +88,7 @@
       "groq-qwen3-8-27b",
       "groq-gpt-oss-120b",
       "gemini-3-5-flash-lite",
+      "cf-glm-4-7-flash",
       "opencode-free",
       "gemini-4-hydrogen",
       "groq-gpt-oss-20b",
@@ -95,6 +102,7 @@
       "gemini-3-5-flash-lite",
       "groq-qwen3-8-27b",
       "groq-gpt-oss-120b",
+      "cf-glm-4-7-flash",
       "opencode-free",
       "gemini-4-hydrogen",
       "groq-gpt-oss-20b",
@@ -104,18 +112,20 @@
     "architect": [
       "gemini-4-hydrogen",
       "groq-qwen3-8-27b",
+      "omlx-node1",
       "gemini-3-5-flash-lite",
+      "cf-glm-4-7-flash",
       "groq-gpt-oss-120b",
       "opencode-free",
       "groq-gpt-oss-20b",
-      "gemini-gemma-4-31b",
-      "omlx-node1"
+      "gemini-gemma-4-31b"
     ],
     "reviewer": [
       "gemini-3-5-flash-lite",
       "gemini-4-hydrogen",
       "groq-qwen3-8-27b",
       "groq-gpt-oss-120b",
+      "cf-glm-4-7-flash",
       "opencode-free",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
