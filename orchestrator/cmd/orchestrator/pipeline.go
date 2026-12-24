@@ -815,11 +815,22 @@ func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *cod
 	}
 	if export.mode == exportPR {
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🚚 Задача доставлена в апстрим, Pull Request: %s", link))
+		// Async on reindexWg (joined at shutdown), never gated by
+		// nodeNotifyEnabled — this is a delivery report, not a node-status
+		// ping — and panic-recovered so a notification can never take the
+		// daemon down or delay the pipeline.
 		if o.telegramClient != nil {
-			if err := sendTelegramMessage(o.telegramClient, o.cfg,
-				fmt.Sprintf("ai-factory: задача #%d доставлена в апстрим (Pull Request): %s", index, link)); err != nil {
-				slog.Warn("telegram delivery notification failed", "error", err)
-			}
+			o.reindexWg.Go(func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						slog.Error("recovered panic in telegram delivery push", "error", fmt.Errorf("panic: %v", rec))
+					}
+				}()
+				if err := sendTelegramMessage(o.telegramClient, o.cfg,
+					fmt.Sprintf("ai-factory: задача #%d доставлена в апстрим (Pull Request): %s", index, link)); err != nil {
+					slog.Warn("telegram delivery notification failed", "error", err)
+				}
+			})
 		}
 		return
 	}

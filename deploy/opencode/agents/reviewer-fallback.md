@@ -1,7 +1,7 @@
 ---
 description: Fallback code reviewer on RTX Tiel Coder. Inspects diffs for correctness, regressions, security, concurrency and convention violations — same review workflow as `reviewer`; use it from the orchestrator in headless mode when the primary reviewer or main orchestrator is unavailable.
 mode: subagent
-model: llm-gateway/fallback
+model: llm-gateway/reviewer-fallback
 color: "#ffa94d"
 steps: 15
 permissions:

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -497,6 +498,64 @@ func TestListBlockedIssues(t *testing.T) {
 	}
 	if got[3].number != 41 || !got[3].hasSimpleAuto || got[3].hasReady || got[3].hasSimple || got[3].hasAuto {
 		t.Errorf("issue 41 = %+v, want number=41 hasSimpleAuto=true, other triggers false", got[3])
+	}
+}
+
+// TestListBlockedIssuesPaginates asserts the blocked-issue walk follows pages:
+// a full first page (50 issues) must be followed by the short second page, so
+// blocked issues living on page 2 are not missed.
+func TestListBlockedIssuesPaginates(t *testing.T) {
+	full := new(strings.Builder)
+	full.WriteString("[")
+	for i := 0; i < blockedIssuePageSize; i++ {
+		n := 100 + i
+		if i == 0 || i == 20 {
+			fmt.Fprintf(full, `{"number":%d,"labels":[{"id":8,"name":"ai-blocked"}]}`, n)
+		} else {
+			fmt.Fprintf(full, `{"number":%d,"labels":[{"id":1,"name":"ai-ready"}]}`, n)
+		}
+		if i < blockedIssuePageSize-1 {
+			full.WriteString(",")
+		}
+	}
+	full.WriteString("]")
+
+	short := `[
+		{"number":200,"labels":[{"id":8,"name":"ai-blocked"},{"id":9,"name":"ai-auto"}]},
+		{"number":201,"labels":[{"id":1,"name":"ai-ready"}]}
+	]`
+
+	var pages atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/repos/f/r/issues" {
+			http.NotFound(w, r)
+			return
+		}
+		p := pages.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if p == 1 {
+			fmt.Fprint(w, full.String())
+			return
+		}
+		fmt.Fprint(w, short)
+	}))
+	defer srv.Close()
+
+	got, err := listBlockedIssues(context.Background(), config{GiteaURL: srv.URL, GiteaToken: "dummy-token"}, "f", "r")
+	if err != nil {
+		t.Fatalf("listBlockedIssues: %v", err)
+	}
+	if pages.Load() != 2 {
+		t.Errorf("pages fetched = %d, want 2 (full page then short page)", pages.Load())
+	}
+	if len(got) != 3 {
+		t.Fatalf("blocked issues = %v, want 3 entries (100, 120, 200)", got)
+	}
+	if got[0].number != 100 || got[1].number != 120 {
+		t.Errorf("page-1 blocked issues = [%d %d], want [100 120]", got[0].number, got[1].number)
+	}
+	if got[2].number != 200 || !got[2].hasAuto {
+		t.Errorf("page-2 blocked issue = %+v, want number=200 hasAuto=true", got[2])
 	}
 }
 

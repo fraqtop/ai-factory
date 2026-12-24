@@ -167,7 +167,9 @@ func loadUpstreamReposFile(path string) (map[string]upstreamRepoSettings, error)
 			continue
 		}
 		s.BaseBranch = cmp.Or(strings.TrimSpace(s.BaseBranch), "main")
-		switch strings.TrimSpace(s.DefaultExport) {
+		// Normalized first: an omitted field means "none", not "unknown".
+		s.DefaultExport = cmp.Or(strings.TrimSpace(s.DefaultExport), exportNone)
+		switch s.DefaultExport {
 		case exportNone, exportPushMain, exportPR:
 		default:
 			slog.Warn("upstreams file: unknown default_export, using none", "repo", key, "default_export", s.DefaultExport)
@@ -230,20 +232,21 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, fmt.Errorf("checkout %s: %w", exportBranch, err)
 	}
+	// From here on the workspace sits on the export branch: restore the task
+	// branch on every exit (success, error, or panic) exactly once, so no path
+	// can leave the pipeline workspace stranded on the export branch.
+	defer func() { _, _ = runGit(ctx, token, ws, "checkout", branch) }()
 	if _, err := runGit(ctx, token, ws, "merge", "--squash", branch); err != nil {
 		_, _ = runGit(ctx, token, ws, "merge", "--abort")
-		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, fmt.Errorf("merge --squash %s: %w", branch, err)
 	}
 	// Upstream already carries this content: nothing to deliver.
 	if _, err := runGit(ctx, token, ws, "diff", "--cached", "--quiet"); err == nil {
 		slog.Warn("upstream base already contains the work; nothing to deliver",
 			"owner", owner, "repo", repo, "issue", index)
-		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, nil
 	}
 	if _, err := runGit(ctx, token, ws, "commit", "-m", msg); err != nil {
-		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, fmt.Errorf("commit export: %w", err)
 	}
 
@@ -251,34 +254,31 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 		// Straight onto the base branch: a plain push is the fast-forward the
 		// upstream must accept; a concurrent upstream update fails it safely.
 		if _, err := runGit(ctx, token, ws, "push", cloneURL, "HEAD:refs/heads/"+base); err != nil {
-			_, _ = runGit(ctx, token, ws, "checkout", branch)
 			return "", false, fmt.Errorf("push upstream %s: %w", base, err)
 		}
-		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		slog.Info("upstream delivery complete (push_main)", "owner", owner, "repo", repo, "issue", index, "branch", base)
 		return "", true, nil
 	}
 
 	// pr mode: force-with-lease onto the export branch (against its current
 	// remote tip, when it exists), then open or reuse the pull/merge request.
+	// The lease pins the full ref: a short ref could be ambiguous against other
+	// refs of the same name (e.g. a tag).
 	lease := "--force-with-lease"
 	out, err := runGit(ctx, token, ws, "ls-remote", cloneURL, "refs/heads/"+exportBranch)
 	if err != nil {
-		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, fmt.Errorf("ls-remote %s: %w", exportBranch, err)
 	}
 	if fields := strings.Fields(out); len(fields) > 0 {
-		lease = fmt.Sprintf("--force-with-lease=%s:%s", exportBranch, fields[0])
+		lease = fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", exportBranch, fields[0])
 	}
 	if _, err := runGit(ctx, token, ws, "push", lease, cloneURL, "HEAD:refs/heads/"+exportBranch); err != nil {
-		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, fmt.Errorf("push %s: %w", exportBranch, err)
 	}
 	link, err = createOrFindUpstreamPullRequest(ctx, s, owner, repo, exportBranch, base, msg, prBody)
 	if err != nil {
 		return "", false, fmt.Errorf("create upstream pull request: %w", err)
 	}
-	_, _ = runGit(ctx, token, ws, "checkout", branch)
 	slog.Info("upstream delivery complete (pr)", "owner", owner, "repo", repo, "issue", index, "link", link)
 	return link, true, nil
 }

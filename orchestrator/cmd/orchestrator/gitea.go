@@ -182,15 +182,65 @@ type blockedIssue struct {
 	hasSimpleAuto bool
 }
 
+// blockedIssuePageSize is the Gitea page size used to walk the open-issue list.
+const blockedIssuePageSize = 50
+
+// openIssueLite is the slice of issue fields the dependency gate needs.
+type openIssueLite struct {
+	Number int64 `json:"number"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+}
+
 // listBlockedIssues returns the open issues in the repo carrying the ai-blocked
 // label, with their surviving trigger labels. Gitea's server-side labels= filter
 // proved unreliable (it ignores or misparses it), so the open-issue list is
 // filtered client-side by label name; the issue list response carries each
-// issue's labels.
+// issue's labels. Pages are followed (page=1,2,... until a short page) so a repo
+// with more than one page of open issues is covered; the whole walk is bounded
+// by dependencyCheckTimeout.
 func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]blockedIssue, error) {
-	url := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues?state=open&limit=50&type=issues", strings.TrimRight(cfg.GiteaURL, "/"), owner, repo)
 	ctx, cancel := context.WithTimeout(ctx, dependencyCheckTimeout)
 	defer cancel()
+	out := make([]blockedIssue, 0)
+	for page := 1; ; page++ {
+		issues, err := listOpenIssuePage(ctx, cfg, owner, repo, page)
+		if err != nil {
+			return nil, err
+		}
+		for _, i := range issues {
+			bi := blockedIssue{number: i.Number}
+			isBlocked := false
+			for _, l := range i.Labels {
+				switch l.Name {
+				case labelAIBlocked:
+					isBlocked = true
+				case labelAIReady:
+					bi.hasReady = true
+				case labelAISimple:
+					bi.hasSimple = true
+				case labelAIAuto:
+					bi.hasAuto = true
+				case labelAISimpleAuto:
+					bi.hasSimpleAuto = true
+				}
+			}
+			if isBlocked {
+				out = append(out, bi)
+			}
+		}
+		if len(issues) < blockedIssuePageSize {
+			return out, nil
+		}
+	}
+}
+
+// listOpenIssuePage fetches one page (1-based, blockedIssuePageSize per page) of
+// open issues in the repo.
+func listOpenIssuePage(ctx context.Context, cfg config, owner, repo string, page int) ([]openIssueLite, error) {
+	url := fmt.Sprintf("%s/api/v1/repos/%s/%s/issues?state=open&limit=%d&page=%d&type=issues",
+		strings.TrimRight(cfg.GiteaURL, "/"), owner, repo, blockedIssuePageSize, page)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build list issues request: %w", err)
@@ -204,38 +254,11 @@ func listBlockedIssues(ctx context.Context, cfg config, owner, repo string) ([]b
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("list issues: unexpected status %d", resp.StatusCode)
 	}
-	var issues []struct {
-		Number int64 `json:"number"`
-		Labels []struct {
-			Name string `json:"name"`
-		} `json:"labels"`
-	}
+	var issues []openIssueLite
 	if err := json.UnmarshalRead(resp.Body, &issues); err != nil {
 		return nil, fmt.Errorf("decode issues: %w", err)
 	}
-	out := make([]blockedIssue, 0, len(issues))
-	for _, i := range issues {
-		bi := blockedIssue{number: i.Number}
-		isBlocked := false
-		for _, l := range i.Labels {
-			switch l.Name {
-			case labelAIBlocked:
-				isBlocked = true
-			case labelAIReady:
-				bi.hasReady = true
-			case labelAISimple:
-				bi.hasSimple = true
-			case labelAIAuto:
-				bi.hasAuto = true
-			case labelAISimpleAuto:
-				bi.hasSimpleAuto = true
-			}
-		}
-		if isBlocked {
-			out = append(out, bi)
-		}
-	}
-	return out, nil
+	return issues, nil
 }
 
 // formatIssueRefs renders issue numbers as "#12, #15" for comments.

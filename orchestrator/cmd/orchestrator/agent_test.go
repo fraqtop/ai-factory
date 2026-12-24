@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -273,6 +274,65 @@ func TestAgentStageFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestRunAgentFallbackInheritsPrimaryRoleSampling asserts a fallback run keeps
+// the primary agent's sampling role: architect (defaults 0.4/0.9/20) failing
+// over to the generic fallback (own mapping "coder", temperature 0.2) must
+// still sample at architect parameters — the fallback agent name must not
+// re-derive the role.
+func TestRunAgentFallbackInheritsPrimaryRoleSampling(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FAKE_AGENT_LOG", filepath.Join(dir, "cfg"))
+	fakeBin := filepath.Join(dir, "opencode-fake")
+	script := `#!/bin/sh
+prev=""
+agent=""
+for a in "$@"; do
+  if [ "$prev" = "--agent" ]; then agent="$a"; fi
+  prev="$a"
+done
+printf '%s' "$OPENCODE_CONFIG_CONTENT" > "$FAKE_AGENT_LOG.$agent"
+case "$agent" in
+  architect) exit 1 ;;
+  fallback) echo fallback-ok ;;
+esac
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake opencode script: %v", err)
+	}
+
+	o := &orchestrator{cfg: config{OpenCodeBin: fakeBin, AgentTimeout: 30 * time.Second}}
+	out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "brief", nil)
+	if err != nil || out != "fallback-ok" {
+		t.Fatalf("runAgent = (%q, %v), want (%q, nil)", out, err, "fallback-ok")
+	}
+
+	raw, rerr := os.ReadFile(filepath.Join(dir, "cfg."+defaultFallbackAgent))
+	if rerr != nil {
+		t.Fatalf("read fallback config content: %v", rerr)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse fallback config content %q: %v", raw, err)
+	}
+	agents, _ := doc["agent"].(map[string]any)
+	cfg, _ := agents[defaultFallbackAgent].(map[string]any)
+	if cfg == nil {
+		t.Fatalf("fallback config has no agent.%s section: %s", defaultFallbackAgent, raw)
+	}
+	// Architect defaults: temperature 0.4, top_p 0.9, top_k 20. The fallback's
+	// own "coder" mapping would give temperature 0.2.
+	if got := cfg["temperature"]; got != float64(0.4) {
+		t.Errorf("fallback temperature = %v, want 0.4 (architect role, not coder 0.2)", got)
+	}
+	if got := cfg["top_p"]; got != float64(0.9) {
+		t.Errorf("fallback top_p = %v, want 0.9", got)
+	}
+	if got := cfg["top_k"]; got != float64(20) {
+		t.Errorf("fallback top_k = %v, want 20", got)
+	}
+}
+
 func TestRunAgentSharedStageDeadline(t *testing.T) {
 	t.Run("primary timeout skips fallback", func(t *testing.T) {
 		dir := t.TempDir()
@@ -364,7 +424,7 @@ func TestRunOpencodeTimeout(t *testing.T) {
 		t.Fatalf("write slow agent script: %v", err)
 	}
 	t.Run("own budget is labeled errAgentTimeout", func(t *testing.T) {
-		_, err := runOpencode(t.Context(), slowAgent, dir, "reviewer", "brief", 100*time.Millisecond, samplingSettings{})
+		_, err := runOpencode(t.Context(), slowAgent, dir, "reviewer", "", "brief", 100*time.Millisecond, samplingSettings{})
 		if !errors.Is(err, errAgentTimeout) {
 			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
 		}
@@ -372,7 +432,7 @@ func TestRunOpencodeTimeout(t *testing.T) {
 	t.Run("an earlier parent deadline is not an agent timeout", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute, samplingSettings{})
+		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "", "brief", 10*time.Minute, samplingSettings{})
 		if errors.Is(err, errAgentTimeout) {
 			t.Fatalf("error = %v, must not be labeled errAgentTimeout for a parent deadline", err)
 		}
@@ -383,7 +443,7 @@ func TestRunOpencodeTimeout(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			cancel()
 		}()
-		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "brief", 10*time.Minute, samplingSettings{})
+		_, err := runOpencode(ctx, slowAgent, dir, "reviewer", "", "brief", 10*time.Minute, samplingSettings{})
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("error = %v, want it to wrap context.Canceled", err)
 		}
@@ -404,7 +464,7 @@ func TestRunOpencodeKillsProcessGroup(t *testing.T) {
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		t.Fatalf("write spawner script: %v", err)
 	}
-	_, err := runOpencode(t.Context(), script, dir, "reviewer", "brief", 500*time.Millisecond, samplingSettings{})
+	_, err := runOpencode(t.Context(), script, dir, "reviewer", "", "brief", 500*time.Millisecond, samplingSettings{})
 	if !errors.Is(err, errAgentTimeout) {
 		t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
 	}

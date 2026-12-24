@@ -738,6 +738,52 @@ func TestPRLabelUpdatedDetectsDecomposedIssue(t *testing.T) {
 	}
 }
 
+// TestPRLabelUpdatedInheritsExportLabels asserts ai-revise on an open PR
+// inherits the export override labels from the source issue (they live on the
+// issue, not the PR), so a revision does not silently fall back to the
+// repository default delivery.
+func TestPRLabelUpdatedInheritsExportLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		label string
+		want  string
+	}{
+		{"push-main inherited", labelAIPushMain, exportPushMain},
+		{"upstream-pr inherited", labelAIUpstreamPR, exportPR},
+		{"local-only inherited", labelAILocalOnly, exportNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := newFakeGitea()
+			fg.labelsJSON = allLabelsJSON
+			fg.issueJSON[7] = `{"number":7,"labels":[{"id":12,"name":"` + tc.label + `"}]}`
+			srv := httptest.NewServer(fg.handler())
+			t.Cleanup(srv.Close)
+
+			o := newTestOrchestratorWithGitea(t, srv.URL)
+			// Repo default is push_main: only the inherited labels can change
+			// the resolved mode away from it (pr, none).
+			o.cfg.UpstreamsFile = writeUpstreamsFile(t, `{
+				"f/r": {"provider": "github", "url": "https://github.com/f/r.git", "default_export": "push_main"}
+			}`)
+
+			body := `{
+	"action": "label_updated",
+	"pull_request": {"number": 42, "state": "open", "labels": [{"id": 11, "name": "ai-revise"}], "head": {"ref": "ai/issue-7"}},
+	"repository": {"name": "r", "owner": {"login": "f"}}
+}`
+			rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+			}
+			task := drainTask(t, o)
+			if task.export.mode != tc.want {
+				t.Errorf("export mode = %q, want %q (inherited %s from source issue over default %q)",
+					task.export.mode, tc.want, tc.label, exportPushMain)
+			}
+		})
+	}
+}
+
 // TestPRLabelUpdatedDecomposedCheckFailOpen asserts a failing source-issue fetch
 // (unreachable Gitea) leaves isDecomposed=false and still queues the revision:
 // the webhook must not hard-fail on transient Gitea errors.

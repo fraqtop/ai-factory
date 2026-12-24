@@ -110,6 +110,7 @@
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
       "omlx-node1"
-    ]
+    ],
+    "reviewer-fallback": ["rtx-coder-mid"]
   }
 }

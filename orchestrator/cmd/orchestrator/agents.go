@@ -49,6 +49,11 @@ func selectCoderAgent(iteration int) string {
 // notification.
 func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string, onNodeSwitch func(primary, fallbackAgent string)) (string, error) {
 	deadline := time.Now().Add(o.cfg.AgentTimeout)
+	// The fallback attempt inherits the stage role from the primary agent so
+	// its sampling parameters match the work being done (e.g. an architect
+	// falling back to the generic fallback still samples at architect
+	// parameters, not the fallback's own "coder" mapping).
+	role := roleForAgent(primary)
 	return runAgentWithFallback(ctx, primary, fallback, func(agent string) (string, error) {
 		if agent != primary && onNodeSwitch != nil && nodeForRole(primary) != nodeForRole(agent) {
 			onNodeSwitch(primary, agent)
@@ -57,7 +62,7 @@ func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, bri
 		if remaining <= 0 {
 			return "", fmt.Errorf("opencode %s: %w: stage deadline exceeded", agent, errAgentTimeout)
 		}
-		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, brief, remaining, o.cfg.Sampling)
+		return runOpencode(ctx, o.cfg.OpenCodeBin, dir, agent, role, brief, remaining, o.cfg.Sampling)
 	})
 }
 
@@ -200,7 +205,11 @@ func agentANSIColor(role string) int {
 	}
 }
 
-func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout time.Duration, ss samplingSettings) (string, error) {
+// runOpencode runs one agent headlessly. role names the pipeline role whose
+// sampling parameters apply; when empty it is derived from the agent name via
+// roleForAgent. Passing the stage role explicitly keeps a fallback agent's run
+// on the primary role's parameters.
+func runOpencode(ctx context.Context, bin, dir, agent, role, brief string, timeout time.Duration, ss samplingSettings) (string, error) {
 	parentDeadline, hasParentDeadline := ctx.Deadline()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -208,7 +217,9 @@ func runOpencode(ctx context.Context, bin, dir, agent, brief string, timeout tim
 	// Resolve the per-role sampling and the model from the agent frontmatter so
 	// the same model in different roles gets role-specific parameters. The file
 	// override is re-read on every run (hot reload without a service restart).
-	role := roleForAgent(agent)
+	if role == "" {
+		role = roleForAgent(agent)
+	}
 	s, source, ok := ss.resolve(role)
 	model := agentModel(activeConfigDir(), agent)
 	content := headlessPoliciesContent

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -278,6 +281,152 @@ func TestDeliverToUpstreamPRGitHub(t *testing.T) {
 	}
 	if n := creates.Load(); n != 1 {
 		t.Errorf("PR creations = %d, want 1 (run 2 must reuse)", n)
+	}
+}
+
+// TestLoadUpstreamReposFileNormalizesDefaultExport asserts default_export is
+// trimmed and normalized at load time: "pr " resolves to the pr mode, an
+// omitted field means none WITHOUT an "unknown default_export" warning, and a
+// truly unknown value falls back to none with exactly one warning.
+func TestLoadUpstreamReposFileNormalizesDefaultExport(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	path := writeUpstreamsFile(t, `{
+		"a/b": {"provider": "github", "url": "https://github.com/a/b.git", "default_export": "pr "},
+		"c/d": {"provider": "github", "url": "https://github.com/c/d.git"},
+		"e/f": {"provider": "github", "url": "https://github.com/e/f.git", "default_export": "bogus"}
+	}`)
+	repos, err := loadUpstreamReposFile(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got := repos["a/b"].DefaultExport; got != exportPR {
+		t.Errorf("a/b default_export = %q, want %q (trimmed)", got, exportPR)
+	}
+	if got := repos["c/d"].DefaultExport; got != exportNone {
+		t.Errorf("c/d default_export = %q, want %q (omitted means none)", got, exportNone)
+	}
+	if got := repos["e/f"].DefaultExport; got != exportNone {
+		t.Errorf("e/f default_export = %q, want %q (unknown falls back to none)", got, exportNone)
+	}
+	// Only the genuinely unknown value warns; the omitted field must stay quiet.
+	if n := strings.Count(buf.String(), "unknown default_export"); n != 1 {
+		t.Errorf("unknown default_export warnings = %d, want 1 (omitted field must not warn): %s", n, buf.String())
+	}
+}
+
+// TestDeliverToUpstreamRestoresBranchOnPRCreateFailure asserts a failing
+// upstream PR creation still restores the workspace to the task branch: the
+// defer-based restore must cover every post-checkout exit path.
+func TestDeliverToUpstreamRestoresBranchOnPRCreateFailure(t *testing.T) {
+	root := t.TempDir()
+	ws, branch := newDeliveryWorkspace(t, root, "r", 42)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message": "boom"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	export := exportTarget{
+		mode: exportPR,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+			APIBase:  srv.URL,
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	if _, _, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body"); err == nil {
+		t.Fatal("PR create failure must surface as an error")
+	}
+	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
+		t.Errorf("workspace branch = %q, want %q (restored after PR-create failure)", cur, branch)
+	}
+}
+
+// TestDeliverToUpstreamLeasePinsFullRefspec asserts the re-delivery lease pins
+// the full ref (--force-with-lease=refs/heads/<export-branch>:<sha>), so a
+// same-named tag can never make the lease ambiguous, and the pinned sha is the
+// current remote tip.
+func TestDeliverToUpstreamLeasePinsFullRefspec(t *testing.T) {
+	root := t.TempDir()
+	_, branch := newDeliveryWorkspace(t, root, "r", 42)
+
+	var creates atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			if creates.Load() > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"number": 7, "html_url": "https://github.com/o/r/pull/7",
+					"head": {"ref": "export/issue-42"}, "base": {"ref": "main"}}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			creates.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"number": 7, "html_url": "https://github.com/o/r/pull/7"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	export := exportTarget{
+		mode: exportPR,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+			APIBase:  srv.URL,
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	ctx := context.Background()
+	if _, _, err := o.deliverToUpstream(ctx, export, "o", "r", 42, branch, "Title", "body"); err != nil {
+		t.Fatalf("deliver run 1: %v", err)
+	}
+
+	// The remote tip the second push must lease against.
+	upstream := filepath.Join(root, "upstream.git")
+	tip := strings.TrimSpace(runTestGitOut(t, upstream, "rev-parse", "refs/heads/export/issue-42"))
+
+	// Shadow git with an arg-logging wrapper delegating to the real binary, so
+	// runGit (which invokes git via PATH) records the second delivery's args.
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("look up git: %v", err)
+	}
+	logPath := filepath.Join(root, "git-args.log")
+	shimDir := t.TempDir()
+	shim := filepath.Join(shimDir, "git")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logPath + "'\nexec " + realGit + " \"$@\"\n"
+	if err := os.WriteFile(shim, []byte(script), 0o755); err != nil {
+		t.Fatalf("write git shim: %v", err)
+	}
+	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	if _, _, err := o.deliverToUpstream(ctx, export, "o", "r", 42, branch, "Title", "v2"); err != nil {
+		t.Fatalf("deliver run 2: %v", err)
+	}
+	raw, rerr := os.ReadFile(logPath)
+	if rerr != nil {
+		t.Fatalf("read git args log: %v", rerr)
+	}
+	want := "--force-with-lease=refs/heads/export/issue-42:" + tip
+	if !strings.Contains(string(raw), want) {
+		t.Errorf("git args do not contain the full-refspec lease %q:\n%s", want, raw)
 	}
 }
 

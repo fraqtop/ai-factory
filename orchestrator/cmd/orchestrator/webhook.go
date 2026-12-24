@@ -875,8 +875,11 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 
 	// Best-effort: detect ai-decomposed on the source issue (e.g. a subtask PR
 	// sent back via ai-revise) so a coder timeout during this revision does not
-	// re-trigger auto-decomposition. Fail-open on any error — the webhook must
-	// not hard-fail on transient Gitea errors; worst case the revision
+	// re-trigger auto-decomposition. Also inherit the export labels
+	// (ai-local-only, ai-push-main, ai-upstream-pr) from the source issue: they
+	// live on the issue, not the PR, so a revision must not silently fall back
+	// to the repository default delivery. Fail-open on any error — the webhook
+	// must not hard-fail on transient Gitea errors; worst case the revision
 	// decomposes once more, and every new subtask carries ai-decomposed, so the
 	// chain stays bounded. Skipped entirely once the request context is gone.
 	isDecomposed := false
@@ -891,9 +894,15 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 				slog.Warn("revision label webhook: fetch source issue for ai-decomposed check", "owner", owner, "repo", repo, "issue", issueIndex, "error", gerr)
 			} else {
 				for _, l := range issue.Labels {
-					if l.Name == labelAIDecomposed {
+					switch l.Name {
+					case labelAIDecomposed:
 						isDecomposed = true
-						break
+					case labelAILocalOnly:
+						hasLocalOnly = true
+					case labelAIPushMain:
+						hasPushMain = true
+					case labelAIUpstreamPR:
+						hasUpstreamPR = true
 					}
 				}
 			}
