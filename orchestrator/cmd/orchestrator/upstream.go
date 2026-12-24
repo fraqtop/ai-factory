@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -147,19 +148,14 @@ func loadUpstreamReposFile(path string) (map[string]upstreamRepoSettings, error)
 		}
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	var raw map[string]any
+	var raw map[string]jsontext.Value
 	if err := json.UnmarshalRead(strings.NewReader(string(data)), &raw); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	out := make(map[string]upstreamRepoSettings, len(raw))
 	for key, val := range raw {
-		encoded, err := json.Marshal(val)
-		if err != nil {
-			slog.Warn("upstreams file: malformed entry, ignoring", "repo", key, "error", err)
-			continue
-		}
 		var s upstreamRepoSettings
-		if err := json.UnmarshalRead(strings.NewReader(string(encoded)), &s); err != nil {
+		if err := json.Unmarshal(val, &s); err != nil {
 			slog.Warn("upstreams file: malformed entry, ignoring", "repo", key, "error", err)
 			continue
 		}

@@ -209,14 +209,20 @@ func TestStripExtraContentForNonGemini(t *testing.T) {
 		t.Errorf("sent model = %q, want gemini-4-hydrogen", sent)
 	}
 
-	// Откат на default_target (substitute=false): очистка extra_content всё
-	// равно применяется, а reasoning-поля сохраняются.
+	// Откат на цель с base_url (substitute=false): очистка extra_content и
+	// reasoning-полей применяется независимо от substitute.
 	outBody2, _ := prepareBody(body, "coder", Target{Name: "groq", BaseURL: up.URL}, false)
 	if bytes.Contains(outBody2, []byte("extra_content")) {
 		t.Error("non-Gemini target with substitute=false: extra_content must be removed")
 	}
-	if !bytes.Contains(outBody2, []byte(`"reasoning_content"`)) || !bytes.Contains(outBody2, []byte(`"reasoning"`)) {
-		t.Error("non-Gemini target with substitute=false: reasoning fields must be preserved")
+	if bytes.Contains(outBody2, []byte(`"reasoning_content"`)) || bytes.Contains(outBody2, []byte(`"reasoning"`)) {
+		t.Error("non-Gemini target with substitute=false: reasoning fields must be removed")
+	}
+
+	// Цель без base_url и substitute=false: reasoning-поля сохраняются.
+	outBody3, _ := prepareBody(body, "coder", Target{Name: "bare", BaseURL: ""}, false)
+	if !bytes.Contains(outBody3, []byte(`"reasoning_content"`)) || !bytes.Contains(outBody3, []byte(`"reasoning"`)) {
+		t.Error("target without base_url and substitute=false: reasoning fields must be preserved")
 	}
 }
 
@@ -507,7 +513,8 @@ func TestBadRequestAndPayloadTooLargeFailover(t *testing.T) {
 	}
 
 	// Две цели: первая отвечает 400/413, вторая — 200 OK; шлюз переключается
-	// на вторую и ставит первой cooldown.
+	// на вторую: 400 ставит первой cooldown, 413 — нет (цель слишком мала для
+	// этой сессии и для следующего запроса) и серию ошибок не сбрасывает.
 	for _, status := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
 			var badHits int
@@ -550,18 +557,45 @@ func TestBadRequestAndPayloadTooLargeFailover(t *testing.T) {
 				t.Errorf("bad target hits = %d, want 1", badHits)
 			}
 
-			// Cooldown на первой цели активен: повторный запрос сразу идёт
-			// во вторую цель без обращения к первой.
-			if !gw.cooldown.active(targetKey(cfg.Roles["coder"][0])) {
-				t.Error("cooldown not set on first target")
+			badKey := targetKey(cfg.Roles["coder"][0])
+			if status == http.StatusBadRequest {
+				// Cooldown на первой цели активен: повторный запрос сразу идёт
+				// во вторую цель без обращения к первой.
+				if !gw.cooldown.active(badKey) {
+					t.Error("cooldown not set on first target for 400")
+				}
+				resp2 := post()
+				defer resp2.Body.Close()
+				if resp2.StatusCode != 200 {
+					t.Errorf("second status = %d, want 200", resp2.StatusCode)
+				}
+				if badHits != 1 {
+					t.Errorf("bad target hit again despite cooldown: hits = %d", badHits)
+				}
+				return
+			}
+
+			// 413: cooldown не ставится, серия ошибок не трогается — второй
+			// запрос снова обращается к первой цели и снова failover'ится.
+			gw.cooldown.mu.Lock()
+			gw.cooldown.streak[badKey] = 2
+			gw.cooldown.mu.Unlock()
+			if gw.cooldown.active(badKey) {
+				t.Error("413 must not set cooldown on first target")
 			}
 			resp2 := post()
 			defer resp2.Body.Close()
 			if resp2.StatusCode != 200 {
 				t.Errorf("second status = %d, want 200", resp2.StatusCode)
 			}
-			if badHits != 1 {
-				t.Errorf("bad target hit again despite cooldown: hits = %d", badHits)
+			if badHits != 2 {
+				t.Errorf("bad target hits = %d, want 2 (413 sets no cooldown)", badHits)
+			}
+			gw.cooldown.mu.Lock()
+			streak := gw.cooldown.streak[badKey]
+			gw.cooldown.mu.Unlock()
+			if streak != 2 {
+				t.Errorf("streak = %d, want 2 (413 must not reset it)", streak)
 			}
 		})
 	}
@@ -782,6 +816,51 @@ func TestCooldownSkip(t *testing.T) {
 	}
 	if aHits != 0 || bHits != 1 {
 		t.Errorf("hits a=%d b=%d, want a=0 b=1", aHits, bHits)
+	}
+}
+
+// TestCooldownAndRateLimitPruning фиксирует очистку истёкших записей:
+// cooldownStore.active удаляет просроченный дедлайн (и пустую серию ошибок,
+// но не ненулевую), rateLimiter.wait пересчитывает устаревший слот —
+// map не растёт вечно для целей, которые больше не используются.
+func TestCooldownAndRateLimitPruning(t *testing.T) {
+	c := newCooldownStore()
+	c.set("plain", time.Hour)
+	c.setError("streaky", time.Second, time.Minute)
+	c.mu.Lock()
+	past := time.Now().Add(-time.Second)
+	c.until["plain"] = past
+	c.until["streaky"] = past
+	c.mu.Unlock()
+
+	if c.active("plain") || c.active("streaky") {
+		t.Error("expired cooldown must not be active")
+	}
+	c.mu.Lock()
+	if _, ok := c.until["plain"]; ok {
+		t.Error("expired cooldown entry not pruned")
+	}
+	if _, ok := c.until["streaky"]; ok {
+		t.Error("expired cooldown entry not pruned")
+	}
+	if c.streak["plain"] != 0 {
+		t.Errorf("streak[plain] = %d, want 0", c.streak["plain"])
+	}
+	if c.streak["streaky"] != 1 {
+		t.Errorf("streak[streaky] = %d, want 1 (error streak survives pruning)", c.streak["streaky"])
+	}
+	c.mu.Unlock()
+
+	rl := newRateLimiter()
+	rl.nextAllowed["t1"] = past
+	if err := rl.wait(context.Background(), "t1", 50*time.Millisecond); err != nil {
+		t.Fatalf("wait: %v", err)
+	}
+	rl.mu.Lock()
+	next := rl.nextAllowed["t1"]
+	rl.mu.Unlock()
+	if d := time.Until(next); d < 0 || d > 2*time.Second {
+		t.Errorf("stale slot not recomputed: next allowed in %v", d)
 	}
 }
 

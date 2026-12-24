@@ -40,6 +40,9 @@ echo "==> build bin/llm-gateway"
 # 2. Источник конфига.
 [ -f "$SRC_CONFIG" ] || die "Нет $SRC_CONFIG — выполните миграцию (см. заголовок скрипта)."
 jq -e . "$SRC_CONFIG" >/dev/null || die "$SRC_CONFIG не валиден JSON."
+if grep -q '<ACCOUNT_ID>' "$SRC_CONFIG"; then
+	echo "  WARNING: в $SRC_CONFIG остался плейсхолдер <ACCOUNT_ID> (base_url cloudflare accounts/.../ai/v1) — подставьте реальный account ID, иначе цель не будет работать."
+fi
 
 # 3. Дифф, бэкап и установка конфига.
 if [ -f "$LIVE_CONFIG" ]; then

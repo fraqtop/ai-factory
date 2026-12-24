@@ -17,6 +17,7 @@ import (
 func TestLoadConfigAgentRoles(t *testing.T) {
 	t.Setenv("SCOUT_AGENT", "custom-scout")
 	t.Setenv("ARCHITECT_AGENT", "custom-architect")
+	t.Setenv("ARCHITECT_FALLBACK_AGENT", "custom-architect-fallback")
 	t.Setenv("REVIEWER_AGENT", "custom-reviewer")
 	t.Setenv("FALLBACK_AGENT", "custom-fallback")
 
@@ -28,6 +29,7 @@ func TestLoadConfigAgentRoles(t *testing.T) {
 	}{
 		{"scout", cfg.ScoutAgent, "custom-scout"},
 		{"architect", cfg.ArchitectAgent, "custom-architect"},
+		{"architectFallback", cfg.ArchitectFallbackAgent, "custom-architect-fallback"},
 		{"reviewer", cfg.ReviewerAgent, "custom-reviewer"},
 		{"fallback", cfg.FallbackAgent, "custom-fallback"},
 	}
@@ -42,6 +44,7 @@ func TestLoadConfigAgentRoleDefaults(t *testing.T) {
 	for _, key := range []string{
 		"SCOUT_AGENT",
 		"ARCHITECT_AGENT",
+		"ARCHITECT_FALLBACK_AGENT",
 		"REVIEWER_AGENT",
 		"FALLBACK_AGENT",
 	} {
@@ -56,6 +59,7 @@ func TestLoadConfigAgentRoleDefaults(t *testing.T) {
 	}{
 		{"scout", cfg.ScoutAgent, defaultScoutAgent},
 		{"architect", cfg.ArchitectAgent, defaultArchitectAgent},
+		{"architectFallback", cfg.ArchitectFallbackAgent, defaultArchitectFallbackAgent},
 		{"reviewer", cfg.ReviewerAgent, defaultReviewerAgent},
 		{"fallback", cfg.FallbackAgent, defaultFallbackAgent},
 	}

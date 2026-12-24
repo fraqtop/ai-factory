@@ -235,6 +235,10 @@ type config struct {
 	ReviewerAgent      string
 	FallbackAgent      string
 
+	// ArchitectFallbackAgent is the architect stage's fallback agent (RTX-hosted);
+	// it shares the architect sampling role but is a distinct agent name.
+	ArchitectFallbackAgent string
+
 	// ReviewerFallbackAgent is the reviewer stage's fallback agent (RTX-hosted);
 	// it shares the reviewer sampling role but is a distinct agent name.
 	ReviewerFallbackAgent string
@@ -303,6 +307,8 @@ func loadConfig() config {
 		ArchitectAgent:     getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
 		ReviewerAgent:      getEnv("REVIEWER_AGENT", defaultReviewerAgent),
 		FallbackAgent:      getEnv("FALLBACK_AGENT", defaultFallbackAgent),
+
+		ArchitectFallbackAgent: getEnv("ARCHITECT_FALLBACK_AGENT", defaultArchitectFallbackAgent),
 
 		ReviewerFallbackAgent: getEnv("REVIEWER_FALLBACK_AGENT", defaultReviewerFallbackAgent),
 

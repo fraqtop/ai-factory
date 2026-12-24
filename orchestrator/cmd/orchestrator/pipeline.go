@@ -267,7 +267,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				brief := buildArchitectBrief(index, title, body, repo, scoutContext, conventions)
 				finishStage = beginStage("architect")
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, onNodeSwitch)
+					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief, onNodeSwitch)
 				})
 				finishStage()
 				if err != nil {
@@ -1101,7 +1101,7 @@ func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codeg
 	brief := buildDecomposeBrief(t.index, title, body, t.repo, scoutContext, designPlan, coderPartial, conventions)
 	finishStage := beginStage("decompose")
 	out, err := runWithHeartbeat(ctx, client, t.owner, t.repo, t.index, 1, "архитектор (декомпозиция)", func() (string, error) {
-		return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.FallbackAgent, brief, onNodeSwitch)
+		return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief, onNodeSwitch)
 	})
 	finishStage()
 	if err != nil {

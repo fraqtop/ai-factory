@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"log/slog"
@@ -146,19 +147,14 @@ func loadRoleSamplingFile(path string) (map[string]samplingOverride, error) {
 		}
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	var raw map[string]any
+	var raw map[string]jsontext.Value
 	if err := json.UnmarshalRead(strings.NewReader(string(data)), &raw); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", path, err)
 	}
 	out := make(map[string]samplingOverride, len(raw))
 	for role, val := range raw {
-		encoded, err := json.Marshal(val)
-		if err != nil {
-			slog.Warn("role-sampling file: malformed entry, ignoring", "role", role, "error", err)
-			continue
-		}
 		var ov samplingOverride
-		if err := json.UnmarshalRead(strings.NewReader(string(encoded)), &ov); err != nil {
+		if err := json.Unmarshal(val, &ov); err != nil {
 			slog.Warn("role-sampling file: malformed entry, ignoring", "role", role, "error", err)
 			continue
 		}

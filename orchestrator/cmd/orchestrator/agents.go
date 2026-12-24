@@ -469,13 +469,15 @@ func capRunes(s string, maxRunes int, note string) string {
 }
 
 // loadRepoConventions reads the target repository's convention files from the
-// workspace root, in priority order: CONVENTIONS.md then ARCHITECTURE.md
-// (case-sensitive standard names). When both exist they are merged under
-// per-file headers; when neither exists it returns "". The combined text is
-// capped at maxRepoConventionsRunes runes with a truncation note.
+// workspace root, in priority order: CONVENTIONS.md, ARCHITECTURE.md, then
+// AGENTS.md (case-sensitive standard names; the repo-agent instructions file
+// comes last so the curated documents take precedence when truncated). When
+// several exist they are merged under per-file headers; when none exists it
+// returns "". The combined text is capped at maxRepoConventionsRunes runes with
+// a truncation note.
 func loadRepoConventions(ws string) string {
 	var parts []string
-	for _, name := range []string{"AGENTS.md", "CONVENTIONS.md", "ARCHITECTURE.md"} {
+	for _, name := range []string{"CONVENTIONS.md", "ARCHITECTURE.md", "AGENTS.md"} {
 		data, err := os.ReadFile(filepath.Join(ws, name))
 		if err != nil {
 			continue

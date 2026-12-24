@@ -265,7 +265,19 @@ func (c *cooldownStore) active(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	deadline, ok := c.until[key]
-	return ok && time.Now().Before(deadline)
+	if !ok {
+		return false
+	}
+	if time.Now().Before(deadline) {
+		return true
+	}
+	// Истёкшие записи удаляем, чтобы map не росла вечно; серию ошибок
+	// (streak) не трогаем — её сбрасывает только успешный ответ.
+	delete(c.until, key)
+	if c.streak[key] == 0 {
+		delete(c.streak, key)
+	}
+	return false
 }
 
 // rateLimiter — потокобезопасный ограничитель темпа запросов по ключу цели
@@ -289,8 +301,13 @@ func (rl *rateLimiter) wait(ctx context.Context, key string, interval time.Durat
 	}
 	rl.mu.Lock()
 	slot := time.Now()
-	if next, ok := rl.nextAllowed[key]; ok && next.After(slot) {
+	next, ok := rl.nextAllowed[key]
+	if ok && next.After(slot) {
 		slot = next
+	} else {
+		// Слот уже в прошлом (или записи нет) — удаляем, чтобы map не росла
+		// вечно для целей, к которым запросы больше не идут.
+		delete(rl.nextAllowed, key)
 	}
 	rl.nextAllowed[key] = slot.Add(interval)
 	rl.mu.Unlock()
@@ -717,10 +734,9 @@ func (g *gateway) tryTarget(w http.ResponseWriter, r *http.Request, model string
 		log.Printf("skip role=%s target=%s model=%s status=%d cooldown=%s ms=%d",
 			model, t.Name, sentModel, resp.StatusCode, cooldown, ms)
 		return false, resp.StatusCode, buf
-	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge:
+	case resp.StatusCode == http.StatusBadRequest:
 		// Смена провайдера посреди сессии: несовместимые поля истории от
-		// предыдущего провайдера (400) или накопленный контекст выше потолка
-		// токенов запроса (413). Failover на следующую цель с коротким cooldown.
+		// предыдущего провайдера. Failover на следующую цель с коротким cooldown.
 		buf, _ := io.ReadAll(io.LimitReader(resp.Body, maxBufferedBody))
 		resp.Body.Close()
 		g.metrics.record(t.Name, t.Model, time.Since(start))
@@ -728,6 +744,16 @@ func (g *gateway) tryTarget(w http.ResponseWriter, r *http.Request, model string
 		g.cooldown.set(targetKey(t), cooldown)
 		log.Printf("skip role=%s target=%s model=%s status=%d cooldown=%s ms=%d err=%q",
 			model, t.Name, sentModel, resp.StatusCode, cooldown, ms, compactErrorSnippet(buf))
+		return false, resp.StatusCode, buf
+	case resp.StatusCode == http.StatusRequestEntityTooLarge:
+		// Накопленный контекст выше потолка токенов запроса: та же цель
+		// останется слишком маленькой и для следующего запроса сессии,
+		// cooldown не нужен — failover сразу, серия ошибок не трогается.
+		buf, _ := io.ReadAll(io.LimitReader(resp.Body, maxBufferedBody))
+		resp.Body.Close()
+		g.metrics.record(t.Name, t.Model, time.Since(start))
+		log.Printf("skip role=%s target=%s model=%s status=%d cooldown=0s ms=%d err=%q",
+			model, t.Name, sentModel, resp.StatusCode, ms, compactErrorSnippet(buf))
 		return false, resp.StatusCode, buf
 	}
 
@@ -983,15 +1009,16 @@ func clampMaxTokens(m map[string]json.RawMessage, capVal int) bool {
 // extra_content из messages — независимо от substitute (в т.ч. при откате на
 // default_target), а для Gemini-целей проставляет заглушку thought_signature
 // элементам tool_calls без реальной подписи — тоже независимо от substitute.
-// При substitute=true вырезает из messages поля reasoning_content и reasoning
-// (ответ reasoning-модели ломает схему у следующего провайдера). Если у цели
-// задан MaxCompletionTokensCap, max_completion_tokens/max_tokens выше потолка
+// Поля reasoning_content и reasoning вырезаются всегда, когда цель задана через
+// base_url (свой провайдер или substitute-откат): reasoning-поля одного
+// провайдера ломают схему следующего. Если у цели задан
+// MaxCompletionTokensCap, max_completion_tokens/max_tokens выше потолка
 // урезаются до него. Остальные поля сохраняются байт-в-байт
 // (map[string]json.RawMessage); если ничего не изменилось — тело не перекодируется.
 func prepareBody(body []byte, model string, t Target, substitute bool) ([]byte, string) {
 	isGemini := strings.Contains(t.BaseURL, "generativelanguage.googleapis.com")
 	stripExtra := !isGemini
-	stripReasoning := substitute
+	stripReasoning := substitute || t.BaseURL != ""
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(body, &m); err != nil {
 		return body, model
