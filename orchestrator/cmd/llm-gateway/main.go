@@ -37,7 +37,7 @@ const (
 	defaultQuotaCooldownSec     = 21600
 	defaultErrorCooldownSec     = 15
 	defaultMaxErrorCooldownSec  = 300
-	defaultCloudMinIntervalMs   = 4100 // чуть больше 4с — не быстрее 14 запросов в минуту на облачную цель
+	defaultCloudMinIntervalMs   = 4100     // чуть больше 4с — не быстрее 14 запросов в минуту на облачную цель
 	maxBufferedBody             = 1 << 20  // 1 MiB — предел буферизации тела ошибки
 	maxRequestBody              = 32 << 20 // 32 MiB — предел тела запроса
 	maxErrorSnippetRunes        = 200
@@ -422,9 +422,9 @@ func (m *modelMetrics) rows() []metricRow {
 
 // activeCall — одна in-flight попытка обработки запроса на цели.
 type activeCall struct {
-	Role    string    `json:"role"`
-	Target  string    `json:"target"`
-	Model   string    `json:"model"`
+	Role    string `json:"role"`
+	Target  string `json:"target"`
+	Model   string `json:"model"`
 	started time.Time
 }
 

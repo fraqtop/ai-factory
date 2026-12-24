@@ -1,0 +1,430 @@
+package main
+
+import (
+	"context"
+	"encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+// writeUpstreamsFile writes an upstreams.json payload and returns its path.
+func writeUpstreamsFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "upstreams.json")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write upstreams file: %v", err)
+	}
+	return path
+}
+
+func TestLoadUpstreamReposFile(t *testing.T) {
+	// A missing file (and an empty path) is inert: no entries, no error.
+	repos, err := loadUpstreamReposFile(filepath.Join(t.TempDir(), "nope.json"))
+	if err != nil || len(repos) != 0 {
+		t.Fatalf("missing file: got (%v, %v), want (empty, nil)", repos, err)
+	}
+	repos, err = loadUpstreamReposFile("")
+	if err != nil || len(repos) != 0 {
+		t.Fatalf("empty path: got (%v, %v), want (empty, nil)", repos, err)
+	}
+
+	// Malformed JSON is an error.
+	if _, err := loadUpstreamReposFile(writeUpstreamsFile(t, "{not json")); err == nil {
+		t.Fatal("malformed JSON must fail")
+	}
+
+	// Partial entries get defaults; unknown providers and broken entries are
+	// skipped without disabling the good ones.
+	path := writeUpstreamsFile(t, `{
+		"a/b": {"provider": "github", "url": "https://github.com/a/b.git", "token_env": "GH_TOKEN"},
+		"c/d": {"provider": "gitlab", "url": "https://gitlab.com/c/d.git", "base_branch": "dev", "default_export": "push_main"},
+		"e/f": {"provider": "gitea", "url": "https://example.com/e/f.git"},
+		"g/h": "not-an-object",
+		"i/j": {"provider": "github", "url": "https://github.com/i/j.git", "default_export": "bogus"}
+	}`)
+	repos, err = loadUpstreamReposFile(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(repos) != 3 {
+		t.Fatalf("entry count = %d, want 3 (e/f and g/h skipped)", len(repos))
+	}
+	ab := repos["a/b"]
+	if ab.Provider != "github" || ab.URL != "https://github.com/a/b.git" || ab.TokenEnv != "GH_TOKEN" {
+		t.Errorf("a/b parsed wrong: %+v", ab)
+	}
+	if ab.BaseBranch != "main" || ab.DefaultExport != "none" {
+		t.Errorf("a/b defaults: base_branch=%q default_export=%q, want main/none", ab.BaseBranch, ab.DefaultExport)
+	}
+	cd := repos["c/d"]
+	if cd.BaseBranch != "dev" || cd.DefaultExport != exportPushMain {
+		t.Errorf("c/d explicit fields: %+v", cd)
+	}
+	if ij := repos["i/j"]; ij.DefaultExport != exportNone {
+		t.Errorf("i/j bogus default_export = %q, want none", ij.DefaultExport)
+	}
+}
+
+func TestResolveExportMode(t *testing.T) {
+	cases := []struct {
+		name                             string
+		repoDefault                      string
+		hasLocalOnly, hasPushMain, hasPR bool
+		want                             string
+	}{
+		{"no labels, no default", "", false, false, false, exportNone},
+		{"no labels, default push_main", exportPushMain, false, false, false, exportPushMain},
+		{"no labels, default pr", exportPR, false, false, false, exportPR},
+		{"push-main label beats default none", "", false, true, false, exportPushMain},
+		{"pr label beats push-main label", exportNone, false, true, true, exportPR},
+		{"local-only beats everything", exportPR, true, true, true, exportNone},
+	}
+	for _, tc := range cases {
+		if got := resolveExportMode(tc.repoDefault, tc.hasLocalOnly, tc.hasPushMain, tc.hasPR); got != tc.want {
+			t.Errorf("%s: resolveExportMode(%q, %v, %v, %v) = %q, want %q",
+				tc.name, tc.repoDefault, tc.hasLocalOnly, tc.hasPushMain, tc.hasPR, got, tc.want)
+		}
+	}
+}
+
+func TestResolveTaskExportNoEntry(t *testing.T) {
+	// A repo without an upstreams.json entry behaves exactly as before: no
+	// delivery, whatever the labels say.
+	target := resolveTaskExport(writeUpstreamsFile(t, `{}`), "o/r", true, true, true)
+	if target.delivers() {
+		t.Fatalf("unconfigured repo must not deliver: %+v", target)
+	}
+	if target.mode != exportNone {
+		t.Errorf("mode = %q, want none", target.mode)
+	}
+	// With an entry and the push-main label, delivery resolves.
+	target = resolveTaskExport(
+		writeUpstreamsFile(t, `{"o/r": {"provider": "github", "url": "https://github.com/o/r.git"}}`),
+		"o/r", false, true, false)
+	if !target.delivers() || target.mode != exportPushMain {
+		t.Fatalf("configured repo: got (%q, delivers=%v), want push_main", target.mode, target.delivers())
+	}
+}
+
+func TestGitURLTokenInjection(t *testing.T) {
+	s := upstreamRepoSettings{URL: "https://github.com/o/r.git"}
+	if got := s.gitURL("secret"); got != "https://secret@github.com/o/r.git" {
+		t.Errorf("https URL: got %q", got)
+	}
+	if got := s.gitURL(""); got != s.URL {
+		t.Errorf("empty token must leave URL untouched: got %q", got)
+	}
+	// file:// and bare local paths never carry a token.
+	local := upstreamRepoSettings{URL: "/srv/repos/r.git"}
+	if got := local.gitURL("secret"); got != local.URL {
+		t.Errorf("local path must not get a token: got %q", got)
+	}
+	fileURL := upstreamRepoSettings{URL: "file:///srv/repos/r.git"}
+	if got := fileURL.gitURL("secret"); got != fileURL.URL {
+		t.Errorf("file:// URL must not get a token: got %q", got)
+	}
+}
+
+// newDeliveryWorkspace creates a bare upstream repo seeded on main, plus a
+// workspace clone (the pipeline layout <workspacesDir>/<repo>-issue-<N>) with a
+// task branch carrying one new commit. It returns the workspace dir and the
+// task branch name.
+func newDeliveryWorkspace(t *testing.T, root, repo string, index int64) (ws, branch string) {
+	t.Helper()
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", upstream, seed)
+	runTestGit(t, seed, "commit", "--allow-empty", "-m", "initial")
+	runTestGit(t, seed, "push", "origin", "main")
+
+	ws = workspaceDir(root, repo, index)
+	if err := os.MkdirAll(filepath.Dir(ws), 0o755); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
+	runTestGit(t, root, "clone", upstream, ws)
+	// deliverToUpstream commits inside the workspace without passing -c identity
+	// flags, so pin the identity in the workspace's local config.
+	runTestGit(t, ws, "config", "user.name", "Test")
+	runTestGit(t, ws, "config", "user.email", "test@example.com")
+	runTestGit(t, ws, "config", "commit.gpgsign", "false")
+
+	branch = "ai/issue-42"
+	runTestGit(t, ws, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(ws, "feature.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatalf("write feature file: %v", err)
+	}
+	runTestGit(t, ws, "add", "feature.txt")
+	runTestGit(t, ws, "commit", "-m", "work")
+	return ws, branch
+}
+
+func TestDeliverToUpstreamPushMain(t *testing.T) {
+	root := t.TempDir()
+	ws, branch := newDeliveryWorkspace(t, root, "r", 42)
+	export := exportTarget{
+		mode: exportPushMain,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+
+	link, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body")
+	if err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if link != "" || !pushed {
+		t.Fatalf("push_main: got (%q, %v), want (\"\", true)", link, pushed)
+	}
+
+	upstream := filepath.Join(root, "upstream.git")
+	if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/main"); n != 2 {
+		t.Errorf("upstream main commits = %d, want 2 (initial + squash)", n)
+	}
+	subject := strings.TrimSpace(runTestGitOut(t, upstream, "log", "-1", "--format=%s", "refs/heads/main"))
+	if subject != "feat: Title (#42)" {
+		t.Errorf("squash commit subject = %q, want %q", subject, "feat: Title (#42)")
+	}
+	// Squash keeps a single parent: no merge history on the upstream.
+	if parents := strings.TrimSpace(runTestGitOut(t, upstream, "log", "-1", "--format=%p", "refs/heads/main")); len(strings.Fields(parents)) != 1 {
+		t.Errorf("squash commit parents = %q, want exactly 1", parents)
+	}
+	// The workspace is left on the task branch, and the local origin/main ref
+	// (pointing at the upstream clone origin) is untouched.
+	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
+		t.Errorf("workspace branch = %q, want %q", cur, branch)
+	}
+}
+
+func TestDeliverToUpstreamPRGitHub(t *testing.T) {
+	root := t.TempDir()
+	ws, branch := newDeliveryWorkspace(t, root, "r", 42)
+	t.Setenv("UPSTREAM_TEST_TOKEN", "gh-secret-token")
+
+	var creates atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer gh-secret-token" {
+			t.Errorf("Authorization header = %q, want Bearer gh-secret-token", got)
+		}
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+			// Run 2 sees the PR opened by run 1 and must reuse it.
+			if creates.Load() > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"number": 7, "html_url": "https://github.com/o/r/pull/7",
+					"head": {"ref": "export/issue-42"}, "base": {"ref": "main"}}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			creates.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"number": 7, "html_url": "https://github.com/o/r/pull/7"}`))
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	export := exportTarget{
+		mode: exportPR,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+			APIBase:  srv.URL,
+			TokenEnv: "UPSTREAM_TEST_TOKEN",
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	ctx := context.Background()
+
+	// Run 1: open the PR.
+	link, pushed, err := o.deliverToUpstream(ctx, export, "o", "r", 42, branch, "Title", "body")
+	if err != nil {
+		t.Fatalf("deliver run 1: %v", err)
+	}
+	if link != "https://github.com/o/r/pull/7" || !pushed {
+		t.Fatalf("run 1: got (%q, %v)", link, pushed)
+	}
+	upstream := filepath.Join(root, "upstream.git")
+	// The upstream main is untouched; the export branch carries the squash.
+	if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/main"); n != 1 {
+		t.Errorf("upstream main commits = %d, want 1 (PR mode must not push main)", n)
+	}
+	if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/export/issue-42"); n != 2 {
+		t.Errorf("export branch commits = %d, want 2", n)
+	}
+	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
+		t.Errorf("workspace branch = %q, want %q", cur, branch)
+	}
+
+	// Run 2 (revision): re-deliver with force-with-lease and reuse the PR.
+	link, pushed, err = o.deliverToUpstream(ctx, export, "o", "r", 42, branch, "Title", "body v2")
+	if err != nil {
+		t.Fatalf("deliver run 2: %v", err)
+	}
+	if link != "https://github.com/o/r/pull/7" || !pushed {
+		t.Fatalf("run 2: got (%q, %v)", link, pushed)
+	}
+	if n := creates.Load(); n != 1 {
+		t.Errorf("PR creations = %d, want 1 (run 2 must reuse)", n)
+	}
+}
+
+func TestDeliverToUpstreamPRGitLab(t *testing.T) {
+	root := t.TempDir()
+	_, branch := newDeliveryWorkspace(t, root, "r", 42)
+	t.Setenv("UPSTREAM_TEST_TOKEN", "gl-secret-token")
+
+	var creates atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("PRIVATE-TOKEN"); got != "gl-secret-token" {
+			t.Errorf("PRIVATE-TOKEN header = %q, want gl-secret-token", got)
+		}
+		if !strings.Contains(r.URL.Path, "/merge_requests") {
+			t.Errorf("unexpected path: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			if creates.Load() > 0 {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`[{"iid": 3, "web_url": "https://gitlab.com/o/r/-/merge_requests/3",
+					"source_branch": "export/issue-42", "target_branch": "main"}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case http.MethodPost:
+			creates.Add(1)
+			var payload map[string]any
+			if err := json.UnmarshalRead(r.Body, &payload); err != nil {
+				t.Errorf("decode create payload: %v", err)
+			}
+			if payload["source_branch"] != "export/issue-42" || payload["target_branch"] != "main" {
+				t.Errorf("create payload branches: %v", payload)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"iid": 3, "web_url": "https://gitlab.com/o/r/-/merge_requests/3"}`))
+		}
+	}))
+	defer srv.Close()
+
+	export := exportTarget{
+		mode: exportPR,
+		settings: upstreamRepoSettings{
+			Provider: "gitlab",
+			URL:      filepath.Join(root, "upstream.git"),
+			APIBase:  srv.URL,
+			TokenEnv: "UPSTREAM_TEST_TOKEN",
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	link, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body")
+	if err != nil {
+		t.Fatalf("deliver: %v", err)
+	}
+	if link != "https://gitlab.com/o/r/-/merge_requests/3" || !pushed {
+		t.Fatalf("got (%q, %v)", link, pushed)
+	}
+	// Re-run reuses the MR instead of creating a second one.
+	link, _, err = o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body v2")
+	if err != nil {
+		t.Fatalf("deliver re-run: %v", err)
+	}
+	if link != "https://gitlab.com/o/r/-/merge_requests/3" {
+		t.Errorf("re-run link = %q", link)
+	}
+	if n := creates.Load(); n != 1 {
+		t.Errorf("MR creations = %d, want 1", n)
+	}
+}
+
+func TestDeliverToUpstreamNothingToDo(t *testing.T) {
+	// Upstream main already carries the task branch content: nothing is pushed.
+	root := t.TempDir()
+	ws, branch := newDeliveryWorkspace(t, root, "r", 42)
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, ws, "push", upstream, branch+":refs/heads/main")
+
+	export := exportTarget{
+		mode:     exportPR,
+		settings: upstreamRepoSettings{Provider: "github", URL: upstream},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	link, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body")
+	if err != nil || pushed || link != "" {
+		t.Fatalf("got (%q, %v, %v), want (\"\", false, nil)", link, pushed, err)
+	}
+}
+
+func TestUpstreamAPICallMasksToken(t *testing.T) {
+	t.Setenv("UPSTREAM_TEST_TOKEN", "s3cret-token")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte("boom s3cret-token leaked"))
+	}))
+	defer srv.Close()
+
+	s := upstreamRepoSettings{Provider: "github", APIBase: srv.URL, TokenEnv: "UPSTREAM_TEST_TOKEN"}
+	_, err := upstreamAPICall(context.Background(), srv.Client(), s, http.MethodGet, srv.URL+"/x", nil)
+	if err == nil {
+		t.Fatal("500 response must fail")
+	}
+	if strings.Contains(err.Error(), "s3cret-token") {
+		t.Errorf("error leaks the token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "***") {
+		t.Errorf("error must carry the masked marker: %v", err)
+	}
+}
+
+func TestSyncUpstreamBaseBranch(t *testing.T) {
+	// Fast-forward: the upstream base is ahead of the workspace's origin/main.
+	root := t.TempDir()
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", upstream, seed)
+	runTestGit(t, seed, "commit", "--allow-empty", "-m", "local base")
+	runTestGit(t, seed, "push", "origin", "main")
+	ws := filepath.Join(root, "ws")
+	runTestGit(t, root, "clone", upstream, ws)
+	// A second commit on the seed pushes the upstream ahead of ws's origin/main.
+	runTestGit(t, seed, "commit", "--allow-empty", "-m", "upstream base")
+	runTestGit(t, seed, "push", "origin", "main")
+
+	s := upstreamRepoSettings{Provider: "github", URL: upstream}
+	syncUpstreamBaseBranch(context.Background(), ws, s)
+	local := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
+	up := strings.TrimSpace(runTestGitOut(t, seed, "rev-parse", "refs/remotes/origin/main"))
+	if local != up {
+		t.Errorf("origin/main = %s, want upstream tip %s", local, up)
+	}
+
+	// Divergence: ws advances its origin/main while the upstream rewinds below
+	// it — the strict (no --force) fetch must refuse the rewind and leave the
+	// local ref untouched.
+	u2 := local
+	runTestGit(t, ws, "merge", "--ff-only", "refs/remotes/origin/main")
+	runTestGit(t, ws, "commit", "--allow-empty", "-m", "ws ahead")
+	runTestGit(t, ws, "push", "origin", "main") // upstream now carries "ws ahead"
+	before := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
+	runTestGit(t, seed, "push", "origin", "+"+u2+":refs/heads/main") // upstream rewinds below ws
+	syncUpstreamBaseBranch(context.Background(), ws, s)
+	after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
+	if after != before {
+		t.Errorf("origin/main moved on divergence: %q, want unchanged %q", after, before)
+	}
+}

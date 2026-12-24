@@ -1,0 +1,448 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json/v2"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ---- upstream delivery (issue #16) ----
+//
+// The upstreams file maps "owner/repo" keys to a remote repository the
+// completed work must be delivered to (GitHub or GitLab). It is hot-reloaded
+// before every webhook lookup, so editing the file takes effect without a
+// restart. Per-issue delivery labels override the repository default:
+// ai-local-only never delivers, ai-push-main pushes a single squash commit
+// onto the upstream base branch, ai-upstream-pr opens (or reuses) an upstream
+// pull/merge request from an export branch.
+
+// Export modes: where the completed work lands.
+const (
+	exportNone     = "none"
+	exportPushMain = "push_main"
+	exportPR       = "pr"
+)
+
+// upstreamRepoSettings is one entry of upstreams.json.
+type upstreamRepoSettings struct {
+	Provider      string `json:"provider"` // github | gitlab
+	URL           string `json:"url"`      // git clone URL
+	APIBase       string `json:"api_base"` // REST API base (default per provider)
+	Project       string `json:"project"`  // GitLab project path (default owner/repo)
+	BaseBranch    string `json:"base_branch"`
+	TokenEnv      string `json:"token_env"` // env var holding the API/git token
+	DefaultExport string `json:"default_export"`
+}
+
+// token reads the API token from the environment variable named by TokenEnv.
+func (s upstreamRepoSettings) token() string {
+	if strings.TrimSpace(s.TokenEnv) == "" {
+		return ""
+	}
+	return os.Getenv(s.TokenEnv)
+}
+
+// baseBranch returns the configured base branch, defaulting to main.
+func (s upstreamRepoSettings) baseBranch() string {
+	return cmp.Or(s.BaseBranch, "main")
+}
+
+// gitURL returns the clone URL with the token embedded in the authority (so
+// git authenticates over HTTPS). Only http(s) URLs are rewritten: tokens are
+// never injected into file:// or bare local-path URLs.
+func (s upstreamRepoSettings) gitURL(token string) string {
+	if strings.TrimSpace(s.URL) == "" || strings.TrimSpace(token) == "" {
+		return s.URL
+	}
+	u, err := url.Parse(s.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return s.URL
+	}
+	uu := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, User: url.User(token)}
+	return uu.String()
+}
+
+// apiBase returns the REST API base: the configured api_base, or the provider
+// default (GitHub api.github.com, GitLab gitlab.com/api/v4).
+func (s upstreamRepoSettings) apiBase() string {
+	if base := strings.TrimRight(strings.TrimSpace(s.APIBase), "/"); base != "" {
+		return base
+	}
+	if s.Provider == "gitlab" {
+		return "https://gitlab.com/api/v4"
+	}
+	return "https://api.github.com"
+}
+
+// exportTarget is the delivery decision for one task: the resolved mode plus
+// the upstream settings of its repo (zero value = no delivery configured).
+type exportTarget struct {
+	mode     string
+	settings upstreamRepoSettings
+}
+
+// delivers reports whether this task has an actual remote to deliver to.
+func (e exportTarget) delivers() bool {
+	return e.mode != exportNone && strings.TrimSpace(e.settings.URL) != ""
+}
+
+// resolveExportMode applies the delivery-label precedence: ai-local-only
+// (none) wins over everything, then ai-upstream-pr (pr), then ai-push-main
+// (push_main); with no label the repository default applies, falling back to
+// none for repos without an upstreams.json entry.
+func resolveExportMode(repoDefault string, hasLocalOnly, hasPushMain, hasUpstreamPR bool) string {
+	switch {
+	case hasLocalOnly:
+		return exportNone
+	case hasUpstreamPR:
+		return exportPR
+	case hasPushMain:
+		return exportPushMain
+	case repoDefault != "":
+		return repoDefault
+	default:
+		return exportNone
+	}
+}
+
+// resolveTaskExport hot-reloads the upstreams file for the "owner/repo" key
+// and resolves the task's delivery mode from its labels and the repo default.
+// A missing file or missing entry resolves to no delivery: repos without an
+// entry behave exactly as before this feature.
+func resolveTaskExport(file, repoKey string, hasLocalOnly, hasPushMain, hasUpstreamPR bool) exportTarget {
+	repos, err := loadUpstreamReposFile(file)
+	if err != nil {
+		slog.Warn("upstreams file ignored", "error", err)
+	}
+	settings, _ := repos[repoKey]
+	return exportTarget{
+		mode:     resolveExportMode(settings.DefaultExport, hasLocalOnly, hasPushMain, hasUpstreamPR),
+		settings: settings,
+	}
+}
+
+// loadUpstreamReposFile reads the upstreams JSON file ({"owner/repo":{...}},
+// partial fields allowed; base_branch defaults to "main", default_export to
+// "none"). A missing file is inert (nil, nil); malformed JSON, entries with an
+// unknown provider or broken entries are warned about and skipped so one bad
+// entry never disables the whole file.
+func loadUpstreamReposFile(path string) (map[string]upstreamRepoSettings, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	var raw map[string]any
+	if err := json.UnmarshalRead(strings.NewReader(string(data)), &raw); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	out := make(map[string]upstreamRepoSettings, len(raw))
+	for key, val := range raw {
+		encoded, err := json.Marshal(val)
+		if err != nil {
+			slog.Warn("upstreams file: malformed entry, ignoring", "repo", key, "error", err)
+			continue
+		}
+		var s upstreamRepoSettings
+		if err := json.UnmarshalRead(strings.NewReader(string(encoded)), &s); err != nil {
+			slog.Warn("upstreams file: malformed entry, ignoring", "repo", key, "error", err)
+			continue
+		}
+		if s.Provider != "github" && s.Provider != "gitlab" {
+			slog.Warn("upstreams file: unknown provider, ignoring entry", "repo", key, "provider", s.Provider)
+			continue
+		}
+		s.BaseBranch = cmp.Or(strings.TrimSpace(s.BaseBranch), "main")
+		switch strings.TrimSpace(s.DefaultExport) {
+		case exportNone, exportPushMain, exportPR:
+		default:
+			slog.Warn("upstreams file: unknown default_export, using none", "repo", key, "default_export", s.DefaultExport)
+			s.DefaultExport = exportNone
+		}
+		out[key] = s
+	}
+	return out, nil
+}
+
+// defaultUpstreamsFilePath is the default upstreams file location:
+// ~/.local/share/ai-factory/upstreams.json.
+func defaultUpstreamsFilePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".local", "share", "ai-factory", "upstreams.json")
+}
+
+// ---- git delivery ----
+
+// syncUpstreamBaseBranch fetches the upstream base branch and fast-forwards
+// the local origin/main ref to it — strictly, never with --force: a divergence
+// between the Gitea origin and the upstream warns and is skipped so the task
+// continues on the local main. Called from prepareWorkspace in pr mode.
+func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettings) {
+	token := s.token()
+	base := s.baseBranch()
+	ref := fmt.Sprintf("refs/heads/%s:refs/remotes/origin/main", base)
+	if _, err := runGit(ctx, token, ws, "fetch", s.gitURL(token), ref); err != nil {
+		slog.Warn("upstream base branch sync failed; continuing with local origin/main",
+			"branch", base, "error", err)
+	}
+}
+
+// deliverToUpstream pushes the task branch to the configured remote repo as a
+// single squash commit ("feat: <title> (#<N>)"). push_main pushes it straight
+// onto the upstream base branch; pr pushes an export/issue-<N> branch and
+// opens (or reuses) an upstream pull/merge request, returning its web link.
+// pushed is true when something was delivered; (false, nil) means the upstream
+// base already carried the work and there was nothing to push. The workspace
+// is left on the task branch. Errors are reported to the caller, which
+// comments and warns without failing the task.
+func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarget, owner, repo string, index int64, branch, title, prBody string) (link string, pushed bool, err error) {
+	s := export.settings
+	ws := workspaceDir(o.cfg.WorkspacesDir, repo, index)
+	token := s.token()
+	cloneURL := s.gitURL(token)
+	base := s.baseBranch()
+	exportBranch := fmt.Sprintf("export/issue-%d", index)
+	msg := fmt.Sprintf("feat: %s (#%d)", title, index)
+
+	// Fresh base from the upstream, then the export branch off it. The local
+	// origin/main (Gitea) is never merged into or modified here.
+	if _, err := runGit(ctx, token, ws, "fetch", cloneURL, fmt.Sprintf("refs/heads/%s", base)); err != nil {
+		return "", false, fmt.Errorf("fetch upstream %s: %w", base, err)
+	}
+	if _, err := runGit(ctx, token, ws, "checkout", "-B", exportBranch, "FETCH_HEAD"); err != nil {
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		return "", false, fmt.Errorf("checkout %s: %w", exportBranch, err)
+	}
+	if _, err := runGit(ctx, token, ws, "merge", "--squash", branch); err != nil {
+		_, _ = runGit(ctx, token, ws, "merge", "--abort")
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		return "", false, fmt.Errorf("merge --squash %s: %w", branch, err)
+	}
+	// Upstream already carries this content: nothing to deliver.
+	if _, err := runGit(ctx, token, ws, "diff", "--cached", "--quiet"); err == nil {
+		slog.Warn("upstream base already contains the work; nothing to deliver",
+			"owner", owner, "repo", repo, "issue", index)
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		return "", false, nil
+	}
+	if _, err := runGit(ctx, token, ws, "commit", "-m", msg); err != nil {
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		return "", false, fmt.Errorf("commit export: %w", err)
+	}
+
+	if export.mode == exportPushMain {
+		// Straight onto the base branch: a plain push is the fast-forward the
+		// upstream must accept; a concurrent upstream update fails it safely.
+		if _, err := runGit(ctx, token, ws, "push", cloneURL, "HEAD:refs/heads/"+base); err != nil {
+			_, _ = runGit(ctx, token, ws, "checkout", branch)
+			return "", false, fmt.Errorf("push upstream %s: %w", base, err)
+		}
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		slog.Info("upstream delivery complete (push_main)", "owner", owner, "repo", repo, "issue", index, "branch", base)
+		return "", true, nil
+	}
+
+	// pr mode: force-with-lease onto the export branch (against its current
+	// remote tip, when it exists), then open or reuse the pull/merge request.
+	lease := "--force-with-lease"
+	out, err := runGit(ctx, token, ws, "ls-remote", cloneURL, "refs/heads/"+exportBranch)
+	if err != nil {
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		return "", false, fmt.Errorf("ls-remote %s: %w", exportBranch, err)
+	}
+	if fields := strings.Fields(out); len(fields) > 0 {
+		lease = fmt.Sprintf("--force-with-lease=%s:%s", exportBranch, fields[0])
+	}
+	if _, err := runGit(ctx, token, ws, "push", lease, cloneURL, "HEAD:refs/heads/"+exportBranch); err != nil {
+		_, _ = runGit(ctx, token, ws, "checkout", branch)
+		return "", false, fmt.Errorf("push %s: %w", exportBranch, err)
+	}
+	link, err = createOrFindUpstreamPullRequest(ctx, s, owner, repo, exportBranch, base, msg, prBody)
+	if err != nil {
+		return "", false, fmt.Errorf("create upstream pull request: %w", err)
+	}
+	_, _ = runGit(ctx, token, ws, "checkout", branch)
+	slog.Info("upstream delivery complete (pr)", "owner", owner, "repo", repo, "issue", index, "link", link)
+	return link, true, nil
+}
+
+// ---- REST: open or reuse an upstream pull/merge request ----
+
+// createOrFindUpstreamPullRequest reuses an existing open PR/MR for the branch
+// pair when there is one, and creates it otherwise. A failed lookup is not
+// fatal: creation follows and the provider rejects true duplicates.
+func createOrFindUpstreamPullRequest(ctx context.Context, s upstreamRepoSettings, owner, repo, head, base, title, body string) (string, error) {
+	client := &http.Client{Timeout: dependencyCheckTimeout}
+	if s.Provider == "gitlab" {
+		if link, err := findGitLabMergeRequest(ctx, client, s, owner, repo, head, base); err != nil {
+			slog.Warn("upstream merge request lookup failed; trying to create", "error", err)
+		} else if link != "" {
+			return link, nil
+		}
+		return createGitLabMergeRequest(ctx, client, s, owner, repo, head, base, title, body)
+	}
+	if link, err := findGitHubPullRequest(ctx, client, s, owner, repo, head, base); err != nil {
+		slog.Warn("upstream pull request lookup failed; trying to create", "error", err)
+	} else if link != "" {
+		return link, nil
+	}
+	return createGitHubPullRequest(ctx, client, s, owner, repo, head, base, title, body)
+}
+
+// upstreamAPICall performs one REST call against the upstream API and returns
+// the decoded JSON body. The token rides in the provider's auth header (never
+// in the URL, so git-style masking does not apply); error bodies are truncated.
+func upstreamAPICall(ctx context.Context, client *http.Client, s upstreamRepoSettings, method, apiURL string, payload any) ([]byte, error) {
+	var body io.Reader
+	if payload != nil {
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("encode payload: %w", err)
+		}
+		body = bytes.NewReader(encoded)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, apiURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	if token := s.token(); token != "" {
+		if s.Provider == "gitlab" {
+			req.Header.Set("PRIVATE-TOKEN", token)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("upstream api %s %s: %w", method, apiURL, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("upstream api response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, fmt.Errorf("upstream api %s %s: status %d: %s",
+			method, apiURL, resp.StatusCode, maskSecret(strings.TrimSpace(string(data)), s.token()))
+	}
+	return data, nil
+}
+
+func findGitHubPullRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (string, error) {
+	apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open", s.apiBase(), owner, repo)
+	data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return "", err
+	}
+	var pulls []struct {
+		Number int    `json:"number"`
+		Link   string `json:"html_url"`
+		Head   struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+	}
+	if err := json.UnmarshalRead(bytes.NewReader(data), &pulls); err != nil {
+		return "", fmt.Errorf("decode pull requests: %w", err)
+	}
+	for _, p := range pulls {
+		if p.Head.Ref == head && p.Base.Ref == base && p.Link != "" {
+			return p.Link, nil
+		}
+	}
+	return "", nil
+}
+
+func createGitHubPullRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base, title, body string) (string, error) {
+	apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls", s.apiBase(), owner, repo)
+	data, err := upstreamAPICall(ctx, client, s, http.MethodPost, apiURL, map[string]any{
+		"title": title,
+		"head":  head,
+		"base":  base,
+		"body":  body,
+	})
+	if err != nil {
+		return "", err
+	}
+	var pr struct {
+		Number int    `json:"number"`
+		Link   string `json:"html_url"`
+	}
+	if err := json.UnmarshalRead(bytes.NewReader(data), &pr); err != nil {
+		return "", fmt.Errorf("decode pull request: %w", err)
+	}
+	return pr.Link, nil
+}
+
+// gitLabProject returns the GitLab project path: the configured project, or
+// owner/repo. It is percent-encoded as one path segment for the API.
+func gitLabProject(s upstreamRepoSettings, owner, repo string) string {
+	return url.PathEscape(cmp.Or(strings.TrimSpace(s.Project), owner+"/"+repo))
+}
+
+func findGitLabMergeRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (string, error) {
+	apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=opened&source_branch=%s",
+		s.apiBase(), gitLabProject(s, owner, repo), url.QueryEscape(head))
+	data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return "", err
+	}
+	var mrs []struct {
+		IID    int    `json:"iid"`
+		Link   string `json:"web_url"`
+		Target string `json:"target_branch"`
+		Source string `json:"source_branch"`
+	}
+	if err := json.UnmarshalRead(bytes.NewReader(data), &mrs); err != nil {
+		return "", fmt.Errorf("decode merge requests: %w", err)
+	}
+	for _, mr := range mrs {
+		if mr.Source == head && mr.Target == base && mr.Link != "" {
+			return mr.Link, nil
+		}
+	}
+	return "", nil
+}
+
+func createGitLabMergeRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base, title, body string) (string, error) {
+	apiURL := fmt.Sprintf("%s/projects/%s/merge_requests", s.apiBase(), gitLabProject(s, owner, repo))
+	data, err := upstreamAPICall(ctx, client, s, http.MethodPost, apiURL, map[string]any{
+		"source_branch": head,
+		"target_branch": base,
+		"title":         title,
+		"description":   body,
+	})
+	if err != nil {
+		return "", err
+	}
+	var mr struct {
+		IID  int    `json:"iid"`
+		Link string `json:"web_url"`
+	}
+	if err := json.UnmarshalRead(bytes.NewReader(data), &mr); err != nil {
+		return "", fmt.Errorf("decode merge request: %w", err)
+	}
+	return mr.Link, nil
+}

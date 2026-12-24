@@ -175,6 +175,18 @@ const (
 	labelAIDecomposed = "ai-decomposed"
 	colorAIDecomposed = "#006b75"
 	descAIDecomposed  = "Issue was decomposed by the architect after a coder timeout, or is a subtask of one."
+
+	labelAILocalOnly = "ai-local-only"
+	colorAILocalOnly = "#c5def5"
+	descAILocalOnly  = "Override: keep the finished work local only; never deliver it to the configured upstream."
+
+	labelAIPushMain = "ai-push-main"
+	colorAIPushMain = "#bf8700"
+	descAIPushMain  = "Override: deliver the finished work to the upstream as a single squash commit on the upstream base branch."
+
+	labelAIUpstreamPR = "ai-upstream-pr"
+	colorAIUpstreamPR = "#1f883d"
+	descAIUpstreamPR  = "Override: deliver the finished work to the upstream as an export branch with a pull/merge request."
 )
 
 // labelSpec describes one pipeline label: its name, colour and description.
@@ -199,6 +211,9 @@ var pipelineLabels = []labelSpec{
 	{labelAIPaused, colorAIPaused, descAIPaused},
 	{labelAIBlocked, colorAIBlocked, descAIBlocked},
 	{labelAIDecomposed, colorAIDecomposed, descAIDecomposed},
+	{labelAILocalOnly, colorAILocalOnly, descAILocalOnly},
+	{labelAIPushMain, colorAIPushMain, descAIPushMain},
+	{labelAIUpstreamPR, colorAIUpstreamPR, descAIUpstreamPR},
 }
 
 // config holds the daemon configuration, read from the environment.
@@ -222,6 +237,11 @@ type config struct {
 	// Sampling holds the per-role sampling configuration: env values parsed at
 	// startup (restart to change) plus the hot-reloaded override file path.
 	Sampling samplingSettings
+
+	// UpstreamsFile is the hot-reloaded upstreams.json mapping "owner/repo" to
+	// a remote repository (GitHub/GitLab) the completed work is delivered to.
+	// Empty file or missing entry = no delivery (legacy behaviour).
+	UpstreamsFile string
 
 	WorkspacesDir      string
 	MaxReviewLoops     int
@@ -282,6 +302,8 @@ func loadConfig() config {
 		ReviewerFallbackAgent: getEnv("REVIEWER_FALLBACK_AGENT", defaultReviewerFallbackAgent),
 
 		Sampling: newSamplingSettings(os.Getenv("ROLE_SAMPLING"), getEnv("ROLE_SAMPLING_FILE", defaultRoleSamplingFilePath())),
+
+		UpstreamsFile: getEnv("UPSTREAM_REPOS_FILE", defaultUpstreamsFilePath()),
 
 		WorkspacesDir:      workspacesDir,
 		MaxReviewLoops:     maxLoops,

@@ -187,6 +187,10 @@ type task struct {
 	prIndex       int64
 	triggerLabel  string
 	isDecomposed  bool
+	// export is the resolved upstream delivery target (issue #16): mode +
+	// upstream settings, resolved from the export override labels and the
+	// hot-reloaded upstreams file when the webhook was received.
+	export exportTarget
 }
 
 // taskTriggerLabel maps the trigger labels present on an issue to the exact
@@ -310,6 +314,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 	hasReady, hasInProgress, hasSimple, hasPaused, hasBlocked := false, false, false, false, false
 	hasAuto, hasSimpleAuto, hasRevise, hasDecomposed := false, false, false, false
+	hasLocalOnly, hasPushMain, hasUpstreamPR := false, false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -330,6 +335,12 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasBlocked = true
 		case labelAIDecomposed:
 			hasDecomposed = true
+		case labelAILocalOnly:
+			hasLocalOnly = true
+		case labelAIPushMain:
+			hasPushMain = true
+		case labelAIUpstreamPR:
+			hasUpstreamPR = true
 		}
 	}
 	hasTrigger := hasReady || hasSimple || hasAuto || hasSimpleAuto || hasRevise
@@ -422,6 +433,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		isRevision:    hasRevise,
 		triggerLabel:  taskTriggerLabel(hasRevise, hasSimpleAuto, hasSimple, hasAuto),
 		isDecomposed:  hasDecomposed,
+		export:        resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
 	}
 	select {
 	case o.taskQueue <- t:
@@ -811,6 +823,7 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 
 	hasRevise, hasInProgress := false, false
 	hasAuto, hasSimpleAuto := false, false
+	hasLocalOnly, hasPushMain, hasUpstreamPR := false, false, false
 	for _, l := range payload.PullRequest.Labels {
 		switch l.Name {
 		case labelAIRevise:
@@ -821,6 +834,12 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 			hasAuto = true
 		case labelAISimpleAuto:
 			hasSimpleAuto = true
+		case labelAILocalOnly:
+			hasLocalOnly = true
+		case labelAIPushMain:
+			hasPushMain = true
+		case labelAIUpstreamPR:
+			hasUpstreamPR = true
 		}
 	}
 	if !hasRevise || hasInProgress {
@@ -902,6 +921,7 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 		prIndex:       int64(payload.PullRequest.Number),
 		triggerLabel:  triggerLabel,
 		isDecomposed:  isDecomposed,
+		export:        resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
 	}
 	select {
 	case o.taskQueue <- t:

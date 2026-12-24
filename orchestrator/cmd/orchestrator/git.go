@@ -103,7 +103,7 @@ func bootstrapEmptyRepo(ctx context.Context, token, ws string) error {
 	return nil
 }
 
-func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index int64) (string, error) {
+func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index int64, export exportTarget) (string, error) {
 	ws := workspaceDir(cfg.WorkspacesDir, repo, index)
 	branch := fmt.Sprintf("ai/issue-%d", index)
 
@@ -132,6 +132,14 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 	// origin/main, merge, PR base) would fail. Seed one initial commit first.
 	if err := bootstrapEmptyRepo(ctx, cfg.GiteaToken, ws); err != nil {
 		return "", fmt.Errorf("bootstrap empty repo: %w", err)
+	}
+
+	// Upstream PR delivery (issue #16): build on top of the upstream base
+	// branch. The local origin/main ref is fast-forwarded to the upstream base
+	// strictly (never --force); a divergence warns and the task continues on
+	// the local main, so a broken upstream never blocks the pipeline.
+	if export.mode == exportPR && strings.TrimSpace(export.settings.URL) != "" {
+		syncUpstreamBaseBranch(ctx, ws, export.settings)
 	}
 
 	// Check out the task branch without losing its accumulated commits: prefer

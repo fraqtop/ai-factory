@@ -192,7 +192,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	}
 
 	// 2. Prepare the workspace.
-	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, index)
+	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, index, t.export)
 	if err != nil {
 		return outcomeNone, fmt.Errorf("prepare workspace: %w", err)
 	}
@@ -633,7 +633,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 
 			o.setRunningStage(t.key, "finalizing", "")
-			merged, ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex)
+			merged, ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewerOutput, autoMerge, isRevision, prIndex, t.export)
 			if ferr != nil {
 				return outcomeNone, ferr
 			}
@@ -665,10 +665,19 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 // falls back to the human-review path instead of failing the task. Revision tasks
 // (prIndex > 0) update the existing PR's description instead of creating a
 // duplicate; when prIndex is unknown an open PR for the branch is looked up first
-// so a stray creation can never hit a 409 conflict. It reports whether the PR was
-// merged into main, for the idle-notification session summary.
-func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64) (autoMerged bool, err error) {
+// so a stray creation can never hit a 409 conflict. Upstream delivery (issue
+// #16) runs after the local finalize: pr mode never auto-merges the local PR (the
+// upstream MR is the review vehicle) and push_main delivers after the local flow.
+// It reports whether the PR was merged into main, for the idle-notification
+// session summary.
+func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64, export exportTarget) (autoMerged bool, err error) {
 	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput)
+
+	// Upstream PR delivery: the local Gitea PR stays for human review and is
+	// never auto-merged; the upstream MR is the merge vehicle instead.
+	if export.mode == exportPR {
+		autoMerge = false
+	}
 
 	if prIndex == 0 {
 		if found, ferr := findOpenPullRequest(client, owner, repo, branch); ferr == nil && found > 0 {
@@ -720,6 +729,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 				mergeMsg = fmt.Sprintf("🔁 Доработка завершена, Pull Request слит в main: %s", link)
 			}
 			commentIssue(client, owner, repo, index, mergeMsg)
+			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, prBody)
 			removeWorkspace(o.cfg, repo, index)
 			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
 			return true, nil
@@ -772,12 +782,49 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		}
 	}
 
+	// Deliver to the configured upstream (issue #16) before dropping the
+	// workspace: delivery runs git commands inside it.
+	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, prBody)
+
 	// The task is done: drop the workspace. Best-effort — a missing directory is
 	// not an error.
 	removeWorkspace(o.cfg, repo, index)
 
 	slog.Info("pipeline complete", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
 	return false, nil
+}
+
+// deliverUpstreamAndNotify performs the upstream delivery for a finalized task
+// (issue #16): push_main pushes the single squash commit onto the upstream base
+// branch, pr opens/reuses the upstream MR and comments its link on the Gitea
+// issue plus a Telegram notification. A delivery failure is comment + warn
+// only — the local task is complete and must never fail because of it.
+func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, prBody string) {
+	if !export.delivers() {
+		return
+	}
+	link, pushed, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, prBody)
+	if err != nil {
+		slog.Warn("upstream delivery failed", "owner", owner, "repo", repo, "issue", index, "error", err)
+		commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ Не удалось доставить задачу в апстрим: %v", err))
+		return
+	}
+	if !pushed {
+		// Upstream already carries the work: deliverToUpstream warned already.
+		return
+	}
+	if export.mode == exportPR {
+		commentIssue(client, owner, repo, index, fmt.Sprintf("🚚 Задача доставлена в апстрим, Pull Request: %s", link))
+		if o.telegramClient != nil {
+			if err := sendTelegramMessage(o.telegramClient, o.cfg,
+				fmt.Sprintf("ai-factory: задача #%d доставлена в апстрим (Pull Request): %s", index, link)); err != nil {
+				slog.Warn("telegram delivery notification failed", "error", err)
+			}
+		}
+		return
+	}
+	commentIssue(client, owner, repo, index,
+		fmt.Sprintf("🚚 Задача доставлена в апстрим (push в %s).", export.settings.baseBranch()))
 }
 
 // getLastIndexedSHA returns the origin/main SHA recorded for owner/repo at the

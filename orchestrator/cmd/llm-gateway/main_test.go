@@ -1407,7 +1407,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	defer up.Close()
 
 	cfg := Config{
-		Roles:   map[string][]Target{"coder": {{Name: "t1", BaseURL: up.URL, Model: "m1"}}},
+		Roles: map[string][]Target{"coder": {{Name: "t1", BaseURL: up.URL, Model: "m1"}}},
 		Targets: map[string]Target{
 			"t1":     {Name: "t1", BaseURL: up.URL, Model: "m1"},
 			"unused": {Name: "unused", BaseURL: "http://127.0.0.1:1", Model: "m-unused"},

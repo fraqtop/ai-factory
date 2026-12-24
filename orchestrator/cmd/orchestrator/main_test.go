@@ -1630,7 +1630,7 @@ func TestFinalizeAutoMergeSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0)
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0, exportTarget{})
 	if err != nil {
 		t.Fatalf("finalize: %v", err)
 	}
@@ -1694,7 +1694,7 @@ func TestFinalizeAutoMergeFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0)
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0, exportTarget{})
 	if err != nil {
 		t.Fatalf("finalize must not fail on merge rejection: %v", err)
 	}
@@ -1748,7 +1748,7 @@ func TestFinalizeNoAutoMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, false, 0)
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, false, 0, exportTarget{})
 	if err != nil {
 		t.Fatalf("finalize: %v", err)
 	}
@@ -2004,7 +2004,7 @@ func TestFinalizeRevisionUpdatesExistingPR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, true, 42)
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", false, true, 42, exportTarget{})
 	if err != nil {
 		t.Fatalf("finalize revision: %v", err)
 	}
@@ -2051,7 +2051,7 @@ func TestFinalizeRevisionAutoMerge(t *testing.T) {
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
-	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, true, 42)
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, true, 42, exportTarget{})
 	if err != nil {
 		t.Fatalf("finalize revision auto-merge: %v", err)
 	}
