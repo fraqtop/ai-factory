@@ -192,7 +192,7 @@ func agentANSIColor(role string) int {
 	switch role {
 	case defaultScoutAgent:
 		return 96 // bright cyan
-	case defaultArchitectAgent:
+	case defaultArchitectAgent, defaultArchitectFallbackAgent:
 		return 93 // bright yellow
 	case defaultCoderAgent, coderAgentMid, coderAgentHeavy:
 		return 92 // bright green

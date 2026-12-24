@@ -958,6 +958,7 @@ func TestAgentANSIColor(t *testing.T) {
 	}{
 		{defaultScoutAgent, 96},
 		{defaultArchitectAgent, 93},
+		{defaultArchitectFallbackAgent, 93},
 		{defaultCoderAgent, 92},
 		{coderAgentMid, 92},
 		{coderAgentHeavy, 92},
@@ -967,6 +968,27 @@ func TestAgentANSIColor(t *testing.T) {
 	} {
 		if got := agentANSIColor(tc.role); got != tc.want {
 			t.Errorf("agentANSIColor(%q) = %d, want %d", tc.role, got, tc.want)
+		}
+	}
+}
+
+// TestNodeForRole asserts the role→node mapping, including the RTX-hosted
+// fallbacks, and the identity mapping for unknown roles.
+func TestNodeForRole(t *testing.T) {
+	for _, tc := range []struct{ role, want string }{
+		{defaultScoutAgent, nodeRTX},
+		{defaultArchitectAgent, nodeMac},
+		{defaultReviewerAgent, nodeMac},
+		{defaultCoderAgent, nodeRTX},
+		{coderAgentMid, nodeRTX},
+		{coderAgentHeavy, nodeRTX},
+		{defaultFallbackAgent, nodeRTX},
+		{defaultReviewerFallbackAgent, nodeRTX},
+		{defaultArchitectFallbackAgent, nodeRTX},
+		{"weird-role", "weird-role"},
+	} {
+		if got := nodeForRole(tc.role); got != tc.want {
+			t.Errorf("nodeForRole(%q) = %q, want %q", tc.role, got, tc.want)
 		}
 	}
 }
@@ -1188,6 +1210,79 @@ func TestSyncBranchWithMainConflict(t *testing.T) {
 	}
 	if strings.TrimSpace(status) != "" {
 		t.Errorf("working tree not clean after aborted rebase: %q", status)
+	}
+}
+
+// TestPrepareWorkspacePRDivergedBase asserts pr mode seeds a fresh task branch
+// at the synced upstream tip, not at the local origin/main, when the two have
+// diverged (origin carries a commit upstream does not).
+func TestPrepareWorkspacePRDivergedBase(t *testing.T) {
+	root := t.TempDir()
+
+	// Gitea origin: main carries "base" plus an origin-only commit.
+	ownerDir := filepath.Join(root, "f")
+	if err := os.MkdirAll(ownerDir, 0o755); err != nil {
+		t.Fatalf("mkdir owner dir: %v", err)
+	}
+	bare := filepath.Join(ownerDir, "r.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", bare, seed)
+	runTestGit(t, seed, "config", "user.name", "Test")
+	runTestGit(t, seed, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", ".")
+	runTestGit(t, seed, "commit", "-m", "base")
+	runTestGit(t, seed, "push", "origin", "main")
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("origin-only\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, seed, "commit", "-am", "origin-only")
+	runTestGit(t, seed, "push", "origin", "main")
+	runTestGit(t, bare, "update-server-info")
+
+	// Upstream: main carries "base" plus an upstream-tip commit — diverged from
+	// origin/main.
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+	useed := filepath.Join(root, "seed-upstream")
+	runTestGit(t, root, "clone", upstream, useed)
+	runTestGit(t, useed, "config", "user.name", "Test")
+	runTestGit(t, useed, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(useed, "a.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, useed, "add", ".")
+	runTestGit(t, useed, "commit", "-m", "base")
+	if err := os.WriteFile(filepath.Join(useed, "a.txt"), []byte("upstream-tip\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, useed, "commit", "-am", "upstream-tip")
+	runTestGit(t, useed, "push", "origin", "main")
+
+	workspaces := filepath.Join(root, "ws")
+	if err := os.MkdirAll(workspaces, 0o755); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
+	cfg := config{GiteaURL: serveGitRepo(t, root), WorkspacesDir: workspaces}
+	export := exportTarget{
+		mode:     exportPR,
+		settings: upstreamRepoSettings{Provider: "github", URL: upstream},
+	}
+	ws, err := prepareWorkspace(t.Context(), cfg, "f", "r", 7, export)
+	if err != nil {
+		t.Fatalf("prepareWorkspace: %v", err)
+	}
+
+	// The branch tip is the upstream tip and excludes the origin-only commit.
+	branch := "ai/issue-7"
+	if got, want := strings.TrimSpace(runTestGitOut(t, ws, "log", "-1", "--format=%s", branch)), "upstream-tip"; got != want {
+		t.Errorf("branch tip subject = %q, want %q", got, want)
+	}
+	if testGitOK(t, ws, "merge-base", "--is-ancestor", "origin/main", branch) {
+		t.Error("origin/main is an ancestor of the task branch; want the diverged origin-only commit excluded")
 	}
 }
 

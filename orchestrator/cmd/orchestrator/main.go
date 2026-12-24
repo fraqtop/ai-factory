@@ -55,6 +55,11 @@ const (
 	// other node, so it gets its own agent name instead of the generic fallback.
 	defaultReviewerFallbackAgent = "reviewer-fallback"
 
+	// defaultArchitectFallbackAgent is the RTX-hosted architect fallback, the
+	// counterpart of the reviewer fallback: named explicitly so node and color
+	// mappings treat it as a first-class role instead of an unknown one.
+	defaultArchitectFallbackAgent = "architect-fallback"
+
 	// Coder escalation ladder (agent roles, not model names): the first two
 	// attempts use the base coder (the second one is an extra chance to fix the
 	// first review's findings), a third iteration escalates to coder-mid and

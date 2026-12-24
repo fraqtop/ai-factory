@@ -156,6 +156,14 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 		hasLocalBranch = false
 	}
 
+	// The merge base for the task branch: the synced upstream tip in pr mode
+	// (never the local origin/main, which may have diverged from upstream),
+	// otherwise origin/main as before.
+	baseRef := "origin/main"
+	if upstreamSynced {
+		baseRef = "refs/remotes/upstream/" + export.settings.baseBranch()
+	}
+
 	switch {
 	case hasRemoteBranch:
 		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, "origin/"+branch); err != nil {
@@ -166,28 +174,26 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 			return "", fmt.Errorf("checkout task branch: %w", err)
 		}
 	default:
-		// A fresh task branch is seeded from the synced upstream base when pr
-		// delivery fetched one, so new work builds on the upstream tip;
-		// otherwise from origin/main as before.
-		seed := "origin/main"
-		if upstreamSynced {
-			seed = "refs/remotes/upstream/" + export.settings.baseBranch()
-		}
-		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, seed); err != nil {
-			return "", fmt.Errorf("create task branch from %s: %w", seed, err)
+		// A fresh task branch is seeded straight at baseRef; nothing to merge.
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, baseRef); err != nil {
+			return "", fmt.Errorf("create task branch from %s: %w", baseRef, err)
 		}
 	}
 
-	// Merge the freshly fetched main into the task branch so resumed work builds
-	// on the latest main. On a merge conflict, abort and recreate the branch
-	// cleanly from origin/main (accumulated branch progress is lost — warn).
-	if _, err := runGit(ctx, cfg.GiteaToken, ws, "merge", "--no-edit", "origin/main"); err != nil {
-		slog.Warn("merge origin/main into task branch failed; recreating branch from origin/main", "branch", branch, "error", err)
-		if _, aerr := runGit(ctx, cfg.GiteaToken, ws, "merge", "--abort"); aerr != nil {
-			slog.Warn("git merge --abort failed", "error", aerr)
-		}
-		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, "origin/main"); err != nil {
-			return "", fmt.Errorf("recreate task branch from origin/main: %w", err)
+	// Merge the freshly fetched base into an existing task branch so resumed
+	// work builds on the latest base. A just-created branch already sits at
+	// baseRef — merging into itself is pointless, so skip it. On a merge
+	// conflict, abort and recreate the branch cleanly from baseRef (accumulated
+	// branch progress is lost — warn).
+	if hasRemoteBranch || hasLocalBranch {
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "merge", "--no-edit", baseRef); err != nil {
+			slog.Warn("merge into task branch failed; recreating branch from base", "branch", branch, "base", baseRef, "error", err)
+			if _, aerr := runGit(ctx, cfg.GiteaToken, ws, "merge", "--abort"); aerr != nil {
+				slog.Warn("git merge --abort failed", "error", aerr)
+			}
+			if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, baseRef); err != nil {
+				return "", fmt.Errorf("recreate task branch from %s: %w", baseRef, err)
+			}
 		}
 	}
 	if _, err := runGit(ctx, cfg.GiteaToken, ws, "config", "user.name", identityName); err != nil {

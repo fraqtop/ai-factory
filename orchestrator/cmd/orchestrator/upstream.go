@@ -263,7 +263,10 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 			"owner", owner, "repo", repo, "issue", index)
 		return "", false, nil
 	}
-	if _, err := runGit(ctx, token, ws, "commit", "-m", msg); err != nil {
+	// Explicit identity: the squash commit must not depend on any
+	// pre-recorded user.name/user.email in the workspace's .git/config.
+	if _, err := runGit(ctx, token, ws, "-c", "user.name="+identityName, "-c", "user.email="+identityEmail,
+		"commit", "-m", msg); err != nil {
 		return "", false, fmt.Errorf("commit export: %w", err)
 	}
 
@@ -430,28 +433,38 @@ func gitLabProject(s upstreamRepoSettings, owner, repo string) string {
 	return url.PathEscape(cmp.Or(strings.TrimSpace(s.Project), owner+"/"+repo))
 }
 
+// findGitLabMergeRequest looks up an open MR for the exact branch pair. The
+// lookup is server-filtered (source/target branch) and paginated 100 at a time:
+// the GitLab default of 20 per page misses older entries once the project
+// carries more open MRs than a single page.
 func findGitLabMergeRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (string, error) {
-	apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=opened&source_branch=%s",
-		s.apiBase(), gitLabProject(s, owner, repo), url.QueryEscape(head))
-	data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return "", err
-	}
-	var mrs []struct {
-		IID    int    `json:"iid"`
-		Link   string `json:"web_url"`
-		Target string `json:"target_branch"`
-		Source string `json:"source_branch"`
-	}
-	if err := json.UnmarshalRead(bytes.NewReader(data), &mrs); err != nil {
-		return "", fmt.Errorf("decode merge requests: %w", err)
-	}
-	for _, mr := range mrs {
-		if mr.Source == head && mr.Target == base && mr.Link != "" {
-			return mr.Link, nil
+	for page := 1; ; page++ {
+		apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=opened&source_branch=%s&target_branch=%s&per_page=100&page=%d",
+			s.apiBase(), gitLabProject(s, owner, repo),
+			url.QueryEscape(head), url.QueryEscape(base), page)
+		data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return "", err
+		}
+		var mrs []struct {
+			IID    int    `json:"iid"`
+			Link   string `json:"web_url"`
+			Target string `json:"target_branch"`
+			Source string `json:"source_branch"`
+		}
+		if err := json.UnmarshalRead(bytes.NewReader(data), &mrs); err != nil {
+			return "", fmt.Errorf("decode merge requests: %w", err)
+		}
+		for _, mr := range mrs {
+			if mr.Source == head && mr.Target == base && mr.Link != "" {
+				return mr.Link, nil
+			}
+		}
+		// A short page means the last one.
+		if len(mrs) < 100 {
+			return "", nil
 		}
 	}
-	return "", nil
 }
 
 func createGitLabMergeRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base, title, body string) (string, error) {

@@ -154,8 +154,8 @@ func newDeliveryWorkspace(t *testing.T, root, repo string, index int64) (ws, bra
 		t.Fatalf("mkdir workspaces: %v", err)
 	}
 	runTestGit(t, root, "clone", upstream, ws)
-	// deliverToUpstream commits inside the workspace without passing -c identity
-	// flags, so pin the identity in the workspace's local config.
+	// deliverToUpstream overrides the identity with -c flags on its squash
+	// commit; pin a decoy identity here so tests can assert the override wins.
 	runTestGit(t, ws, "config", "user.name", "Test")
 	runTestGit(t, ws, "config", "user.email", "test@example.com")
 	runTestGit(t, ws, "config", "commit.gpgsign", "false")
@@ -206,6 +206,31 @@ func TestDeliverToUpstreamPushMain(t *testing.T) {
 	// (pointing at the upstream clone origin) is untouched.
 	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
 		t.Errorf("workspace branch = %q, want %q", cur, branch)
+	}
+}
+
+// TestDeliverToUpstreamPinsCommitIdentity asserts the squash commit uses the
+// orchestrator's pinned identity even though the workspace's local config
+// carries a different one.
+func TestDeliverToUpstreamPinsCommitIdentity(t *testing.T) {
+	root := t.TempDir()
+	_, branch := newDeliveryWorkspace(t, root, "r", 42)
+	export := exportTarget{
+		mode: exportPushMain,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	if _, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body"); err != nil {
+		t.Fatalf("deliver: %v", err)
+	} else if !pushed {
+		t.Fatal("deliver: pushed = false, want true")
+	}
+	got := strings.TrimSpace(runTestGitOut(t, filepath.Join(root, "upstream.git"), "log", "-1", "--format=%an <%ae>", "refs/heads/main"))
+	if want := identityName + " <" + identityEmail + ">"; got != want {
+		t.Errorf("squash commit author = %q, want %q", got, want)
 	}
 }
 
@@ -601,6 +626,98 @@ func TestDeliverToUpstreamPRGitLab(t *testing.T) {
 	}
 	if n := creates.Load(); n != 1 {
 		t.Errorf("MR creations = %d, want 1", n)
+	}
+}
+
+// TestFindGitLabMergeRequestPaginates asserts the lookup follows pagination
+// until it finds the MR for the exact branch pair, passing server-side
+// source/target filters and a 100-per-page size.
+func TestFindGitLabMergeRequestPaginates(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if !strings.HasSuffix(r.URL.Path, "/merge_requests") {
+			t.Errorf("unexpected path: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("source_branch") != "feat/x" || q.Get("target_branch") != "main" || q.Get("per_page") != "100" {
+			t.Errorf("query = %v, want source/target filters and per_page=100", q)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if q.Get("page") == "1" {
+			// Full page of unrelated MRs: no match, the lookup must continue.
+			var b strings.Builder
+			b.WriteByte('[')
+			for i := range 100 {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				fmt.Fprintf(&b, `{"iid": %d, "web_url": "https://gitlab.com/o/r/-/merge_requests/%d", "source_branch": "feat/filler", "target_branch": "release"}`, i, i)
+			}
+			b.WriteByte(']')
+			_, _ = w.Write([]byte(b.String()))
+			return
+		}
+		if q.Get("page") != "2" {
+			t.Errorf("page = %q, want 2", q.Get("page"))
+		}
+		_, _ = w.Write([]byte(`[{"iid": 201, "web_url": "https://gitlab.com/o/r/-/merge_requests/201", "source_branch": "feat/x", "target_branch": "main"}]`))
+	}))
+	defer srv.Close()
+
+	link, err := findGitLabMergeRequest(t.Context(), srv.Client(),
+		upstreamRepoSettings{Provider: "gitlab", APIBase: srv.URL}, "o", "r", "feat/x", "main")
+	if err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if link != "https://gitlab.com/o/r/-/merge_requests/201" {
+		t.Errorf("link = %q, want the page-2 MR", link)
+	}
+	if requests != 2 {
+		t.Errorf("requests = %d, want 2", requests)
+	}
+}
+
+// TestFindGitLabMergeRequestStopsAfterFullScan asserts a short page ends the
+// pagination: 100 filler MRs on page 1 and 99 on page 2 give up after two
+// requests, not a third.
+func TestFindGitLabMergeRequestStopsAfterFullScan(t *testing.T) {
+	var requests int
+	filler := func(n int) string {
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"iid": %d, "web_url": "https://gitlab.com/o/r/-/merge_requests/%d", "source_branch": "feat/filler", "target_branch": "release"}`, i, i)
+		}
+		b.WriteByte(']')
+		return b.String()
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "1" {
+			_, _ = w.Write([]byte(filler(100)))
+			return
+		}
+		_, _ = w.Write([]byte(filler(99)))
+	}))
+	defer srv.Close()
+
+	link, err := findGitLabMergeRequest(t.Context(), srv.Client(),
+		upstreamRepoSettings{Provider: "gitlab", APIBase: srv.URL}, "o", "r", "feat/x", "main")
+	if err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if link != "" {
+		t.Errorf("link = %q, want empty", link)
+	}
+	if requests != 2 {
+		t.Errorf("requests = %d, want 2", requests)
 	}
 }
 
