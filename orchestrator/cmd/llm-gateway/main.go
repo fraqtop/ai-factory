@@ -42,6 +42,11 @@ const (
 	maxRequestBody              = 32 << 20 // 32 MiB — предел тела запроса
 	maxErrorSnippetRunes        = 200
 	streamBufSize               = 32 * 1024
+
+	// geminiSkipThoughtSignature — заглушка подписи мысли для Gemini: API
+	// принимает её на tool_calls без реальной подписи (вызовы, пришедшие от
+	// не-Gemini модели посреди сессии).
+	geminiSkipThoughtSignature = "skip_thought_signature_validator"
 )
 
 // Target — одна цель (апстрим), на которую шлюз может отправить запрос.
@@ -856,20 +861,95 @@ func stripProviderFields(m map[string]json.RawMessage, stripExtra, stripReasonin
 	return true
 }
 
+// geminiSkipThoughtSignatureExtra — значение extra_content с заглушкой
+// thought_signature для Gemini.
+var geminiSkipThoughtSignatureExtra = json.RawMessage(`{"google":{"thought_signature":"` + geminiSkipThoughtSignature + `"}}`)
+
+// ensureGeminiThoughtSignatures добавляет заглушку thought_signature в
+// extra_content каждому элементу tool_calls, где реальной подписи от Gemini
+// ещё нет. Gemini отклоняет историю с вызовами инструментов, пришедшими от
+// не-Gemini модели (HTTP 400 Function call is missing a thought_signature).
+// Существующие подписи и прочие ключи tool_calls не трогаются. Возвращает
+// true, если что-то изменено; если "messages" отсутствует, имеет иной формат
+// или всех подписей уже достаточно — ничего не меняет.
+func ensureGeminiThoughtSignatures(m map[string]json.RawMessage) bool {
+	raw, ok := m["messages"]
+	if !ok {
+		return false
+	}
+	var msgs []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &msgs); err != nil {
+		return false
+	}
+	changed := false
+	for _, msg := range msgs {
+		rawCalls, ok := msg["tool_calls"]
+		if !ok {
+			continue
+		}
+		var calls []map[string]json.RawMessage
+		if err := json.Unmarshal(rawCalls, &calls); err != nil || len(calls) == 0 {
+			continue
+		}
+		callsChanged := false
+		for _, tc := range calls {
+			if hasGeminiThoughtSignature(tc["extra_content"]) {
+				continue
+			}
+			tc["extra_content"] = geminiSkipThoughtSignatureExtra
+			callsChanged = true
+		}
+		if !callsChanged {
+			continue
+		}
+		out, err := json.Marshal(calls)
+		if err != nil {
+			continue
+		}
+		msg["tool_calls"] = out
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	out, err := json.Marshal(msgs)
+	if err != nil {
+		return false
+	}
+	m["messages"] = out
+	return true
+}
+
+// hasGeminiThoughtSignature сообщает, содержит ли raw extra_content
+// непустую google.thought_signature.
+func hasGeminiThoughtSignature(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var extra struct {
+		Google struct {
+			ThoughtSignature string `json:"thought_signature"`
+		} `json:"google"`
+	}
+	if err := json.Unmarshal(raw, &extra); err != nil {
+		return false
+	}
+	return extra.Google.ThoughtSignature != ""
+}
+
 // prepareBody подменяет model в JSON-теле, если у цели задан model, для
 // не-Gemini целей (base_url без generativelanguage.googleapis.com) вырезает
 // extra_content из messages — независимо от substitute (в т.ч. при откате на
-// default_target), а при substitute=true вырезает из messages поля
-// reasoning_content и reasoning (ответ reasoning-модели ломает схему у
-// следующего провайдера). Остальные поля сохраняются байт-в-байт
-// (map[string]json.RawMessage); если ничего не изменилось — тело не
-// перекодируется.
+// default_target), а для Gemini-целей проставляет заглушку thought_signature
+// элементам tool_calls без реальной подписи — тоже независимо от substitute.
+// При substitute=true вырезает из messages поля reasoning_content и reasoning
+// (ответ reasoning-модели ломает схему у следующего провайдера). Остальные
+// поля сохраняются байт-в-байт (map[string]json.RawMessage); если ничего не
+// изменилось — тело не перекодируется.
 func prepareBody(body []byte, model string, t Target, substitute bool) ([]byte, string) {
-	stripExtra := !strings.Contains(t.BaseURL, "generativelanguage.googleapis.com")
+	isGemini := strings.Contains(t.BaseURL, "generativelanguage.googleapis.com")
+	stripExtra := !isGemini
 	stripReasoning := substitute
-	if !stripExtra && !stripReasoning {
-		return body, model
-	}
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(body, &m); err != nil {
 		return body, model
@@ -885,6 +965,9 @@ func prepareBody(body []byte, model string, t Target, substitute bool) ([]byte, 
 		}
 	}
 	if stripProviderFields(m, stripExtra, stripReasoning) {
+		changed = true
+	}
+	if isGemini && ensureGeminiThoughtSignatures(m) {
 		changed = true
 	}
 	if !changed {

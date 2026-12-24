@@ -220,6 +220,79 @@ func TestStripExtraContentForNonGemini(t *testing.T) {
 	}
 }
 
+func TestEnsureGeminiThoughtSignatures(t *testing.T) {
+	body := []byte(`{"model":"coder","messages":[` +
+		`{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":"ok","extra_content":{"google":{"thought_signature":"msg-sig"}},"tool_calls":[` +
+		`{"id":"tc1","type":"function","function":{"name":"f","arguments":"{}"}},` +
+		`{"id":"tc2","type":"function","function":{"name":"g","arguments":"{}"},"extra_content":{"google":{"thought_signature":"real-sig"}}}` +
+		`]}` +
+		`]}`)
+	gemini := Target{Name: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-4-hydrogen"}
+
+	for _, substitute := range []bool{false, true} {
+		outBody, _ := prepareBody(body, "coder", gemini, substitute)
+		var out struct {
+			Messages []map[string]json.RawMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(outBody, &out); err != nil {
+			t.Fatalf("substitute=%v: decode Gemini body: %v (body=%s)", substitute, err, outBody)
+		}
+		if len(out.Messages) != 2 {
+			t.Fatalf("substitute=%v: messages count = %d, want 2", substitute, len(out.Messages))
+		}
+		// Обычное сообщение без tool_calls не меняется.
+		if got := string(out.Messages[0]["content"]); got != `"hi"` {
+			t.Errorf("substitute=%v: message 0 content = %s, want \"hi\"", substitute, got)
+		}
+		if _, ok := out.Messages[0]["extra_content"]; ok {
+			t.Errorf("substitute=%v: message 0 extra_content must not be added", substitute)
+		}
+		var calls []struct {
+			ID           string          `json:"id"`
+			Function     json.RawMessage `json:"function"`
+			ExtraContent struct {
+				Google struct {
+					ThoughtSignature string `json:"thought_signature"`
+				} `json:"google"`
+			} `json:"extra_content"`
+		}
+		if err := json.Unmarshal(out.Messages[1]["tool_calls"], &calls); err != nil {
+			t.Fatalf("substitute=%v: decode tool_calls: %v", substitute, err)
+		}
+		if len(calls) != 2 {
+			t.Fatalf("substitute=%v: tool_calls count = %d, want 2", substitute, len(calls))
+		}
+		// Вызов без extra_content получает заглушку thought_signature.
+		if calls[0].ID != "tc1" || string(calls[0].Function) != `{"name":"f","arguments":"{}"}` {
+			t.Errorf("substitute=%v: first tool_call fields changed: id=%q function=%s", substitute, calls[0].ID, calls[0].Function)
+		}
+		if calls[0].ExtraContent.Google.ThoughtSignature != geminiSkipThoughtSignature {
+			t.Errorf("substitute=%v: first tool_call thought_signature = %q, want %q", substitute, calls[0].ExtraContent.Google.ThoughtSignature, geminiSkipThoughtSignature)
+		}
+		// Реальная подпись Gemini сохраняется без изменений.
+		if calls[1].ExtraContent.Google.ThoughtSignature != "real-sig" {
+			t.Errorf("substitute=%v: second tool_call thought_signature = %q, want real-sig", substitute, calls[1].ExtraContent.Google.ThoughtSignature)
+		}
+	}
+
+	// Не-Gemini цель по-прежнему вырезает extra_content.
+	nonGemini := Target{Name: "groq", BaseURL: "https://api.groq.com/openai/v1"}
+	outBody, _ := prepareBody(body, "coder", nonGemini, false)
+	var out struct {
+		Messages []map[string]json.RawMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(outBody, &out); err != nil {
+		t.Fatalf("decode non-Gemini body: %v (body=%s)", err, outBody)
+	}
+	if _, ok := out.Messages[1]["extra_content"]; ok {
+		t.Error("non-Gemini target: message extra_content must be removed")
+	}
+	if bytes.Contains(outBody, []byte("skip_thought_signature_validator")) {
+		t.Error("non-Gemini target: thought_signature stub must not be added")
+	}
+}
+
 func TestUnknownRoleGoesToDefaultTargetWithoutSubstitution(t *testing.T) {
 	up := echoUpstream(t, "")
 	defer up.Close()
