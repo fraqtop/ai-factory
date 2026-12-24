@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ---- upstream delivery (issue #16) ----
@@ -162,13 +163,17 @@ func loadUpstreamReposFile(path string) (map[string]upstreamRepoSettings, error)
 			slog.Warn("upstreams file: malformed entry, ignoring", "repo", key, "error", err)
 			continue
 		}
+		// Case-insensitive matching before validation: "GitHub", "Push_Main"
+		// and friends resolve to the same constants without warnings. The
+		// default_export is normalized first: an omitted field means "none",
+		// not "unknown".
+		s.Provider = strings.ToLower(strings.TrimSpace(s.Provider))
+		s.DefaultExport = cmp.Or(strings.ToLower(strings.TrimSpace(s.DefaultExport)), exportNone)
 		if s.Provider != "github" && s.Provider != "gitlab" {
 			slog.Warn("upstreams file: unknown provider, ignoring entry", "repo", key, "provider", s.Provider)
 			continue
 		}
 		s.BaseBranch = cmp.Or(strings.TrimSpace(s.BaseBranch), "main")
-		// Normalized first: an omitted field means "none", not "unknown".
-		s.DefaultExport = cmp.Or(strings.TrimSpace(s.DefaultExport), exportNone)
 		switch s.DefaultExport {
 		case exportNone, exportPushMain, exportPR:
 		default:
@@ -192,18 +197,28 @@ func defaultUpstreamsFilePath() string {
 
 // ---- git delivery ----
 
-// syncUpstreamBaseBranch fetches the upstream base branch and fast-forwards
-// the local origin/main ref to it — strictly, never with --force: a divergence
+// upstreamDeliveryTimeout bounds the whole delivery (fetch, merge, push and
+// the REST calls). runGit alone allows gitTimeout per command, so a hung remote
+// would stall the pipeline far longer without an overall deadline. A package
+// variable so tests can override it.
+var upstreamDeliveryTimeout = 2 * time.Minute
+
+// syncUpstreamBaseBranch fetches the upstream base branch into its own
+// refs/remotes/upstream/<base> ref — strictly, never with --force: a divergence
 // between the Gitea origin and the upstream warns and is skipped so the task
-// continues on the local main. Called from prepareWorkspace in pr mode.
-func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettings) {
+// continues on the local main. The Gitea origin/main ref is never touched.
+// Returns true when the fetch succeeded. Called from prepareWorkspace in pr
+// mode, which seeds a new task branch from the synced ref.
+func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettings) bool {
 	token := s.token()
 	base := s.baseBranch()
-	ref := fmt.Sprintf("refs/heads/%s:refs/remotes/origin/main", base)
+	ref := fmt.Sprintf("refs/heads/%s:refs/remotes/upstream/%s", base, base)
 	if _, err := runGit(ctx, token, ws, "fetch", s.gitURL(token), ref); err != nil {
 		slog.Warn("upstream base branch sync failed; continuing with local origin/main",
 			"branch", base, "error", err)
+		return false
 	}
+	return true
 }
 
 // deliverToUpstream pushes the task branch to the configured remote repo as a
@@ -215,6 +230,8 @@ func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettin
 // is left on the task branch. Errors are reported to the caller, which
 // comments and warns without failing the task.
 func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarget, owner, repo string, index int64, branch, title, prBody string) (link string, pushed bool, err error) {
+	ctx, cancel := context.WithTimeout(ctx, upstreamDeliveryTimeout)
+	defer cancel()
 	s := export.settings
 	ws := workspaceDir(o.cfg.WorkspacesDir, repo, index)
 	token := s.token()
@@ -348,31 +365,42 @@ func upstreamAPICall(ctx context.Context, client *http.Client, s upstreamRepoSet
 	return data, nil
 }
 
+// findGitHubPullRequest looks up an open PR for the exact branch pair. The
+// lookup is server-filtered (head=<owner>:<branch>, base=<base>) and paginated
+// 100 at a time: an unfiltered list of open PRs misses older entries once the
+// repo carries more open PRs than a single page (and risks 422s).
 func findGitHubPullRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (string, error) {
-	apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open", s.apiBase(), owner, repo)
-	data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
-	if err != nil {
-		return "", err
-	}
-	var pulls []struct {
-		Number int    `json:"number"`
-		Link   string `json:"html_url"`
-		Head   struct {
-			Ref string `json:"ref"`
-		} `json:"head"`
-		Base struct {
-			Ref string `json:"ref"`
-		} `json:"base"`
-	}
-	if err := json.UnmarshalRead(bytes.NewReader(data), &pulls); err != nil {
-		return "", fmt.Errorf("decode pull requests: %w", err)
-	}
-	for _, p := range pulls {
-		if p.Head.Ref == head && p.Base.Ref == base && p.Link != "" {
-			return p.Link, nil
+	for page := 1; ; page++ {
+		apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=open&head=%s&base=%s&per_page=100&page=%d",
+			s.apiBase(), owner, repo,
+			url.QueryEscape(owner+":"+head), url.QueryEscape(base), page)
+		data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return "", err
+		}
+		var pulls []struct {
+			Number int    `json:"number"`
+			Link   string `json:"html_url"`
+			Head   struct {
+				Ref string `json:"ref"`
+			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
+		}
+		if err := json.UnmarshalRead(bytes.NewReader(data), &pulls); err != nil {
+			return "", fmt.Errorf("decode pull requests: %w", err)
+		}
+		for _, p := range pulls {
+			if p.Head.Ref == head && p.Base.Ref == base && p.Link != "" {
+				return p.Link, nil
+			}
+		}
+		// A short page means the last one.
+		if len(pulls) < 100 {
+			return "", nil
 		}
 	}
-	return "", nil
 }
 
 func createGitHubPullRequest(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base, title, body string) (string, error) {

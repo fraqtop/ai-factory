@@ -121,6 +121,7 @@
       "gemini-gemma-4-31b",
       "omlx-node1"
     ],
-    "reviewer-fallback": ["rtx-coder-mid"]
+    "reviewer-fallback": ["rtx-coder-mid"],
+    "architect-fallback": ["rtx-coder-mid"]
   }
 }

@@ -134,12 +134,14 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 		return "", fmt.Errorf("bootstrap empty repo: %w", err)
 	}
 
-	// Upstream PR delivery (issue #16): build on top of the upstream base
-	// branch. The local origin/main ref is fast-forwarded to the upstream base
-	// strictly (never --force); a divergence warns and the task continues on
-	// the local main, so a broken upstream never blocks the pipeline.
+	// Upstream PR delivery (issue #16): fetch the upstream base into
+	// refs/remotes/upstream/<base> (strictly, never --force; the Gitea
+	// origin/main ref is never touched). A divergence warns and the task
+	// continues on the local main, so a broken upstream never blocks the
+	// pipeline.
+	upstreamSynced := false
 	if export.mode == exportPR && strings.TrimSpace(export.settings.URL) != "" {
-		syncUpstreamBaseBranch(ctx, ws, export.settings)
+		upstreamSynced = syncUpstreamBaseBranch(ctx, ws, export.settings)
 	}
 
 	// Check out the task branch without losing its accumulated commits: prefer
@@ -164,8 +166,15 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 			return "", fmt.Errorf("checkout task branch: %w", err)
 		}
 	default:
-		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, "origin/main"); err != nil {
-			return "", fmt.Errorf("create task branch from origin/main: %w", err)
+		// A fresh task branch is seeded from the synced upstream base when pr
+		// delivery fetched one, so new work builds on the upstream tip;
+		// otherwise from origin/main as before.
+		seed := "origin/main"
+		if upstreamSynced {
+			seed = "refs/remotes/upstream/" + export.settings.baseBranch()
+		}
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "checkout", "-B", branch, seed); err != nil {
+			return "", fmt.Errorf("create task branch from %s: %w", seed, err)
 		}
 	}
 

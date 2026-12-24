@@ -30,23 +30,23 @@ import (
 )
 
 const (
-	defaultListen               = "127.0.0.1:8318"
-	defaultHeaderTimeoutSec     = 25
+	defaultListen           = "127.0.0.1:8318"
+	defaultHeaderTimeoutSec = 25
 	// defaultLocalHeaderTimeoutSec — нижняя граница ResponseHeaderTimeout для
 	// direct-транспорта (локальные цели): холодная загрузка модели на llama-swap/
 	// omlx может занимать десятки секунд, облачные цели идут через proxy со своим
 	// значением header_timeout_sec.
 	defaultLocalHeaderTimeoutSec = 90
-	defaultCooldownSec          = 60
-	defaultFreeLimitCooldownSec = 1800
-	defaultQuotaCooldownSec     = 21600
-	defaultErrorCooldownSec     = 15
-	defaultMaxErrorCooldownSec  = 300
-	defaultCloudMinIntervalMs   = 4100     // чуть больше 4с — не быстрее 14 запросов в минуту на облачную цель
-	maxBufferedBody             = 1 << 20  // 1 MiB — предел буферизации тела ошибки
-	maxRequestBody              = 32 << 20 // 32 MiB — предел тела запроса
-	maxErrorSnippetRunes        = 200
-	streamBufSize               = 32 * 1024
+	defaultCooldownSec           = 60
+	defaultFreeLimitCooldownSec  = 1800
+	defaultQuotaCooldownSec      = 21600
+	defaultErrorCooldownSec      = 15
+	defaultMaxErrorCooldownSec   = 300
+	defaultCloudMinIntervalMs    = 4100     // чуть больше 4с — не быстрее 14 запросов в минуту на облачную цель
+	maxBufferedBody              = 1 << 20  // 1 MiB — предел буферизации тела ошибки
+	maxRequestBody               = 32 << 20 // 32 MiB — предел тела запроса
+	maxErrorSnippetRunes         = 200
+	streamBufSize                = 32 * 1024
 
 	// geminiSkipThoughtSignature — заглушка подписи мысли для Gemini: API
 	// принимает её на tool_calls без реальной подписи (вызовы, пришедшие от

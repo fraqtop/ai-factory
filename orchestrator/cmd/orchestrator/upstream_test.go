@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // writeUpstreamsFile writes an upstreams.json payload and returns its path.
@@ -284,6 +286,77 @@ func TestDeliverToUpstreamPRGitHub(t *testing.T) {
 	}
 }
 
+// TestFindGitHubPullRequestPaginates asserts the lookup is server-filtered
+// (state/head/base/per_page) and walks pages: a full first page of non-matching
+// PRs must not hide the match on page two.
+func TestFindGitHubPullRequestPaginates(t *testing.T) {
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("state") != "open" || q.Get("head") != "o:export/issue-42" || q.Get("base") != "main" || q.Get("per_page") != "100" {
+			t.Errorf("query = %v, want state=open head=o:export/issue-42 base=main per_page=100", q)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if requests.Add(1) == 1 {
+			if got := q.Get("page"); got != "1" {
+				t.Errorf("first request page = %q, want 1", got)
+			}
+			pulls := make([]string, 100)
+			for i := range 100 {
+				pulls[i] = fmt.Sprintf(`{"number": %d, "html_url": "https://github.com/o/r/pull/%d", "head": {"ref": "other/branch-%d"}, "base": {"ref": "main"}}`, i, i, i)
+			}
+			_, _ = w.Write([]byte("[" + strings.Join(pulls, ",") + "]"))
+			return
+		}
+		if got := q.Get("page"); got != "2" {
+			t.Errorf("second request page = %q, want 2", got)
+		}
+		_, _ = w.Write([]byte(`[{"number": 7, "html_url": "https://github.com/o/r/pull/7", "head": {"ref": "export/issue-42"}, "base": {"ref": "main"}}]`))
+	}))
+	defer srv.Close()
+
+	s := upstreamRepoSettings{Provider: "github", APIBase: srv.URL}
+	link, err := findGitHubPullRequest(context.Background(), srv.Client(), s, "o", "r", "export/issue-42", "main")
+	if err != nil {
+		t.Fatalf("find: %v", err)
+	}
+	if link != "https://github.com/o/r/pull/7" {
+		t.Errorf("link = %q, want the page-2 PR", link)
+	}
+}
+
+// TestDeliverToUpstreamDeliveryTimeout asserts the whole delivery is bounded by
+// upstreamDeliveryTimeout: a hung upstream API surfaces as a deadline error
+// instead of stalling the pipeline past the per-command git timeouts.
+func TestDeliverToUpstreamDeliveryTimeout(t *testing.T) {
+	root := t.TempDir()
+	_, branch := newDeliveryWorkspace(t, root, "r", 42)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // hang until the client cancels at the deadline
+	}))
+	defer srv.Close()
+
+	prev := upstreamDeliveryTimeout
+	upstreamDeliveryTimeout = 5 * time.Second
+	t.Cleanup(func() { upstreamDeliveryTimeout = prev })
+
+	export := exportTarget{
+		mode: exportPR,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+			APIBase:  srv.URL,
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	if _, _, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body"); err == nil {
+		t.Fatal("hung upstream must fail at the delivery deadline")
+	} else if !strings.Contains(err.Error(), "context deadline exceeded") {
+		t.Errorf("error = %v, want a context deadline error", err)
+	}
+}
+
 // TestLoadUpstreamReposFileNormalizesDefaultExport asserts default_export is
 // trimmed and normalized at load time: "pr " resolves to the pr mode, an
 // omitted field means none WITHOUT an "unknown default_export" warning, and a
@@ -315,6 +388,37 @@ func TestLoadUpstreamReposFileNormalizesDefaultExport(t *testing.T) {
 	// Only the genuinely unknown value warns; the omitted field must stay quiet.
 	if n := strings.Count(buf.String(), "unknown default_export"); n != 1 {
 		t.Errorf("unknown default_export warnings = %d, want 1 (omitted field must not warn): %s", n, buf.String())
+	}
+}
+
+// TestLoadUpstreamReposFileNormalizesCase asserts provider and default_export
+// are matched case-insensitively and trimmed: "GitHub"/"GitLab" resolve to the
+// known providers and "Push_Main"/"PR" to their modes, without warnings.
+func TestLoadUpstreamReposFileNormalizesCase(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	path := writeUpstreamsFile(t, `{
+		"a/b": {"provider": " GitHub ", "url": "https://github.com/a/b.git", "default_export": " Push_Main "},
+		"c/d": {"provider": "GitLab", "url": "https://gitlab.com/c/d.git", "default_export": "PR"}
+	}`)
+	repos, err := loadUpstreamReposFile(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(repos) != 2 {
+		t.Fatalf("entry count = %d, want 2 (both entries must resolve)", len(repos))
+	}
+	if ab := repos["a/b"]; ab.Provider != "github" || ab.DefaultExport != exportPushMain {
+		t.Errorf("a/b: provider=%q default_export=%q, want github/%q", ab.Provider, ab.DefaultExport, exportPushMain)
+	}
+	if cd := repos["c/d"]; cd.Provider != "gitlab" || cd.DefaultExport != exportPR {
+		t.Errorf("c/d: provider=%q default_export=%q, want gitlab/%q", cd.Provider, cd.DefaultExport, exportPR)
+	}
+	if s := buf.String(); strings.Contains(s, "unknown") {
+		t.Errorf("case normalization must not warn: %s", s)
 	}
 }
 
@@ -540,40 +644,46 @@ func TestUpstreamAPICallMasksToken(t *testing.T) {
 }
 
 func TestSyncUpstreamBaseBranch(t *testing.T) {
-	// Fast-forward: the upstream base is ahead of the workspace's origin/main.
+	// Success: the upstream base is ahead — the tip lands in
+	// refs/remotes/upstream/main and the Gitea origin/main ref is untouched.
 	root := t.TempDir()
 	upstream := filepath.Join(root, "upstream.git")
 	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
 	seed := filepath.Join(root, "seed")
 	runTestGit(t, root, "clone", upstream, seed)
 	runTestGit(t, seed, "commit", "--allow-empty", "-m", "local base")
+	base1 := strings.TrimSpace(runTestGitOut(t, seed, "rev-parse", "HEAD"))
 	runTestGit(t, seed, "push", "origin", "main")
 	ws := filepath.Join(root, "ws")
 	runTestGit(t, root, "clone", upstream, ws)
-	// A second commit on the seed pushes the upstream ahead of ws's origin/main.
+	// A second commit on the seed pushes the upstream ahead of ws's refs.
 	runTestGit(t, seed, "commit", "--allow-empty", "-m", "upstream base")
 	runTestGit(t, seed, "push", "origin", "main")
 
 	s := upstreamRepoSettings{Provider: "github", URL: upstream}
-	syncUpstreamBaseBranch(context.Background(), ws, s)
-	local := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
+	originBefore := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
+	if !syncUpstreamBaseBranch(context.Background(), ws, s) {
+		t.Fatal("sync must report success")
+	}
 	up := strings.TrimSpace(runTestGitOut(t, seed, "rev-parse", "refs/remotes/origin/main"))
-	if local != up {
-		t.Errorf("origin/main = %s, want upstream tip %s", local, up)
+	if remote := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/upstream/main")); remote != up {
+		t.Errorf("upstream/main = %s, want upstream tip %s", remote, up)
+	}
+	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != originBefore {
+		t.Errorf("origin/main moved: %q, want unchanged %q", after, originBefore)
 	}
 
-	// Divergence: ws advances its origin/main while the upstream rewinds below
-	// it — the strict (no --force) fetch must refuse the rewind and leave the
-	// local ref untouched.
-	u2 := local
-	runTestGit(t, ws, "merge", "--ff-only", "refs/remotes/origin/main")
-	runTestGit(t, ws, "commit", "--allow-empty", "-m", "ws ahead")
-	runTestGit(t, ws, "push", "origin", "main") // upstream now carries "ws ahead"
-	before := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
-	runTestGit(t, seed, "push", "origin", "+"+u2+":refs/heads/main") // upstream rewinds below ws
-	syncUpstreamBaseBranch(context.Background(), ws, s)
-	after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
-	if after != before {
-		t.Errorf("origin/main moved on divergence: %q, want unchanged %q", after, before)
+	// Divergence: the upstream rewinds below the fetched ref — the strict
+	// (no --force) fetch must refuse, report failure and leave both refs
+	// untouched.
+	runTestGit(t, seed, "push", "origin", "+"+base1+":refs/heads/main")
+	if syncUpstreamBaseBranch(context.Background(), ws, s) {
+		t.Error("divergent sync must report failure")
+	}
+	if kept := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/upstream/main")); kept != up {
+		t.Errorf("upstream/main moved on divergence: %q, want unchanged %q", kept, up)
+	}
+	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != originBefore {
+		t.Errorf("origin/main moved on divergence: %q, want unchanged %q", after, originBefore)
 	}
 }
