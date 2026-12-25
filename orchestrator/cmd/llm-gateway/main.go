@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -342,12 +343,17 @@ func targetKey(t Target) string {
 	return t.Name + "|" + t.BaseURL + "|" + t.Model
 }
 
+// apiVersionBase — суффиксы баз, после которых /v1 из клиентского пути
+// избыточен: /openai (Gemini OpenAI-compat) и версионные API-базы вида /v4
+// (z.ai: .../api/paas/v4 + /chat/completions).
+var apiVersionBase = regexp.MustCompile(`/v\d+$|/openai$`)
+
 // upstreamURL склеивает base_url и путь запроса, не дублируя /v1
-// (для base с суффиксом /v1 или /openai: у Gemini OpenAI-compat базой служит
+// (для base с суффиксом /vN или /openai: у Gemini OpenAI-compat базой служит
 // .../v1beta/openai, и путь /v1/chat/completions даёт .../openai/chat/completions).
 func upstreamURL(base, path string) string {
 	base = strings.TrimRight(base, "/")
-	if (strings.HasSuffix(base, "/v1") || strings.HasSuffix(base, "/openai")) &&
+	if apiVersionBase.MatchString(base) &&
 		(path == "/v1" || strings.HasPrefix(path, "/v1/")) {
 		path = strings.TrimPrefix(path, "/v1")
 	}

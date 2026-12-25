@@ -73,6 +73,9 @@ func TestUpstreamURLJoin(t *testing.T) {
 		{"http://h/openai", "/v1/chat/completions", "http://h/openai/chat/completions"},
 		{"http://h/openai/v1", "/v1/chat/completions", "http://h/openai/v1/chat/completions"},
 		{"http://h", "/v1/models", "http://h/v1/models"},
+		// Версионная база (z.ai .../paas/v4): /v1 из пути убирается.
+		{"https://api.z.ai/api/paas/v4", "/v1/chat/completions", "https://api.z.ai/api/paas/v4/chat/completions"},
+		{"http://h/v2", "/v1/models", "http://h/v2/models"},
 		// Префикс /v1 не отрезаем, если это не ровно /v1 или /v1/...
 		{"http://h/openai", "/v1beta/foo", "http://h/openai/v1beta/foo"},
 	}

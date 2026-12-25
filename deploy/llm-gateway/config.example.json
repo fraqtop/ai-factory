@@ -36,11 +36,10 @@
       "use_proxy": true,
       "max_body_bytes": 34000
     },
-    "opencode-free": {
-      "base_url": "https://opencode.ai/inference/openai/v1",
-      "api_key_env": "OPENCODE_API_KEY",
-      "model": "big-pickle",
-      "use_proxy": true
+    "zai-glm-4-5-flash": {
+      "base_url": "https://api.z.ai/api/paas/v4",
+      "api_key_env": "ZAI_API_KEY",
+      "model": "glm-4.5-flash"
     },
     "groq-gpt-oss-20b": {
       "base_url": "https://api.groq.com/openai/v1",
@@ -89,7 +88,7 @@
       "groq-gpt-oss-120b",
       "gemini-3-5-flash-lite",
       "cf-glm-4-7-flash",
-      "opencode-free",
+      "zai-glm-4-5-flash",
       "gemini-4-hydrogen",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
@@ -103,7 +102,7 @@
       "groq-qwen3-8-27b",
       "groq-gpt-oss-120b",
       "cf-glm-4-7-flash",
-      "opencode-free",
+      "zai-glm-4-5-flash",
       "gemini-4-hydrogen",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
@@ -116,7 +115,7 @@
       "gemini-3-5-flash-lite",
       "cf-glm-4-7-flash",
       "groq-gpt-oss-120b",
-      "opencode-free",
+      "zai-glm-4-5-flash",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b"
     ],
@@ -126,7 +125,7 @@
       "groq-qwen3-8-27b",
       "groq-gpt-oss-120b",
       "cf-glm-4-7-flash",
-      "opencode-free",
+      "zai-glm-4-5-flash",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
       "omlx-node1"

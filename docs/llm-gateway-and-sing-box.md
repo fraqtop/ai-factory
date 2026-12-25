@@ -23,7 +23,7 @@ llm-gateway? [y/N]»): bootstrap'ит `config.local.json`/`.env` из шабло
 1. `deploy/llm-gateway/config.example.json` → `/etc/llm-gateway/config.json`
    (реальные порты llama-swap 8080 и omlx 8000 уже прописаны в шаблоне).
 2. `deploy/llm-gateway/env.example` → `/etc/llm-gateway/env`, подставить реальные
-   ключи (`GROQ_API_KEY`, `GEMINI_API_KEY`, `OPENCODE_API_KEY`, `OMLX_API_KEY`).
+   ключи (`GROQ_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `OMLX_API_KEY`).
 3. Установить юнит и запустить:
 
 ```bash

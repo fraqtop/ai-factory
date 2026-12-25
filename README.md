@@ -156,6 +156,53 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 дождётся статуса перед созданием PR. Без workflow пайплайн тоже работает —
 оркестратор трактует отсутствие CI как `none` и идёт дальше.
 
+### 7. Доставка в апстрим (GitHub/GitLab, опционально)
+
+По умолчанию задача живёт только в Gitea (локальный PR). Чтобы готовая работа
+доставлялась во внешний репозиторий, создайте файл маппинга
+`~/.local/share/ai-factory/upstreams.json` — ключи это `owner/repo` репозитория
+в Gitea:
+
+```json
+{
+  "myorg/myrepo": {
+    "provider": "github",
+    "url": "https://github.com/myorg/myrepo.git",
+    "base_branch": "main",
+    "token_env": "GITHUB_TOKEN",
+    "default_export": "pr"
+  }
+}
+```
+
+Поля записи (все кроме `provider`/`url` необязательны):
+
+- `provider` — `github` или `gitlab`;
+- `url` — git clone URL; для http(s) токен автоматически встраивается в URL,
+  чтобы git аутентифицировался по HTTPS;
+- `api_base` — REST API (дефолты `https://api.github.com` / `https://gitlab.com/api/v4`);
+- `project` — только GitLab: путь проекта (дефолт `owner/repo`);
+- `base_branch` — дефолт `main`;
+- `token_env` — имя env-переменной с токеном; саму переменную впишите в
+  `orchestrator.env` и перезапустите `systemctl --user restart ai-orchestrator`;
+- `default_export` — режим доставки по умолчанию: `none` | `push_main` | `pr`.
+
+Режим для конкретной задачи можно переопределить меткой issue (приоритет):
+`ai-local-only` > `ai-upstream-pr` > `ai-push-main` > `default_export` > `none`.
+Метки оркестратор создаёт сам. Режимы:
+
+- `none` — только локально;
+- `push_main` — пуш одного squash-коммита `feat: <title> (#N)` прямо в base-ветку апстрима;
+- `pr` — пулится ветка `export/issue-<N>` (сеется от base-ветки апстрима), создаётся
+  или переиспользуется Pull/Merge Request; ссылка комментится в issue Gitea и
+  приходит в Telegram.
+
+Файл перечитывается перед каждым вебхуком — правки применяются без рестарта
+(рестарт нужен только если меняли сам путь через `UPSTREAM_REPOS_FILE` в
+`orchestrator.env`). Нет файла или записи для репозитория — старое поведение,
+никакой доставки. Ошибка доставки не валит задачу: оркестратор лишь комментит
+предупреждение в issue и пишет warn в лог.
+
 ## Порты
 
 | Порт | Сервис |
