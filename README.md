@@ -179,9 +179,7 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 
 - `provider` — `github` или `gitlab`;
 - `url` — git clone URL; для http(s) токен автоматически встраивается в URL,
-  чтобы git аутентифицировался по HTTPS. Путь репозитория для GitHub API
-  (`owner/repo`) выводится из этого URL — ключ Gitea может отличаться от
-  владельца GitHub (например, `fraq/ai-factory` → `fraqtop/ai-factory`);
+  чтобы git аутентифицировался по HTTPS;
 - `api_base` — REST API (дефолты `https://api.github.com` / `https://gitlab.com/api/v4`);
 - `project` — только GitLab: путь проекта (дефолт `owner/repo`);
 - `base_branch` — дефолт `main`;
