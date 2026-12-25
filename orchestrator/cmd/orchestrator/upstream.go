@@ -301,9 +301,47 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 
 // ---- REST: open or reuse an upstream pull/merge request ----
 
+// githubAPIRepo derives the API repository path (owner/repo) from the upstream
+// clone URL — https://host/<owner>/<repo>(.git), ssh://git@host/<owner>/<repo>.git
+// or scp-style git@host:<owner>/<repo>.git — so the Gitea "owner/repo" key may
+// differ from the GitHub repository (e.g. fraq/ai-factory -> fraqtop/ai-factory).
+// URLs that carry no such path (local file paths, bare roots) fall back to the
+// Gitea owner/repo.
+func githubAPIRepo(s upstreamRepoSettings, owner, repo string) (string, string) {
+	raw := strings.TrimSpace(s.URL)
+	var path string
+	switch {
+	case raw == "":
+		return owner, repo
+	case strings.Contains(raw, "://"):
+		u, err := url.Parse(raw)
+		if err != nil {
+			return owner, repo
+		}
+		// Only network URLs carry an API repository path; file:// and other
+		// schemes fall back to the Gitea owner/repo.
+		if u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ssh" {
+			return owner, repo
+		}
+		path = u.Path
+	case strings.Contains(raw, ":"):
+		// scp-style: git@host:<owner>/<repo>.git
+		_, path, _ = strings.Cut(raw, ":")
+	default:
+		return owner, repo
+	}
+	parts := strings.Split(strings.Trim(strings.TrimSuffix(path, ".git"), "/"), "/")
+	if len(parts) < 2 {
+		return owner, repo
+	}
+	return parts[len(parts)-2], parts[len(parts)-1]
+}
+
 // createOrFindUpstreamPullRequest reuses an existing open PR/MR for the branch
 // pair when there is one, and creates it otherwise. A failed lookup is not
-// fatal: creation follows and the provider rejects true duplicates.
+// fatal: creation follows and the provider rejects true duplicates. The GitHub
+// API path comes from githubAPIRepo (the upstream URL), not the Gitea key;
+// GitLab keeps its explicit project override (gitLabProject).
 func createOrFindUpstreamPullRequest(ctx context.Context, s upstreamRepoSettings, owner, repo, head, base, title, body string) (string, error) {
 	client := &http.Client{Timeout: dependencyCheckTimeout}
 	if s.Provider == "gitlab" {
@@ -314,12 +352,13 @@ func createOrFindUpstreamPullRequest(ctx context.Context, s upstreamRepoSettings
 		}
 		return createGitLabMergeRequest(ctx, client, s, owner, repo, head, base, title, body)
 	}
-	if link, err := findGitHubPullRequest(ctx, client, s, owner, repo, head, base); err != nil {
+	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
+	if link, err := findGitHubPullRequest(ctx, client, s, apiOwner, apiRepo, head, base); err != nil {
 		slog.Warn("upstream pull request lookup failed; trying to create", "error", err)
 	} else if link != "" {
 		return link, nil
 	}
-	return createGitHubPullRequest(ctx, client, s, owner, repo, head, base, title, body)
+	return createGitHubPullRequest(ctx, client, s, apiOwner, apiRepo, head, base, title, body)
 }
 
 // upstreamAPICall performs one REST call against the upstream API and returns
