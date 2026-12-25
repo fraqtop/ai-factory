@@ -43,6 +43,136 @@ func TestSelectCoderAgent(t *testing.T) {
 	}
 }
 
+// TestSelectCoderAgentFrom asserts the starting-level ladders: base keeps the
+// existing ladder, mid stays on coder-mid for the first two attempts then
+// escalates to heavy, heavy never steps up, and an unrecognized level falls
+// back to the base ladder. Covers the 2→3 boundary, negative iterations and
+// large ones.
+func TestSelectCoderAgentFrom(t *testing.T) {
+	for _, tc := range []struct {
+		startLevel string
+		iteration  int
+		want       string
+	}{
+		// base ladder (unchanged from selectCoderAgent).
+		{coderStartBase, 0, defaultCoderAgent},
+		{coderStartBase, 1, defaultCoderAgent},
+		{coderStartBase, 2, defaultCoderAgent},
+		{coderStartBase, 3, coderAgentMid},
+		{coderStartBase, 4, coderAgentHeavy},
+		{coderStartBase, 7, coderAgentHeavy},
+		// mid ladder: two attempts on mid, then heavy forever.
+		{coderStartMid, 0, coderAgentMid},
+		{coderStartMid, 1, coderAgentMid},
+		{coderStartMid, 2, coderAgentMid},
+		{coderStartMid, 3, coderAgentHeavy},
+		{coderStartMid, 4, coderAgentHeavy},
+		{coderStartMid, 7, coderAgentHeavy},
+		// heavy ladder: always heavy.
+		{coderStartHeavy, 0, coderAgentHeavy},
+		{coderStartHeavy, 1, coderAgentHeavy},
+		{coderStartHeavy, 2, coderAgentHeavy},
+		{coderStartHeavy, 3, coderAgentHeavy},
+		{coderStartHeavy, 4, coderAgentHeavy},
+		{coderStartHeavy, 7, coderAgentHeavy},
+		// boundaries and unrecognized input.
+		{coderStartBase, -1, defaultCoderAgent},
+		{coderStartBase, 100, coderAgentHeavy},
+		{coderStartMid, 100, coderAgentHeavy},
+		{"ultra", 1, defaultCoderAgent},
+		{"ultra", 3, coderAgentMid},
+		{"", 3, coderAgentMid},
+	} {
+		if got := selectCoderAgentFrom(tc.iteration, tc.startLevel); got != tc.want {
+			t.Errorf("selectCoderAgentFrom(%d, %q) = %q, want %q", tc.iteration, tc.startLevel, got, tc.want)
+		}
+	}
+}
+
+// TestResolveCoderStartLevel asserts an explicit label beats the architect
+// hint (including downgrading an architect heavy hint when ai-coder-mid is set
+// on the issue) and that unknown or empty values fall back to base.
+func TestResolveCoderStartLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit string
+		hint     string
+		want     string
+	}{
+		{"explicit mid beats hint heavy", coderStartMid, coderStartHeavy, coderStartMid},
+		{"explicit heavy beats hint mid", coderStartHeavy, coderStartMid, coderStartHeavy},
+		{"explicit mid alone", coderStartMid, "", coderStartMid},
+		{"explicit heavy alone", coderStartHeavy, "", coderStartHeavy},
+		{"hint mid alone", "", coderStartMid, coderStartMid},
+		{"hint heavy alone", "", coderStartHeavy, coderStartHeavy},
+		{"both empty", "", "", coderStartBase},
+		{"unknown explicit falls back to hint", "ultra", coderStartMid, coderStartMid},
+		{"both unknown", "ultra", "3", coderStartBase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveCoderStartLevel(tc.explicit, tc.hint); got != tc.want {
+				t.Errorf("resolveCoderStartLevel(%q, %q) = %q, want %q", tc.explicit, tc.hint, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseArchitectCoderLevel asserts the optional architect "Coder level:"
+// line parses case-insensitively through markdown noise, the last recognized
+// line wins on conflicts, and absent/empty/unrecognized values fall back to
+// base.
+func TestParseArchitectCoderLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		plan string
+		want string
+	}{
+		{"empty plan", "", coderStartBase},
+		{"whitespace-only plan", "   \n\t\n", coderStartBase},
+		{"uppercase value", "Some plan\nCoder level: MID\nmore", coderStartMid},
+		{"backtick-formatted", "Coder level: `heavy` ", coderStartHeavy},
+		{"bold markdown", "**Coder level:** mid", coderStartMid},
+		{"leading prose on the line", "Note: Coder level: heavy", coderStartHeavy},
+		{"cyrillic noise after value", "Coder level: mid — узкое изменение", coderStartMid},
+		{"unrecognized value", "Coder level: ultra", coderStartBase},
+		{"numeric value", "Coder level: 3", coderStartBase},
+		{"empty value", "Coder level:", coderStartBase},
+		{"last recognized line wins", "Coder level: mid\nCoder level: heavy", coderStartHeavy},
+		{"unrecognized last line skipped", "Coder level: mid\nCoder level: ultra", coderStartMid},
+		{"base value resets to base", "Coder level: heavy\nCoder level: base", coderStartBase},
+		{"no marker at all", "Design the parser and the CLI.", coderStartBase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseArchitectCoderLevel(tc.plan); got != tc.want {
+				t.Errorf("parseArchitectCoderLevel(%q) = %q, want %q", tc.plan, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestCoderStartFromLabels asserts heavy wins when both labels are present
+// regardless of order (the caller collects booleans, not payload order) and
+// that no labels yield base.
+func TestCoderStartFromLabels(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		mid   bool
+		heavy bool
+		want  string
+	}{
+		{"no labels", false, false, coderStartBase},
+		{"mid only", true, false, coderStartMid},
+		{"heavy only", false, true, coderStartHeavy},
+		{"both — heavy wins", true, true, coderStartHeavy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := coderStartFromLabels(tc.mid, tc.heavy); got != tc.want {
+				t.Errorf("coderStartFromLabels(%v, %v) = %q, want %q", tc.mid, tc.heavy, got, tc.want)
+			}
+		})
+	}
+}
+
 // writeFastGateModule creates a temp workspace holding a single Go module and
 // returns its path.
 func writeFastGateModule(t *testing.T, goFile, content string) string {
