@@ -284,6 +284,12 @@ type config struct {
 	// POST /notify/nodes/on, so the toggle survives restarts.
 	NodeNotifyDefault  bool
 	NodeNotifyFlagFile string
+
+	// StoppedTasksFile is the JSON file where handleQueueStop (aistop) remembers
+	// the tasks it drained from the queue, so handleQueueResume (airesume) can
+	// re-enqueue them even after a daemon restart. An empty path disables
+	// persistence.
+	StoppedTasksFile string
 }
 
 func loadConfig() config {
@@ -340,6 +346,8 @@ func loadConfig() config {
 
 		NodeNotifyDefault:  getEnvBool("NODE_NOTIFY_DEFAULT", true),
 		NodeNotifyFlagFile: getEnv("NODE_NOTIFY_FLAG_FILE", filepath.Join(workspacesDir, ".node-notify-disabled")),
+
+		StoppedTasksFile: getEnv("AI_STOPPED_TASKS_FILE", defaultStoppedTasksFilePath()),
 	}
 }
 
@@ -404,6 +412,8 @@ func main() {
 	mux.HandleFunc("GET /notify/nodes", srv.handleNodeNotifyStatus)
 	mux.HandleFunc("/notify/nodes/on", srv.handleNodeNotifyOn)
 	mux.HandleFunc("/notify/nodes/off", srv.handleNodeNotifyOff)
+	mux.HandleFunc("/queue/stop", srv.handleQueueStop)
+	mux.HandleFunc("/queue/resume", srv.handleQueueResume)
 	mux.HandleFunc("GET /status", srv.handleStatus)
 	mux.Handle("/metrics", promhttp.Handler())
 

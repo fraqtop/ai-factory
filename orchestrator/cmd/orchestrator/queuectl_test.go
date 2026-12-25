@@ -1,0 +1,223 @@
+package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// newQueueCtlTestOrchestrator returns a test orchestrator with a private
+// stopped-tasks file, so handleQueueStop/handleQueueResume persistence is
+// observable without touching the real ~/.local/share/ai-factory.
+func newQueueCtlTestOrchestrator(t *testing.T) *orchestrator {
+	t.Helper()
+	o := newTestOrchestrator(t) // GiteaURL unreachable: label transitions fail best-effort
+	o.cfg.StoppedTasksFile = filepath.Join(t.TempDir(), "stopped-tasks.json")
+	return o
+}
+
+func callQueueStop(o *orchestrator) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	o.handleQueueStop(rec, httptest.NewRequest(http.MethodPost, "/queue/stop", nil))
+	return rec
+}
+
+func callQueueResume(o *orchestrator) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	o.handleQueueResume(rec, httptest.NewRequest(http.MethodPost, "/queue/resume", nil))
+	return rec
+}
+
+// queueTask builds a task with every routing field set, so the stop→resume
+// round trip is checked against the full struct, not just the key.
+func queueTask(key, owner, repo string, index int64) task {
+	return task{
+		key:             key,
+		owner:           owner,
+		repo:            repo,
+		index:           index,
+		title:           "task " + key,
+		body:            "body",
+		skipArchitect:   true,
+		autoMerge:       true,
+		isRevision:      true,
+		prIndex:         42,
+		triggerLabel:    labelAISimpleAuto,
+		isDecomposed:    true,
+		export:          exportTarget{mode: exportPR, settings: upstreamRepoSettings{Provider: "github", URL: "https://example.com/upstream.git", DefaultExport: exportPR}},
+		coderStartLevel: "coderStartMid",
+	}
+}
+
+func TestQueueStopDrainsAndPersists(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	tasks := []task{queueTask("fraq/demo#8", "fraq", "demo", 8), queueTask("fraq/demo#9", "fraq", "demo", 9)}
+	for _, tk := range tasks {
+		if !o.store.try(tk.key) {
+			t.Fatalf("dedup try failed for %s", tk.key)
+		}
+		o.taskQueue <- tk
+	}
+
+	rec := callQueueStop(o)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue stop: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "queue stopped: 2") {
+		t.Errorf("queue stop body: got %q, want it to report 2 stopped tasks", rec.Body.String())
+	}
+	if len(o.taskQueue) != 0 {
+		t.Errorf("queue not drained: %d remaining", len(o.taskQueue))
+	}
+	for _, tk := range tasks {
+		if o.store.contains(tk.key) {
+			t.Errorf("dedup key %s still held after stop", tk.key)
+		}
+	}
+	got, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	if err != nil {
+		t.Fatalf("load stopped tasks: %v", err)
+	}
+	if len(got) != 2 || got[0].key != "fraq/demo#8" || got[1].key != "fraq/demo#9" {
+		t.Errorf("stopped file: got %+v, want keys demo#8, demo#9", got)
+	}
+}
+
+func TestQueueStopMergesPreviousBatch(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	prev := queueTask("fraq/demo#7", "fraq", "demo", 7)
+	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, []task{prev}); err != nil {
+		t.Fatalf("seed stopped file: %v", err)
+	}
+	cur := queueTask("fraq/demo#8", "fraq", "demo", 8)
+	o.store.try(cur.key)
+	o.taskQueue <- cur
+
+	rec := callQueueStop(o)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "queue stopped: 1") {
+		t.Fatalf("queue stop: got %d %q, want 200 with 1 stopped", rec.Code, rec.Body.String())
+	}
+	got, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	if err != nil {
+		t.Fatalf("load stopped tasks: %v", err)
+	}
+	if len(got) != 2 || got[0].key != "fraq/demo#7" || got[1].key != "fraq/demo#8" {
+		t.Errorf("merged batch: got keys %v, want [demo#7 demo#8]", []string{got[0].key, got[1].key})
+	}
+}
+
+func TestQueueStopEmptyQueueKeepsNoFile(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	rec := callQueueStop(o)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "queue stopped: 0") {
+		t.Fatalf("queue stop on empty queue: got %d %q", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(o.cfg.StoppedTasksFile); !os.IsNotExist(err) {
+		t.Errorf("stopped file created for empty stop: %v", err)
+	}
+}
+
+func TestQueueResumeReEnqueuesFullTask(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	want := []task{queueTask("fraq/demo#8", "fraq", "demo", 8), queueTask("fraq/demo#9", "fraq", "demo", 9)}
+	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, want); err != nil {
+		t.Fatalf("seed stopped file: %v", err)
+	}
+	// Pause markers left by the aistop echoes must not drop the resumed tasks.
+	for _, tk := range want {
+		o.markPaused(tk.key)
+	}
+
+	rec := callQueueResume(o)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue resume: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "queue resumed: 2 task(s) re-queued, 0 skipped") {
+		t.Errorf("queue resume body: got %q", rec.Body.String())
+	}
+	var got []task
+	for len(got) < 2 {
+		select {
+		case tk := <-o.taskQueue:
+			got = append(got, tk)
+		default:
+			t.Fatalf("queue holds %d resumed tasks, want 2", len(got))
+		}
+	}
+	for i := range got {
+		if !reflect.DeepEqual(got[i], want[i]) {
+			t.Errorf("resumed task %d mismatch:\n got %+v\nwant %+v", i, got[i], want[i])
+		}
+	}
+	for _, tk := range want {
+		if o.takePaused(tk.key) {
+			t.Errorf("pause marker for %s survived resume", tk.key)
+		}
+		if !o.store.contains(tk.key) {
+			t.Errorf("dedup key %s not held after resume enqueue", tk.key)
+		}
+	}
+	if _, err := os.Stat(o.cfg.StoppedTasksFile); !os.IsNotExist(err) {
+		t.Errorf("stopped file not removed after resume: %v", err)
+	}
+}
+
+func TestQueueResumeSkipsTrackedKeys(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	tk := queueTask("fraq/demo#8", "fraq", "demo", 8)
+	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, []task{tk}); err != nil {
+		t.Fatalf("seed stopped file: %v", err)
+	}
+	// A human re-triggered the issue: its key is already tracked.
+	if !o.store.try(tk.key) {
+		t.Fatal("dedup try failed")
+	}
+
+	rec := callQueueResume(o)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue resume: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "queue resumed: 0 task(s) re-queued, 1 skipped") {
+		t.Errorf("queue resume body: got %q, want 0 re-queued / 1 skipped", rec.Body.String())
+	}
+	if len(o.taskQueue) != 0 {
+		t.Errorf("tracked task was re-enqueued anyway: %d in queue", len(o.taskQueue))
+	}
+	if !o.store.contains(tk.key) {
+		t.Error("resume released the dedup key of a tracked task")
+	}
+	if _, err := os.Stat(o.cfg.StoppedTasksFile); !os.IsNotExist(err) {
+		t.Errorf("stopped file not removed after resume: %v", err)
+	}
+}
+
+func TestQueueResumeNothingToResume(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	rec := callQueueResume(o)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "nothing to resume") {
+		t.Fatalf("queue resume without file: got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestQueueStopResumeRejectWhileDraining(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	o.draining.Store(true)
+	if rec := callQueueStop(o); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("queue stop while draining: got %d, want 503", rec.Code)
+	}
+	if rec := callQueueResume(o); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("queue resume while draining: got %d, want 503", rec.Code)
+	}
+}
+
+func TestStoppedTaskRoundTrip(t *testing.T) {
+	in := queueTask("fraq/demo#8", "fraq", "demo", 8)
+	out := toStoppedTask(in).task()
+	if !reflect.DeepEqual(in, out) {
+		t.Errorf("stopped-task round trip mismatch:\n got %+v\nwant %+v", out, in)
+	}
+}

@@ -64,52 +64,6 @@ func selectCoderAgentFrom(iteration int, startLevel string) string {
 	}
 }
 
-// resolveCoderStartLevel picks the starting coder level: an explicit issue/PR
-// label (mid or heavy) wins over the architect hint, so an explicit ai-coder-mid
-// label downgrades an architect "heavy" hint; unknown or empty values fall
-// back to coderStartBase.
-func resolveCoderStartLevel(explicit, hint string) string {
-	if explicit == coderStartMid || explicit == coderStartHeavy {
-		return explicit
-	}
-	if hint == coderStartMid || hint == coderStartHeavy {
-		return hint
-	}
-	return coderStartBase
-}
-
-// parseArchitectCoderLevel scans the architect plan for an optional
-// "Coder level: base|mid|heavy" line, case-insensitively: the first word after
-// the marker is compared once markdown punctuation (backticks, asterisks,
-// colons) and trailing prose are trimmed. The last line with a recognized
-// value wins — the architect's final answer overrides earlier drafts; lines
-// with unrecognized values are skipped. Absent, empty or unrecognized values
-// return coderStartBase.
-func parseArchitectCoderLevel(plan string) string {
-	level := coderStartBase
-	for _, line := range strings.Split(plan, "\n") {
-		i := strings.Index(strings.ToLower(line), "coder level:")
-		if i < 0 {
-			continue
-		}
-		rest := strings.TrimLeft(strings.TrimSpace(line[i+len("coder level:"):]), "`*:")
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
-			continue
-		}
-		v := strings.ToLower(strings.Trim(fields[0], "`*:"))
-		switch v {
-		case "base":
-			level = coderStartBase
-		case coderStartMid:
-			level = coderStartMid
-		case coderStartHeavy:
-			level = coderStartHeavy
-		}
-	}
-	return level
-}
-
 // coderStartFromLabels resolves the explicit starting level from the
 // ai-coder-mid / ai-coder-heavy labels: heavy wins when both are present;
 // neither yields coderStartBase.

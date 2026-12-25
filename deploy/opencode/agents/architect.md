@@ -79,6 +79,5 @@ Write the entire report in English. All agents communicate with each other only 
   - **Malformed and unexpected formats**: invalid JSON, wrong field types (string/bool where number is expected), and unknown target/role reference names.
   - **Upstream and transport failures**: non-2xx statuses (`400`, `401`/`403`, `404`/`410`, `413`, `429`, `5xx`), response-header timeouts, and client context cancellation (`context.Canceled` / `context.DeadlineExceeded`) without unintended cooldown or state mutation.
   - **Concurrency and ordering**: parallel requests against the same target key, idempotent cleanup on exit/panic paths, and deterministic ordering on ties.
-- Optional final line: `Coder level: base | mid | heavy` — the starting coder level for the implementation. Use `base` (default) for narrow changes, `mid` for multi-file logic or concurrency changes, and `heavy` for cross-package refactors or tricky state machines. An issue label (`ai-coder-mid` / `ai-coder-heavy`) overrides this hint.
 
 Do not write the feature code. Small illustrative snippets or patches in the report are fine when they pin down an interface. Keep the report compact; no raw file dumps.

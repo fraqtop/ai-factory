@@ -286,11 +286,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 		}
 
-		// Starting level: an explicit ai-coder-mid/ai-coder-heavy label on the
-		// task wins over the architect's "Coder level:" hint; the labels are not
-		// stripped at pipeline start, so blocked/resumed and revised issues keep
-		// their level.
-		startLevel := resolveCoderStartLevel(t.coderStartLevel, parseArchitectCoderLevel(designPlan))
+		// Starting level comes only from the explicit ai-coder-mid /
+		// ai-coder-heavy labels on the task; the labels are not stripped at
+		// pipeline start, so blocked/resumed and revised issues keep their
+		// level.
+		startLevel := t.coderStartLevel
 		coderAgent := selectCoderAgentFrom(iteration, startLevel)
 		coderBrief := buildCoderBrief(index, title, body, designPlan, composeCoderFeedback(humanFeedback, feedback), conventions, coderAgent)
 

@@ -26,6 +26,9 @@
 #                 OK/SKIP/DEAD+FAIL counts and avg ms (default "1 hour ago")
 #   ai-notify-on / ai-notify-off / ai-notify-status — toggle and inspect the
 #                 Mac/RTX node-switch Telegram notifications via the orchestrator
+#   aistop      — stop the queue: drain every queued task, put ai-paused on it,
+#                 take ai-in-progress off; tasks are remembered for airesume
+#   airesume    — re-enqueue the stopped tasks (ai-paused off, trigger label back)
 #   aistatus    — print the factory status: running task(s) with stage/node,
 #                 queue depth, draining state and in-flight llm-gateway models
 
@@ -65,6 +68,10 @@ LLM-гейтвей
   ai-notify-on         включить Telegram-уведомления о перемещении задачи между нодами
   ai-notify-off        выключить их (состояние переживает рестарт демона)
   ai-notify-status     текущее состояние: on / off
+
+Очередь
+  aistop               остановить очередь: забрать все задачи из очереди, навесить ai-paused, снять ai-in-progress
+  airesume             вернуть остановленные задачи в очередь (снять ai-paused, вернуть trigger-метку)
 EOF
 }
 
@@ -274,6 +281,22 @@ ai-notify-off() {
 ai-notify-status() {
 	curl -fsS http://127.0.0.1:8090/notify/nodes
 	echo
+}
+
+aistop() {
+	if ! out=$(curl -fsS -X POST http://127.0.0.1:8090/queue/stop 2>&1); then
+		echo "aistop: orchestrator not reachable at 127.0.0.1:8090" >&2
+		return 1
+	fi
+	echo "$out"
+}
+
+airesume() {
+	if ! out=$(curl -fsS -X POST http://127.0.0.1:8090/queue/resume 2>&1); then
+		echo "airesume: orchestrator not reachable at 127.0.0.1:8090" >&2
+		return 1
+	fi
+	echo "$out"
 }
 
 aistatus() {
