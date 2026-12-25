@@ -800,6 +800,110 @@ func TestPRLabelUpdatedDecomposedCheckFailOpen(t *testing.T) {
 	}
 }
 
+// TestIssueLabelUpdatedCoderLevel asserts the ai-coder-mid / ai-coder-heavy
+// labels on a trigger issue set the explicit starting coder level, and heavy
+// wins when both are present regardless of payload order.
+func TestIssueLabelUpdatedCoderLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels string
+		want   string
+	}{
+		{
+			"mid only",
+			`[{"id":1,"name":"ai-ready"},{"id":13,"name":"ai-coder-mid"}]`,
+			coderStartMid,
+		},
+		{
+			"heavy only",
+			`[{"id":1,"name":"ai-ready"},{"id":14,"name":"ai-coder-heavy"}]`,
+			coderStartHeavy,
+		},
+		{
+			"both, mid first — heavy wins",
+			`[{"id":1,"name":"ai-ready"},{"id":13,"name":"ai-coder-mid"},{"id":14,"name":"ai-coder-heavy"}]`,
+			coderStartHeavy,
+		},
+		{
+			"both, heavy first — heavy wins",
+			`[{"id":1,"name":"ai-ready"},{"id":14,"name":"ai-coder-heavy"},{"id":13,"name":"ai-coder-mid"}]`,
+			coderStartHeavy,
+		},
+		{
+			"no coder label — base",
+			`[{"id":1,"name":"ai-ready"}]`,
+			coderStartBase,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := newTestOrchestrator(t)
+			body := issueLabelsPayload("fraq", "demo", 7, tc.labels)
+			rec := postWebhook(o, "issues", signPayload([]byte(body)), body)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("trigger issue: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+			}
+			task := drainTask(t, o)
+			if task.coderStartLevel != tc.want {
+				t.Errorf("coderStartLevel = %q, want %q", task.coderStartLevel, tc.want)
+			}
+		})
+	}
+}
+
+// TestPRLabelUpdatedInheritsCoderLevel asserts ai-revise on an open PR inherits
+// the ai-coder-mid / ai-coder-heavy labels from the source issue, so a revision
+// keeps the explicitly requested starting level.
+func TestPRLabelUpdatedInheritsCoderLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		label string
+		want  string
+	}{
+		{"mid inherited", "ai-coder-mid", coderStartMid},
+		{"heavy inherited", "ai-coder-heavy", coderStartHeavy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := newFakeGitea()
+			fg.labelsJSON = allLabelsJSON
+			fg.issueJSON[7] = `{"number":7,"labels":[{"id":12,"name":"` + tc.label + `"}]}`
+			srv := httptest.NewServer(fg.handler())
+			t.Cleanup(srv.Close)
+
+			o := newTestOrchestratorWithGitea(t, srv.URL)
+			body := `{
+	"action": "label_updated",
+	"pull_request": {"number": 42, "state": "open", "labels": [{"id": 11, "name": "ai-revise"}], "head": {"ref": "ai/issue-7"}},
+	"repository": {"name": "r", "owner": {"login": "f"}}
+}`
+			rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+			}
+			task := drainTask(t, o)
+			if task.coderStartLevel != tc.want {
+				t.Errorf("coderStartLevel = %q, want %q (inherited %s from source issue)",
+					task.coderStartLevel, tc.want, tc.label)
+			}
+		})
+	}
+}
+
+// TestPRLabelUpdatedCoderLevelFailOpen asserts a failing source-issue fetch
+// (unreachable Gitea) leaves the coder level at base and still queues the
+// revision with 202: the webhook must not hard-fail on transient Gitea errors.
+func TestPRLabelUpdatedCoderLevelFailOpen(t *testing.T) {
+	o := newTestOrchestrator(t) // Gitea at 127.0.0.1:1 is unreachable on purpose
+	body := prLabelUpdatedPayload(42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}]`)
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if task.coderStartLevel != coderStartBase {
+		t.Errorf("coderStartLevel = %q, want %q (fail-open on fetch error)", task.coderStartLevel, coderStartBase)
+	}
+}
+
 // TestPRLabelUpdatedIgnored asserts label_updated events without ai-revise (or
 // with it guarded off) are acked 200 and never queue: no revise label, PR still
 // in progress, closed PR, non-ai branch.

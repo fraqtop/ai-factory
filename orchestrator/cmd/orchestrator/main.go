@@ -192,6 +192,14 @@ const (
 	labelAIUpstreamPR = "ai-upstream-pr"
 	colorAIUpstreamPR = "#1f883d"
 	descAIUpstreamPR  = "Override: deliver the finished work to the upstream as an export branch with a pull/merge request."
+
+	labelAICoderMid = "ai-coder-mid"
+	colorAICoderMid = "#a2eeef"
+	descAICoderMid  = "Start the coder at the mid level (escalates to heavy after two attempts)."
+
+	labelAICoderHeavy = "ai-coder-heavy"
+	colorAICoderHeavy = "#7057ff"
+	descAICoderHeavy  = "Start the coder at the heavy level and stay there for all iterations."
 )
 
 // labelSpec describes one pipeline label: its name, colour and description.
@@ -219,6 +227,8 @@ var pipelineLabels = []labelSpec{
 	{labelAILocalOnly, colorAILocalOnly, descAILocalOnly},
 	{labelAIPushMain, colorAIPushMain, descAIPushMain},
 	{labelAIUpstreamPR, colorAIUpstreamPR, descAIUpstreamPR},
+	{labelAICoderMid, colorAICoderMid, descAICoderMid},
+	{labelAICoderHeavy, colorAICoderHeavy, descAICoderHeavy},
 }
 
 // config holds the daemon configuration, read from the environment.

@@ -191,6 +191,11 @@ type task struct {
 	// upstream settings, resolved from the export override labels and the
 	// hot-reloaded upstreams file when the webhook was received.
 	export exportTarget
+	// coderStartLevel is the explicit starting coder level from the
+	// ai-coder-mid / ai-coder-heavy labels (coderStartMid / coderStartHeavy);
+	// coderStartBase when neither label is present. The architect plan hint is
+	// layered on top later in processIssue.
+	coderStartLevel string
 }
 
 // taskTriggerLabel maps the trigger labels present on an issue to the exact
@@ -315,6 +320,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	hasReady, hasInProgress, hasSimple, hasPaused, hasBlocked := false, false, false, false, false
 	hasAuto, hasSimpleAuto, hasRevise, hasDecomposed := false, false, false, false
 	hasLocalOnly, hasPushMain, hasUpstreamPR := false, false, false
+	hasCoderMid, hasCoderHeavy := false, false
 	for _, l := range payload.Issue.Labels {
 		switch l.Name {
 		case labelAIReady:
@@ -341,6 +347,10 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			hasPushMain = true
 		case labelAIUpstreamPR:
 			hasUpstreamPR = true
+		case labelAICoderMid:
+			hasCoderMid = true
+		case labelAICoderHeavy:
+			hasCoderHeavy = true
 		}
 	}
 	hasTrigger := hasReady || hasSimple || hasAuto || hasSimpleAuto || hasRevise
@@ -422,18 +432,19 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	slog.Info("queuing issue", "owner", owner, "repo", repo, "number", index, "title", payload.Issue.Title)
 	busy := o.activeWorkers.Load() >= int64(o.cfg.MaxConcurrentTasks) || len(o.taskQueue) > 0
 	t := task{
-		key:           key,
-		owner:         owner,
-		repo:          repo,
-		index:         index,
-		title:         payload.Issue.Title,
-		body:          payload.Issue.Body,
-		skipArchitect: hasSimple || hasSimpleAuto || hasRevise,
-		autoMerge:     hasAuto || hasSimpleAuto,
-		isRevision:    hasRevise,
-		triggerLabel:  taskTriggerLabel(hasRevise, hasSimpleAuto, hasSimple, hasAuto),
-		isDecomposed:  hasDecomposed,
-		export:        resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
+		key:             key,
+		owner:           owner,
+		repo:            repo,
+		index:           index,
+		title:           payload.Issue.Title,
+		body:            payload.Issue.Body,
+		skipArchitect:   hasSimple || hasSimpleAuto || hasRevise,
+		autoMerge:       hasAuto || hasSimpleAuto,
+		isRevision:      hasRevise,
+		triggerLabel:    taskTriggerLabel(hasRevise, hasSimpleAuto, hasSimple, hasAuto),
+		isDecomposed:    hasDecomposed,
+		export:          resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
+		coderStartLevel: coderStartFromLabels(hasCoderMid, hasCoderHeavy),
 	}
 	select {
 	case o.taskQueue <- t:
@@ -824,6 +835,7 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 	hasRevise, hasInProgress := false, false
 	hasAuto, hasSimpleAuto := false, false
 	hasLocalOnly, hasPushMain, hasUpstreamPR := false, false, false
+	hasCoderMid, hasCoderHeavy := false, false
 	for _, l := range payload.PullRequest.Labels {
 		switch l.Name {
 		case labelAIRevise:
@@ -840,6 +852,10 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 			hasPushMain = true
 		case labelAIUpstreamPR:
 			hasUpstreamPR = true
+		case labelAICoderMid:
+			hasCoderMid = true
+		case labelAICoderHeavy:
+			hasCoderHeavy = true
 		}
 	}
 	if !hasRevise || hasInProgress {
@@ -876,12 +892,14 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 	// Best-effort: detect ai-decomposed on the source issue (e.g. a subtask PR
 	// sent back via ai-revise) so a coder timeout during this revision does not
 	// re-trigger auto-decomposition. Also inherit the export labels
-	// (ai-local-only, ai-push-main, ai-upstream-pr) from the source issue: they
-	// live on the issue, not the PR, so a revision must not silently fall back
-	// to the repository default delivery. Fail-open on any error — the webhook
-	// must not hard-fail on transient Gitea errors; worst case the revision
-	// decomposes once more, and every new subtask carries ai-decomposed, so the
-	// chain stays bounded. Skipped entirely once the request context is gone.
+	// (ai-local-only, ai-push-main, ai-upstream-pr) and the coder-level labels
+	// (ai-coder-mid, ai-coder-heavy) from the source issue: they live on the
+	// issue, not the PR, so a revision must not silently fall back to the
+	// repository default delivery or the base coder. Fail-open on any error — the
+	// webhook must not hard-fail on transient Gitea errors; worst case the
+	// revision decomposes once more, and every new subtask carries ai-decomposed,
+	// so the chain stays bounded. Skipped entirely once the request context is
+	// gone.
 	isDecomposed := false
 	if ctx.Err() == nil {
 		client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
@@ -903,6 +921,10 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 						hasPushMain = true
 					case labelAIUpstreamPR:
 						hasUpstreamPR = true
+					case labelAICoderMid:
+						hasCoderMid = true
+					case labelAICoderHeavy:
+						hasCoderHeavy = true
 					}
 				}
 			}
@@ -920,17 +942,18 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 		triggerLabel = labelAIAuto
 	}
 	t := task{
-		key:           key,
-		owner:         owner,
-		repo:          repo,
-		index:         issueIndex,
-		skipArchitect: true,
-		isRevision:    true,
-		autoMerge:     hasAuto || hasSimpleAuto,
-		prIndex:       int64(payload.PullRequest.Number),
-		triggerLabel:  triggerLabel,
-		isDecomposed:  isDecomposed,
-		export:        resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
+		key:             key,
+		owner:           owner,
+		repo:            repo,
+		index:           issueIndex,
+		skipArchitect:   true,
+		isRevision:      true,
+		autoMerge:       hasAuto || hasSimpleAuto,
+		prIndex:         int64(payload.PullRequest.Number),
+		triggerLabel:    triggerLabel,
+		isDecomposed:    isDecomposed,
+		export:          resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
+		coderStartLevel: coderStartFromLabels(hasCoderMid, hasCoderHeavy),
 	}
 	select {
 	case o.taskQueue <- t:
