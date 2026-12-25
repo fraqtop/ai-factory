@@ -1097,26 +1097,47 @@ func shouldAutoDecompose(err error, t task) bool {
 	return errors.Is(err, errAgentTimeout) && !t.isDecomposed
 }
 
+// maxDecomposeAttempts bounds how many times the architect is asked for a
+// parseable decomposition: one normal attempt plus one corrective retry. Agent
+// execution errors (timeouts, launch failures) are not retried because the
+// fallback logic has already run and the stage budget may be exhausted.
+const maxDecomposeAttempts = 2
+
 // decomposeTimedOutIssue runs the architect on a timed-out issue and creates the
 // resulting subtasks in Gitea; it returns the created issue numbers. The agent
-// stage reuses the workspace of the failed task. Any error (architect timeout,
-// invalid JSON, Gitea failure) is returned so the caller can fall back to
-// markFailed with an explanatory reason.
+// stage reuses the workspace of the failed task. A parse failure gets one
+// corrective retry with the same full brief plus an explicit JSON-only
+// instruction; any remaining error (architect timeout, invalid JSON, Gitea
+// failure) is returned so the caller can fall back to markFailed with an
+// explanatory reason.
 func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codegitea.Client, ws string, t task, title, body, scoutContext, designPlan, coderPartial, conventions string, onNodeSwitch func(primary, fallbackAgent string)) ([]int64, error) {
-	brief := buildDecomposeBrief(t.index, title, body, t.repo, scoutContext, designPlan, coderPartial, conventions)
-	finishStage := beginStage("decompose")
-	out, err := runWithHeartbeat(ctx, client, t.owner, t.repo, t.index, 1, "архитектор (декомпозиция)", func() (string, error) {
-		return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief, onNodeSwitch)
-	})
-	finishStage()
-	if err != nil {
-		return nil, fmt.Errorf("architect decomposition stage: %w", err)
+	baseBrief := buildDecomposeBrief(t.index, title, body, t.repo, scoutContext, designPlan, coderPartial, conventions)
+	brief := baseBrief
+	var lastParseErr error
+	for attempt := 1; attempt <= maxDecomposeAttempts; attempt++ {
+		if attempt > 1 {
+			brief = buildDecomposeRetryBrief(baseBrief, lastParseErr)
+		}
+		finishStage := beginStage("decompose")
+		out, err := runWithHeartbeat(ctx, client, t.owner, t.repo, t.index, 1, "архитектор (декомпозиция)", func() (string, error) {
+			return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief, onNodeSwitch)
+		})
+		finishStage()
+		if err != nil {
+			return nil, fmt.Errorf("architect decomposition stage: %w", err)
+		}
+		subs, err := parseDecomposedSubtasks(out)
+		if err == nil {
+			return o.createDecomposedSubtasks(ctx, client, t.owner, t.repo, t.index, subs, t.triggerLabel)
+		}
+		lastParseErr = err
+		if attempt < maxDecomposeAttempts {
+			slog.Warn("decomposition output invalid, retrying",
+				"issue", t.index, "attempt", attempt, "max_attempts", maxDecomposeAttempts,
+				"error", err, "output_chars", len(out))
+		}
 	}
-	subs, err := parseDecomposedSubtasks(out)
-	if err != nil {
-		return nil, err
-	}
-	return o.createDecomposedSubtasks(ctx, client, t.owner, t.repo, t.index, subs, t.triggerLabel)
+	return nil, fmt.Errorf("decomposition failed after %d attempts: %w", maxDecomposeAttempts, lastParseErr)
 }
 
 // removeInProgressLabel best-effort removes ai-in-progress from the issue once

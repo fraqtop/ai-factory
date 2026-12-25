@@ -654,16 +654,19 @@ type decomposedSubtask struct {
 // buildDecomposeBrief assembles the architect prompt for auto-decomposition of
 // a timed-out issue, with the same prefix-cache layout as the other briefs:
 // static instructions first, repository context second, and the task data plus
-// any available handoff context at the very end. The architect must return a
-// strict JSON array of 2-5 atomic subtasks; parseDecomposedSubtasks tolerates
-// markdown fences around it.
+// any available handoff context at the very end. Decomposition is a
+// no-tools task: the timed-out coder may have left the workspace partially
+// edited or non-compiling, so the architect must reason from the supplied
+// handoff context instead of exploring the broken tree. The architect must
+// return a strict JSON array of 2-5 atomic subtasks; parseDecomposedSubtasks
+// tolerates markdown fences and prose around it.
 func buildDecomposeBrief(index int64, title, body, repo, scoutContext, designPlan, coderPartial, conventions string) string {
-	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every claim against actual code.
+	b := `You are the software architect performing automatic task decomposition. This is a decomposition-only request: do NOT call any tools, do NOT run shell commands, and do NOT inspect, build, or test the workspace. The timed-out coder may have left the workspace partially edited or non-compiling; ignore its state and base the decomposition solely on the task and handoff context below.
 Write your response in English — all agents communicate with each other only in English.
 The implementation coder hit its stage timeout trying to complete this task in one pass. Decompose it into 2-5 small, atomic subtasks that are independent or strictly sequential; each must touch one module/service or a narrow layer and fit comfortably into a single 10-15 minute coder run.
 For every subtask write a self-contained technical body: which files/functions to change, which tests to add, and the exact verification commands.
 depends_on is an array of 0-based indexes of earlier subtasks that must finish first (strictly dep < current index; no cycles).
-Return ONLY a strictly valid JSON array of objects [{"title": "...", "body": "...", "depends_on": [...]}] — no markdown fences, no prose outside the JSON.`
+Your entire response must be ONLY a strictly valid JSON array of 2-5 objects [{"title": "...", "body": "...", "depends_on": [...]}], starting with [ and ending with ]. Do not call tools; no markdown fences, no prose, and no commentary outside the JSON.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask that timed out:\nIssue #%d: %s\n\n%s", index, title, capRunes(body, maxFeedbackRunes, feedbackTruncatedNote))
 	if strings.TrimSpace(scoutContext) != "" {
@@ -679,36 +682,113 @@ Return ONLY a strictly valid JSON array of objects [{"title": "...", "body": "..
 }
 
 // parseDecomposedSubtasks extracts the architect's subtask JSON array from raw
-// model output. It takes the text between the first "[" and the last "]" (so a
-// ```json fence or stray prose around the array is tolerated), decodes it and
-// validates: 2-5 items (the same range buildDecomposeBrief promises), non-empty
-// trimmed Title and Body, and every depends_on index satisfies 0 <= dep < i
-// (forward/self references would create cycles).
+// model output. It scans every balanced [...] candidate in order and returns
+// the first one that decodes to a valid subtask array, so markdown fences,
+// stray prose, bracketed citations, textual pseudo-tool calls such as
+// "[assistant tool call: shell]", and a wrapping object like {"subtasks":[...]}
+// do not hide the real array. It validates: 2-5 items (the same range
+// buildDecomposeBrief promises), non-empty trimmed Title and Body, and every
+// depends_on index satisfies 0 <= dep < i (forward/self references would
+// create cycles).
 func parseDecomposedSubtasks(raw string) ([]decomposedSubtask, error) {
-	s := strings.TrimSpace(raw)
-	i := strings.Index(s, "[")
-	j := strings.LastIndex(s, "]")
-	if i < 0 || j <= i {
+	candidates := balancedJSONArrays(raw)
+	if len(candidates) == 0 {
 		return nil, fmt.Errorf("no JSON array found in decomposition output")
 	}
-	var subs []decomposedSubtask
-	if err := json.UnmarshalRead(strings.NewReader(s[i:j+1]), &subs); err != nil {
-		return nil, fmt.Errorf("decode subtasks: %w", err)
-	}
-	if len(subs) < 2 || len(subs) > 5 {
-		return nil, fmt.Errorf("decomposition produced %d subtasks, want 2-5", len(subs))
-	}
-	for idx, st := range subs {
-		if strings.TrimSpace(st.Title) == "" || strings.TrimSpace(st.Body) == "" {
-			return nil, fmt.Errorf("subtask %d has an empty title or body", idx)
+	var firstDecodeErr, firstValidationErr error
+	for _, cand := range candidates {
+		var subs []decomposedSubtask
+		if err := json.UnmarshalRead(strings.NewReader(cand), &subs); err != nil {
+			if firstDecodeErr == nil {
+				firstDecodeErr = err
+			}
+			continue
 		}
-		for _, dep := range st.DependsOn {
-			if dep < 0 || dep >= idx {
-				return nil, fmt.Errorf("subtask %d depends on invalid index %d (must satisfy 0 <= dep < %d)", idx, dep, idx)
+		if err := validateDecomposedSubtasks(subs); err != nil {
+			if firstValidationErr == nil {
+				firstValidationErr = err
+			}
+			continue
+		}
+		return subs, nil
+	}
+	if firstValidationErr != nil {
+		return nil, firstValidationErr
+	}
+	if firstDecodeErr != nil {
+		return nil, fmt.Errorf("decode subtasks: %w", firstDecodeErr)
+	}
+	return nil, fmt.Errorf("no valid JSON subtask array found in decomposition output")
+}
+
+// balancedJSONArrays returns every balanced [...] substring in s in order of
+// its opening bracket, ignoring brackets inside JSON strings. Trying each
+// candidate lets the parser skip pseudo-tool text and prose brackets while
+// still finding an array nested inside an object (for example {"subtasks":[...]}).
+func balancedJSONArrays(s string) []string {
+	var candidates []string
+	for start := 0; start < len(s); start++ {
+		if s[start] != '[' {
+			continue
+		}
+		depth := 0
+		inString := false
+		escaped := false
+	scan:
+		for i := start; i < len(s); i++ {
+			c := s[i]
+			if inString {
+				switch {
+				case escaped:
+					escaped = false
+				case c == '\\':
+					escaped = true
+				case c == '"':
+					inString = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inString = true
+			case '[':
+				depth++
+			case ']':
+				depth--
+				if depth == 0 {
+					candidates = append(candidates, s[start:i+1])
+					break scan
+				}
 			}
 		}
 	}
-	return subs, nil
+	return candidates
+}
+
+// validateDecomposedSubtasks enforces the decomposition contract: 2-5 items
+// with non-empty title/body and only backward dependencies.
+func validateDecomposedSubtasks(subs []decomposedSubtask) error {
+	if len(subs) < 2 || len(subs) > 5 {
+		return fmt.Errorf("decomposition produced %d subtasks, want 2-5", len(subs))
+	}
+	for idx, st := range subs {
+		if strings.TrimSpace(st.Title) == "" || strings.TrimSpace(st.Body) == "" {
+			return fmt.Errorf("subtask %d has an empty title or body", idx)
+		}
+		for _, dep := range st.DependsOn {
+			if dep < 0 || dep >= idx {
+				return fmt.Errorf("subtask %d depends on invalid index %d (must satisfy 0 <= dep < %d)", idx, dep, idx)
+			}
+		}
+	}
+	return nil
+}
+
+// buildDecomposeRetryBrief appends a corrective instruction after an architect
+// response that could not be parsed as the required JSON array. It keeps the
+// full original brief intact and reinforces the no-tools/JSON-only contract.
+func buildDecomposeRetryBrief(baseBrief string, parseErr error) string {
+	return baseBrief + fmt.Sprintf("\n\nIMPORTANT: your previous response was rejected because it was not a valid 2-5 item JSON array of subtasks (%v). Do NOT call any tools and do NOT inspect the workspace. Return ONLY a strictly valid JSON array of objects [{\"title\": \"...\", \"body\": \"...\", \"depends_on\": [...]}] — start with [ and end with ], with no markdown fences or prose.", parseErr)
 }
 
 // buildCoderBrief assembles the coder prompt. The prefix up to the "Current
@@ -725,9 +805,9 @@ func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions
 		plan = "No architect plan is required — implement the task directly from the issue description."
 	}
 	plan = capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
-	b := `You are the implementation coder. If the task is already implemented and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the workspace, then run go test -timeout 30s ./... and go vet ./... and fix any failures. Write your report in English — all agents communicate with each other only in English.
+	b := `You are the implementation coder. If the task is already implemented and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the workspace. Before finishing, after your last edit, run in every touched Go module: go build ./..., go test -timeout 30s ./..., and go vet ./...; fix every failure and never finish with a non-compiling tree or failing tests. Write your report in English — all agents communicate with each other only in English.
 Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); then read matched files to verify before editing. At most 20 tool calls; never repeat an identical tool call; never empirically probe external tools — state assumptions in your report.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); then read matched files to verify before editing. At most 20 tool calls; never repeat an identical tool call; never empirically probe external tools; never launch background/daemon processes or port-scanning experiments — state assumptions in your report instead.
 
 ⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`
 	if conventions != "" {

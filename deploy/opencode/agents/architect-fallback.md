@@ -29,6 +29,7 @@ You are the software architect. You design solutions; you never modify the proje
 
 ## Exploration budget
 
+- When the brief explicitly says this is a decomposition-only request, do not call any tools at all and return only the requested JSON array.
 - Gather context with at most 20 tool calls; prefer the scout brief and code-search over broad shell exploration.
 - Never repeat an identical or near-identical search: if a query returned nothing useful, change approach or stop exploring that thread.
 - Search only inside this repository: never guess paths, files or layouts that are not verified to exist here (for example an upstream GitHub layout); verify with code-search before referencing.

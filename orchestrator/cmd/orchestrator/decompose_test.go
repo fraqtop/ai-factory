@@ -110,6 +110,42 @@ func TestParseDecomposedSubtasks(t *testing.T) {
 			t.Fatal("expected error for output without an array")
 		}
 	})
+	t.Run("ignores pseudo-tool text and prose brackets before the array", func(t *testing.T) {
+		raw := "[assistant tool call: shell]\ncommand: cd orchestrator && go build ./... && echo [ok]\n\n" +
+			`[{"title":"A","body":"do [x] and \"quoted\"","depends_on":[]},{"title":"B","body":"b","depends_on":[0]}]`
+		subs, err := parseDecomposedSubtasks(raw)
+		if err != nil {
+			t.Fatalf("parse with leading pseudo-tool call: %v", err)
+		}
+		if len(subs) != 2 || subs[0].Body != `do [x] and "quoted"` {
+			t.Fatalf("subs = %+v", subs)
+		}
+	})
+	t.Run("finds an array nested in an object", func(t *testing.T) {
+		raw := `{"subtasks":[{"title":"A","body":"a","depends_on":[]},{"title":"B","body":"b","depends_on":[]}]}`
+		subs, err := parseDecomposedSubtasks(raw)
+		if err != nil {
+			t.Fatalf("parse object-wrapped array: %v", err)
+		}
+		if len(subs) != 2 {
+			t.Fatalf("len = %d, want 2", len(subs))
+		}
+	})
+	t.Run("skips an invalid bracketed candidate", func(t *testing.T) {
+		raw := `[1] then ` + `[{"title":"A","body":"a","depends_on":[]},{"title":"B","body":"b","depends_on":[]}]`
+		subs, err := parseDecomposedSubtasks(raw)
+		if err != nil {
+			t.Fatalf("parse with leading numeric bracket: %v", err)
+		}
+		if len(subs) != 2 {
+			t.Fatalf("len = %d, want 2", len(subs))
+		}
+	})
+	t.Run("rejects pseudo-tool call without a JSON array", func(t *testing.T) {
+		if _, err := parseDecomposedSubtasks("[assistant tool call: shell]\ncommand: go build ./..."); err == nil {
+			t.Fatal("expected error for pseudo-tool output without a subtask array")
+		}
+	})
 }
 
 // ---- shouldAutoDecompose (infinite-decomposition guard) ----
@@ -343,6 +379,10 @@ func TestBuildDecomposeBrief(t *testing.T) {
 	for _, want := range []string{
 		"Issue #42: Big task",
 		"JSON array",
+		"decomposition-only request",
+		"do NOT call any tools",
+		"workspace partially edited or non-compiling",
+		"ONLY a strictly valid JSON array",
 		"Repository: f/r",
 		"conv text",
 		"scout ctx",
@@ -353,10 +393,29 @@ func TestBuildDecomposeBrief(t *testing.T) {
 			t.Errorf("brief missing %q", want)
 		}
 	}
+	if strings.Contains(brief, "search_codebase") {
+		t.Error("decomposition brief must not instruct the architect to explore with code-search")
+	}
 	// Static prefix (instructions + repo context) must come before task data so
 	// the KV-cacheable prefix stays byte-identical across tasks of one repo.
 	if strings.Index(brief, "Repository: f/r") > strings.Index(brief, "Issue #42") {
 		t.Error("repo context must precede task data in the brief")
+	}
+}
+
+func TestBuildDecomposeRetryBrief(t *testing.T) {
+	base := buildDecomposeBrief(42, "Big task", "Do everything.", "f/r", "scout ctx", "plan text", "partial coder out", "conv text")
+	retry := buildDecomposeRetryBrief(base, errors.New("decode subtasks: boom"))
+	for _, want := range []string{
+		base,
+		"previous response was rejected",
+		"Do NOT call any tools",
+		"decode subtasks: boom",
+		"Return ONLY a strictly valid JSON array",
+	} {
+		if !strings.Contains(retry, want) {
+			t.Errorf("retry brief missing %q", want)
+		}
 	}
 }
 
@@ -369,7 +428,23 @@ func TestBuildDecomposeBrief(t *testing.T) {
 // than the test AgentTimeout, so it is killed with errAgentTimeout.
 func writeFakeOpencode(t *testing.T, decomposeOut string) string {
 	t.Helper()
+	return writeFakeOpencodeSequence(t, decomposeOut)
+}
+
+// writeFakeOpencodeSequence is writeFakeOpencode with a different decomposition
+// response per invocation (1-based); extra invocations repeat the last response.
+func writeFakeOpencodeSequence(t *testing.T, decomposeOutputs ...string) string {
+	t.Helper()
+	if len(decomposeOutputs) == 0 {
+		t.Fatal("writeFakeOpencodeSequence requires at least one output")
+	}
 	bin := filepath.Join(t.TempDir(), "opencode-fake")
+	state := filepath.Join(filepath.Dir(bin), "decompose-call")
+	var cases strings.Builder
+	for i, out := range decomposeOutputs {
+		fmt.Fprintf(&cases, "          %d) printf '%%s\\n' '%s' ;;\n", i+1, out)
+	}
+	fmt.Fprintf(&cases, "          *) printf '%%s\\n' '%s' ;;\n", decomposeOutputs[len(decomposeOutputs)-1])
 	script := `#!/bin/sh
 agent=""
 brief=""
@@ -383,7 +458,13 @@ case "$agent" in
   scout) echo "scout context" ;;
   architect)
     case "$brief" in
-      *"hit its stage timeout"*) printf '%s\n' '` + decomposeOut + `' ;;
+      *"hit its stage timeout"*)
+        n=0
+        if [ -f "` + state + `" ]; then n=$(cat "` + state + `"); fi
+        n=$((n+1))
+        printf '%s' "$n" > "` + state + `"
+        case "$n" in
+` + cases.String() + `        esac ;;
       *) echo "design plan" ;;
     esac ;;
   coder*) sleep 30 ;;
@@ -537,6 +618,34 @@ func TestProcessIssueAutoDecompose(t *testing.T) {
 		}
 		if !slices.Contains(fg.added[7], 4) {
 			t.Errorf("ai-failed (4) not added to issue 7; added = %v", fg.added[7])
+		}
+	})
+	t.Run("pseudo-tool output is retried once and succeeds", func(t *testing.T) {
+		fg := newFakeGitea()
+		fg.labelsJSON = allLabelsJSON
+		o := newDepTestOrchestrator(t, newDecomposePipelineServer(t, fg))
+		o.cfg.ScoutAgent = defaultScoutAgent
+		o.cfg.ArchitectAgent = defaultArchitectAgent
+		o.cfg.MaxReviewLoops = 1
+		o.cfg.AgentTimeout = time.Second
+		o.cfg.OpenCodeBin = writeFakeOpencodeSequence(t,
+			"[assistant tool call: shell]\ncommand: cd orchestrator && go build ./...",
+			decomposedJSON,
+		)
+		outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"})
+		if err != nil {
+			t.Fatalf("processIssue: %v", err)
+		}
+		if outcome != outcomeCompleted {
+			t.Errorf("outcome = %d, want outcomeCompleted", outcome)
+		}
+		fg.mu.Lock()
+		defer fg.mu.Unlock()
+		if len(fg.createdIssues) != 2 {
+			t.Fatalf("subtasks created = %d, want 2", len(fg.createdIssues))
+		}
+		if !slices.Contains(fg.added[7], 12) {
+			t.Errorf("ai-decomposed (12) not added to issue 7; added = %v", fg.added[7])
 		}
 	})
 }

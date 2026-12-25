@@ -106,7 +106,9 @@ func TestBuildCoderBriefNoGitSteps(t *testing.T) {
 		"do NOT run git commit or git push",
 		"orchestrator",
 		"Write your report in English",
+		"go build ./...",
 		"go test -timeout 30s ./...",
+		"go vet ./...",
 		"NO_CHANGES_REQUIRED",
 	} {
 		if !strings.Contains(brief, want) {
@@ -451,10 +453,11 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 // bare search(...) hints: groq-gpt-oss models turn them into tool-call
 // validation failures ("attempted to call tool 'search'").
 func TestAgentBriefsMentionCodeSearch(t *testing.T) {
+	// Decomposition is intentionally tool-free (it reasons from the handoff
+	// context, not the broken workspace), so it is covered separately.
 	briefs := map[string]string{
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
-		"decompose": buildDecomposeBrief(1, "Title", "Body", "demo", "", "Plan", "partial", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
 		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
 	}
@@ -481,7 +484,6 @@ func TestAgentBriefsEmptyInputsOmitBareSearch(t *testing.T) {
 	briefs := map[string]string{
 		"scout":     buildScoutBrief(1, "Title", "Body", "", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "", "", ""),
-		"decompose": buildDecomposeBrief(1, "Title", "Body", "", "", "", "", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "", "", "", defaultCoderAgent),
 		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "", "", "", 1),
 	}
@@ -496,6 +498,13 @@ func TestAgentBriefsEmptyInputsOmitBareSearch(t *testing.T) {
 		if strings.Contains(brief, "search(") {
 			t.Errorf("%s brief must not reintroduce a bare search( hint", name)
 		}
+	}
+	decompose := buildDecomposeBrief(1, "Title", "Body", "", "", "", "", "")
+	if strings.TrimSpace(decompose) == "" {
+		t.Error("decompose brief must not be empty")
+	}
+	if strings.Contains(decompose, "search(") || strings.Contains(decompose, "search_codebase") {
+		t.Error("decompose brief must not hint at any search tool")
 	}
 }
 
