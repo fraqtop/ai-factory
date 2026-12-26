@@ -154,6 +154,23 @@ func (o *orchestrator) agentStageFailure(stage string, err error) string {
 	}
 }
 
+// agentStageFailureWithSummary extends agentStageFailure with a short masked
+// failure reason from the cloud fast role, so the issue comment names the
+// concrete cause without a journalctl lookup. Timeouts keep the exact existing
+// message (already concrete); any other failure appends 1-2 short Russian
+// sentences when a summary is available and falls back to the exact existing
+// message otherwise — never worse than agentStageFailure alone.
+func (o *orchestrator) agentStageFailureWithSummary(ctx context.Context, stage string, err error) string {
+	base := o.agentStageFailure(stage, err)
+	if errors.Is(err, errAgentTimeout) {
+		return base
+	}
+	if reason := summarizeStageFailure(ctx, o.cfg.LLMGatewayURL, o.cfg.GiteaToken, err.Error()); reason != "" {
+		return base + "\n" + reason
+	}
+	return base
+}
+
 // linePrefixWriter mirrors a child process's output to an io.Writer line by
 // line, tagging every complete line with prefix. It buffers only the current
 // partial line, so memory stays bounded no matter how much the child prints.
@@ -933,7 +950,10 @@ Write the entire review in English; follow your role instructions for the checkl
 
 // buildPRBody assembles the pull request description. The leading "Closes #N"
 // makes Gitea close the issue when the PR is merged; that fires the issues
-// "closed" webhook which drives unblockDependents.
+// "closed" webhook which drives unblockDependents. The three raw agent reports
+// are wrapped in collapsible <details> blocks so the PR page stays scannable;
+// each "## ..." heading stays on its own line so buildUpstreamPRBody
+// (agentPRSectionHeaders) can still strip the whole section.
 func buildPRBody(index int64, title, body, designPlan, coderReport, reviewerOutput string, summary ...string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Closes #%d\n\n## 🎯 Проблема\n\n%s\n\n%s\n", index, title, body)
@@ -945,10 +965,18 @@ func buildPRBody(index int64, title, body, designPlan, coderReport, reviewerOutp
 			fmt.Fprintf(&b, "\n_Краткое резюме: %s_\n", s)
 		}
 	}
-	b.WriteString("\n## 🏗️ Дизайн и план (архитектор)\n\n")
-	fmt.Fprintf(&b, "%s\n\n## 💻 Реализация (кодер)\n\n%s\n\n## 🔍 Ревьюер\n\n%s",
-		codeBlock(designPlan), codeBlock(coderReport), codeBlock(reviewerOutput))
+	b.WriteString(collapsibleAgentSection("🏗️ Дизайн и план (архитектор)", designPlan))
+	b.WriteString(collapsibleAgentSection("💻 Реализация (кодер)", coderReport))
+	b.WriteString(collapsibleAgentSection("🔍 Ревьюер", reviewerOutput))
 	return b.String()
+}
+
+// collapsibleAgentSection wraps one raw agent report in a collapsible
+// <details> block. The section heading is emitted verbatim on its own line so
+// agentPRSectionHeaders in upstream.go keeps matching it exactly.
+func collapsibleAgentSection(heading, content string) string {
+	return fmt.Sprintf("<details>\n<summary>Развернуть полный отчёт</summary>\n\n## %s\n\n%s\n\n</details>\n",
+		heading, codeBlock(content))
 }
 
 func codeBlock(s string) string {
