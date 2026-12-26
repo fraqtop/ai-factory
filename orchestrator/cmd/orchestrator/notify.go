@@ -104,7 +104,7 @@ func (o *orchestrator) finishTask(outcome taskOutcome) {
 	case outcomeFailed:
 		o.sessionStats.failed++
 	}
-	if o.activeWorkers.Load() == 0 && len(o.taskQueue) == 0 {
+	if o.activeWorkers.Load() == 0 && o.taskQueue.len() == 0 {
 		o.idleSince = time.Now()
 	}
 }
@@ -249,7 +249,7 @@ func (o *orchestrator) checkIdleAndNotify(ctx context.Context) {
 		return
 	}
 	o.idleMu.Lock()
-	if o.draining.Load() || o.activeWorkers.Load() > 0 || len(o.taskQueue) > 0 {
+	if o.draining.Load() || o.activeWorkers.Load() > 0 || o.taskQueue.len() > 0 {
 		o.idleMu.Unlock()
 		return
 	}

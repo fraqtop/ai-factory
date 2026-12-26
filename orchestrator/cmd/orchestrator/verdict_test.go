@@ -212,6 +212,7 @@ func TestBuildReviewerBriefDesignIntentAndFindings(t *testing.T) {
 		t.Error("empty design plan must produce the fallback note")
 	}
 }
+
 // TestBuildReviewerBriefRevisionScope asserts that the ai-revise brief drops the
 // full issue body and scopes the review to the human feedback delta (issue #45
 // incident: a full re-review of an already-approved branch burned the reviewer's

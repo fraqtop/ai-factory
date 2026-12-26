@@ -69,7 +69,7 @@ func TestQueueStopDrainsAndPersists(t *testing.T) {
 		if !o.store.try(tk.key) {
 			t.Fatalf("dedup try failed for %s", tk.key)
 		}
-		o.taskQueue <- tk
+		o.taskQueue.tryEnqueue(tk)
 	}
 
 	rec := callQueueStop(o)
@@ -79,8 +79,8 @@ func TestQueueStopDrainsAndPersists(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "queue stopped: 2") {
 		t.Errorf("queue stop body: got %q, want it to report 2 stopped tasks", rec.Body.String())
 	}
-	if len(o.taskQueue) != 0 {
-		t.Errorf("queue not drained: %d remaining", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Errorf("queue not drained: %d remaining", o.taskQueue.len())
 	}
 	for _, tk := range tasks {
 		if o.store.contains(tk.key) {
@@ -104,7 +104,7 @@ func TestQueueStopMergesPreviousBatch(t *testing.T) {
 	}
 	cur := queueTask("fraq/demo#8", "fraq", "demo", 8)
 	o.store.try(cur.key)
-	o.taskQueue <- cur
+	o.taskQueue.tryEnqueue(cur)
 
 	rec := callQueueStop(o)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "queue stopped: 1") {
@@ -148,14 +148,9 @@ func TestQueueResumeReEnqueuesFullTask(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "queue resumed: 2 task(s) re-queued, 0 skipped") {
 		t.Errorf("queue resume body: got %q", rec.Body.String())
 	}
-	var got []task
-	for len(got) < 2 {
-		select {
-		case tk := <-o.taskQueue:
-			got = append(got, tk)
-		default:
-			t.Fatalf("queue holds %d resumed tasks, want 2", len(got))
-		}
+	got := o.taskQueue.drain()
+	if len(got) != 2 {
+		t.Fatalf("queue holds %d resumed tasks, want 2", len(got))
 	}
 	for i := range got {
 		if !reflect.DeepEqual(got[i], want[i]) {
@@ -193,8 +188,8 @@ func TestQueueResumeSkipsTrackedKeys(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "queue resumed: 0 task(s) re-queued, 1 skipped") {
 		t.Errorf("queue resume body: got %q, want 0 re-queued / 1 skipped", rec.Body.String())
 	}
-	if len(o.taskQueue) != 0 {
-		t.Errorf("tracked task was re-enqueued anyway: %d in queue", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Errorf("tracked task was re-enqueued anyway: %d in queue", o.taskQueue.len())
 	}
 	if !o.store.contains(tk.key) {
 		t.Error("resume released the dedup key of a tracked task")
@@ -249,7 +244,7 @@ func TestQueueResumeKeepsOverflowTasks(t *testing.T) {
 	// Fill the queue leaving exactly one slot: the first stopped task fits,
 	// the second overflows.
 	for i := range taskQueueBuffer - 1 {
-		o.taskQueue <- queueTask(fmt.Sprintf("fraq/demo#%d", 100+i), "fraq", "demo", int64(100+i))
+		o.taskQueue.tryEnqueue(queueTask(fmt.Sprintf("fraq/demo#%d", 100+i), "fraq", "demo", int64(100+i)))
 	}
 	fits, overflow := queueTask("fraq/demo#8", "fraq", "demo", 8), queueTask("fraq/demo#9", "fraq", "demo", 9)
 	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, []task{fits, overflow}); err != nil {
@@ -265,10 +260,11 @@ func TestQueueResumeKeepsOverflowTasks(t *testing.T) {
 	}
 
 	// The fitting task is queued with its full struct and holds its dedup key.
-	var last task
-	for len(o.taskQueue) > 0 {
-		last = <-o.taskQueue
+	drained := o.taskQueue.drain()
+	if len(drained) == 0 {
+		t.Fatal("queue is empty; the fitting task was not re-queued")
 	}
+	last := drained[len(drained)-1]
 	if !reflect.DeepEqual(last, fits) {
 		t.Errorf("queued task mismatch:\n got %+v\nwant %+v", last, fits)
 	}
@@ -353,7 +349,7 @@ func TestQueueResumeParallelStopNotClobbered(t *testing.T) {
 	// A parallel aistop drains the re-queued task plus a fresh one and persists
 	// both while the resume is still in wg.Wait().
 	b := queueTask("fraq/demo#9", "fraq", "demo", 9)
-	o.taskQueue <- b
+	o.taskQueue.tryEnqueue(b)
 	if rec := callQueueStop(o); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "queue stopped: 2") {
 		t.Fatalf("queue stop: got %d %q, want 200 with 2 stopped", rec.Code, rec.Body.String())
 	}
@@ -375,8 +371,8 @@ func TestQueueResumeParallelStopNotClobbered(t *testing.T) {
 	if !slices.Equal(keys, []string{"fraq/demo#8", "fraq/demo#9"}) {
 		t.Errorf("stopped file after parallel stop: got %v, want both tasks kept", keys)
 	}
-	if len(o.taskQueue) != 0 {
-		t.Errorf("queue not drained by the parallel stop: %d remaining", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Errorf("queue not drained by the parallel stop: %d remaining", o.taskQueue.len())
 	}
 }
 
@@ -430,5 +426,54 @@ func TestSaveStoppedTasksAtomicNoTempLeftovers(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, in) {
 		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", got, in)
+	}
+}
+
+// TestQueueResumePreservesRevisionPriority asserts airesume re-enqueues tasks
+// into their original lane (isRevision round-trips through the stopped file),
+// so a resumed revision still runs before new tasks queued afterwards.
+func TestQueueResumePreservesRevisionPriority(t *testing.T) {
+	o := newQueueCtlTestOrchestrator(t)
+	o.cfg.MaxConcurrentTasks = 1
+
+	rev := queueTask("fraq/demo#4", "fraq", "demo", 4) // queueTask: isRevision true
+	newTask := rev
+	newTask.key = "fraq/demo#3"
+	newTask.isRevision = false
+	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, []task{newTask, rev}); err != nil {
+		t.Fatalf("seed stopped file: %v", err)
+	}
+
+	if rec := callQueueResume(o); rec.Code != http.StatusOK {
+		t.Fatalf("queue resume: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	// A fresh new task arrives while the resumed ones are queued.
+	if code := postIssue(t, o, "fraq", "demo", 6, false); code != http.StatusAccepted {
+		t.Fatalf("issue #6: got %d, want 202", code)
+	}
+
+	order := make(chan string, 3)
+	o.processTask = func(tk task) taskOutcome {
+		order <- tk.key
+		return outcomeNone
+	}
+	cancel := startWorker(o)
+	defer func() {
+		cancel()
+		o.workersWg.Wait()
+	}()
+
+	want := []string{"fraq/demo#4", "fraq/demo#3", "fraq/demo#6"}
+	got := make([]string, 0, len(want))
+	for len(got) < len(want) {
+		select {
+		case k := <-order:
+			got = append(got, k)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tasks; got %v, want %v", got, want)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("resume priority order = %v, want %v", got, want)
 	}
 }

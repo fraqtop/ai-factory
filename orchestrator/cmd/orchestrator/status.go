@@ -123,7 +123,7 @@ func (o *orchestrator) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	resp := statusResponse{
 		Idle:     len(running) == 0,
 		Running:  running,
-		Queued:   len(o.taskQueue),
+		Queued:   o.taskQueue.len(),
 		Draining: o.draining.Load(),
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
