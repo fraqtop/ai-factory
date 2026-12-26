@@ -485,13 +485,14 @@ const (
 	// verbatim fragments so they survive the handoff uncapped.
 	maxScoutContextRunes = 9000
 	// maxArchitectPlanRunes caps the architect handoff passed to the coder and
-	// reviewer (the brief asks for 300-600 words; 8000 runes is a runaway guard).
+	// reviewer (the architect role file asks for 300-600 words; 8000 runes is a
+	// runaway guard).
 	maxArchitectPlanRunes = 8000
 	// maxFeedbackRunes caps feedback / previous findings embedded in a brief.
 	maxFeedbackRunes = 6000
 	// maxDiffBriefRunes caps the inline diff in the reviewer brief. The complete
 	// patch is written to reviewDiffPath so nothing is lost.
-	maxDiffBriefRunes = 12000
+	maxDiffBriefRunes = 24000
 )
 
 const (
@@ -563,12 +564,12 @@ func repoContextBlock(repo, conventions string) string {
 // the per-task data (issue title/body). Everything before "Task to investigate:"
 // is byte-identical for all tasks of one repository. The detailed discipline
 // lives in the scout role definition (deploy/opencode/agents/scout.md) so it
-// survives context compaction; this brief keeps a compact reminder for the
-// generic fallback role.
+// survives context compaction; this brief keeps only a compact role header for
+// the generic fallback agent.
 func buildScoutBrief(index int64, title, body, repo, conventions string) string {
-	b := `You are the context scout. Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); then verify matched files with read/grep.
-Return a compact context brief in English with file:line references, call chains, existing patterns, tests and open questions. At most 20 tool calls; never repeat a search and never empirically probe external tools. Follow your role instructions.`
+	b := `You are the context scout: read-only. Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls).
+Write your report in English; follow your role instructions for budgets and output format.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask to investigate:\nIssue #%d: %s\n\n%s", index, title, body)
 	return b
@@ -576,20 +577,19 @@ Return a compact context brief in English with file:line references, call chains
 
 // buildArchitectBrief assembles the architect prompt with the same prefix-cache
 // layout: static instructions first, repository context second, and the task
-// data plus the scout context at the very end. The detailed exploration and
-// compaction discipline lives in the architect role definition; the compact
-// copy here keeps fallback runs functional.
+// data plus the scout context at the very end. The detailed exploration, budget
+// and compaction discipline lives in the architect role definition
+// (deploy/opencode/agents/architect.md); this brief keeps only a compact role
+// header for the generic fallback agent.
 func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventions string) string {
 	context := scoutContext
 	if strings.TrimSpace(context) == "" {
 		context = "No scout context is available — explore the codebase yourself."
 	}
 	context = capRunes(context, maxScoutContextRunes, scoutContextTruncatedNote)
-	b := `You are the software architect. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every claim against actual code.
-Write your response in English — all agents communicate with each other only in English.
-Response budget: target 300-600 words; hard maximum 1000 words; simple task (1-2 files, no new interfaces or migrations): 300-400 words; do not restate the issue or existing code; do not paste whole files, full diffs, or long code blocks (code fragments of 5-10 lines only when necessary).
-Exploration budget: at most 10 tool calls; prefer the scout brief and code-search over broad shell exploration; treat signatures, file:line references and excerpts from the scout brief as verified — do not re-read the same files without a specific contradiction or gap; never repeat an identical search; never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or experiments against them. If such behavior is unknown or ambiguous, state an explicit assumption and risk in the design and write the design with a stated assumption rather than continuing to explore. Follow your role instructions for the full rules.
-⚠️ IMPORTANT: the plan must NOT contain git commit / git push steps. The orchestrator performs all git operations (commit, push) — do not add them to the plan and do not run them.`
+	b := `You are the software architect: read-only — you design solutions and never modify the project. Your plan must NOT contain git commit / git push steps; the orchestrator performs all git operations.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every claim against actual code.
+Write your response in English; follow your role instructions for budgets and output format.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)
 	return b
@@ -759,11 +759,9 @@ func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions
 		plan = "No architect plan is required — implement the task directly from the issue description."
 	}
 	plan = capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
-	b := `You are the implementation coder. If the task is already implemented and verification confirms it, make no edits and start your report with the line NO_CHANGES_REQUIRED. Otherwise implement the changes in the workspace. Before finishing, after your last edit, run in every touched Go module: go build ./..., go test -timeout 30s ./..., and go vet ./...; fix every failure and never finish with a non-compiling tree or failing tests. Write your report in English — all agents communicate with each other only in English.
-Do not leave build artifacts in the working tree (the repository binary, *.test files, bin/): the orchestrator ignores them, but they must not be committed.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); then read matched files to verify before editing. At most 20 tool calls; never repeat an identical tool call; never empirically probe external tools; never launch background/daemon processes or port-scanning experiments — state assumptions in your report instead.
-
-⚠️ IMPORTANT: do NOT run git commit or git push. Leave all changes in the working tree — the orchestrator will commit and push them.`
+	b := `You are the implementation coder: do NOT run git commit or git push; leave all changes in the working tree — the orchestrator commits and pushes them.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); read matched files to verify before editing.
+Write your report in English; follow your role instructions for verification commands and report format.`
 	if conventions != "" {
 		b += "\n\nRepository conventions & architecture:\n" + conventions
 	}
@@ -907,9 +905,10 @@ func truncateDiffAtHunk(diff string, maxRunes int) (string, bool) {
 // design intent and the previous iteration's findings are embedded so the
 // reviewer can judge the change against the requirements and verify that
 // earlier findings were resolved; the diff is rendered by collectReviewDiff /
-// collectReviewDeltaDiff. The full checklist and output rules live in the
-// reviewer role definition; the compact reminder here keeps fallback runs
-// functional. Layout follows the prefix-cache scheme: static instructions, then
+// collectReviewDeltaDiff. The full checklist, budgets and output rules live in
+// the reviewer role definition (deploy/opencode/agents/reviewer.md); this brief
+// keeps only a compact role header for the generic fallback agent. Layout
+// follows the prefix-cache scheme: static instructions, then
 // repository conventions, then the task, then design intent and previous
 // findings, and only at the end the diff and the re-iteration note.
 func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conventions, previousFindings string, iteration int) string {
@@ -917,11 +916,9 @@ func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conve
 	if diffBlock == "" {
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
 	}
-	b := `You are a code inspector, not a test runner: a CI runner already runs the tests. Do NOT run tests, builds, benchmarks, stress tests or linters. Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every finding by reading the matched files.
-Review Bugs & correctness (logic errors, edge cases, nil handling, error propagation, races, leaks, security, missing tests) and Code cleanliness & architecture (SRP, DRY, low coupling, layered architecture). At most 20 tool calls; never repeat identical calls or probe external tools. Follow your role instructions for the full rules.
-Write concisely — aim for 300-500 words — with file:line references and a concrete suggested fix per finding; separate blocking defects from nits; do not restate the diff.
-Write the entire review in English — all agents communicate with each other only in English, so never switch to another language even if the task text is in another language.
-End strictly with one verdict: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`
+	b := `You are a code inspector, not a test runner: a CI runner already runs the tests. Do NOT run tests, builds, benchmarks, stress tests or linters; verify by reading.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every finding by reading the matched files.
+Write the entire review in English; follow your role instructions for the checklist, word budget and verdict format.`
 	if conventions != "" {
 		b += "\n\nRepository conventions & architecture:\n" + conventions
 	}

@@ -1601,6 +1601,56 @@ func TestTruncateDiffAtHunk(t *testing.T) {
 	}
 }
 
+// TestFormatReviewDiffInlineBudget asserts the raised inline budget: a
+// multi-file/multi-hunk diff larger than the previous 12000-rune cap but
+// within maxDiffBriefRunes stays inline without the truncation note, while an
+// oversized diff is still cut at a file/hunk boundary and points at the full
+// patch file.
+func TestFormatReviewDiffInlineBudget(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(ws, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir .git: %v", err)
+	}
+	mkFile := func(name string, lines int) string {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -0,0 +1,%d @@\n", name, name, name, name, lines)
+		for i := range lines {
+			fmt.Fprintf(&sb, "+line %d\n", i)
+		}
+		return sb.String()
+	}
+	fits := mkFile("a.txt", 700) + mkFile("b.txt", 700)
+	if n := len([]rune(fits)); n <= maxDiffBriefRunes/2 || n >= maxDiffBriefRunes {
+		t.Fatalf("inline test diff must exceed the previous 12000-rune cap and fit maxDiffBriefRunes, got %d runes", n)
+	}
+	got := formatReviewDiff(ws, "a.txt | 700 +\nb.txt | 700 +", fits)
+	if strings.Contains(got, diffTruncatedNote) {
+		t.Errorf("multi-hunk diff within maxDiffBriefRunes must stay inline:\n%s", got)
+	}
+	if !strings.Contains(got, "+line 699") {
+		t.Error("inline diff must keep the tail of the last hunk")
+	}
+
+	over := fits + mkFile("c.txt", 1400)
+	if n := len([]rune(over)); n <= maxDiffBriefRunes {
+		t.Fatalf("oversized test diff must exceed maxDiffBriefRunes, got %d runes", n)
+	}
+	got = formatReviewDiff(ws, "a.txt | 700 +\nb.txt | 700 +\nc.txt | 1400 +", over)
+	if !strings.Contains(got, diffTruncatedNote) {
+		t.Error("oversized diff must contain the truncation note")
+	}
+	if strings.Contains(got, "+line 1399") {
+		t.Error("the oversized third file must not be inlined")
+	}
+	full, err := os.ReadFile(reviewDiffPath(ws))
+	if err != nil {
+		t.Fatalf("read full review diff: %v", err)
+	}
+	if !strings.Contains(string(full), "+line 1399") {
+		t.Error("full review diff file must contain the complete patch")
+	}
+}
+
 // TestCollectReviewDeltaDiff asserts iteration > 1 gets only the changes since
 // the previously reviewed commit, and falls back to the full branch diff when
 // that commit is unknown.
@@ -1643,6 +1693,11 @@ func TestCollectReviewDeltaDiff(t *testing.T) {
 
 // TestBuildReviewerBriefChecklist asserts the brief embeds the issue context,
 // the pre-collected diff and the full bugs + cleanliness/architecture checklist.
+// TestBuildReviewerBriefChecklist guards the deduplication: the review
+// checklist (bugs/correctness, architecture, boundary trace, word budget) lives
+// exclusively in deploy/opencode/agents/reviewer.md and must not be duplicated
+// back into the brief; the brief keeps only task data and the compact role
+// header.
 func TestBuildReviewerBriefChecklist(t *testing.T) {
 	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "", "Diff stat:\n csv.go | 3 +++\n", "", "", 1)
 	for _, want := range []string{
@@ -1650,6 +1705,12 @@ func TestBuildReviewerBriefChecklist(t *testing.T) {
 		"Export CSV bodies.",
 		"Changes to review (git diff):",
 		"csv.go | 3 +++",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("reviewer brief must mention %q", want)
+		}
+	}
+	for _, moved := range []string{
 		"Bugs & correctness",
 		"Code cleanliness & architecture",
 		"SRP",
@@ -1657,9 +1718,11 @@ func TestBuildReviewerBriefChecklist(t *testing.T) {
 		"layered architecture",
 		"file:line",
 		"300-500 words",
+		"Boundary trace",
+		"producer/default to consumer/handler",
 	} {
-		if !strings.Contains(brief, want) {
-			t.Errorf("reviewer brief must mention %q", want)
+		if strings.Contains(brief, moved) {
+			t.Errorf("reviewer brief must not duplicate the checklist item %q (it lives in reviewer.md)", moved)
 		}
 	}
 }

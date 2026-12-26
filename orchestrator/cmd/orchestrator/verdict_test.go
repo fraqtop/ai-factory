@@ -100,16 +100,14 @@ func TestBuildArchitectBriefNoGitSteps(t *testing.T) {
 
 // TestBuildCoderBriefNoGitSteps guards against the root cause: the coder must
 // leave changes in the working tree for the orchestrator to commit and push.
+// The verification commands and the NO_CHANGES_REQUIRED protocol live in
+// deploy/opencode/agents/coder.md, not in the brief.
 func TestBuildCoderBriefNoGitSteps(t *testing.T) {
 	brief := buildCoderBrief(3, "Add feature", "issue body", "design plan", "", "", defaultCoderAgent)
 	for _, want := range []string{
 		"do NOT run git commit or git push",
 		"orchestrator",
 		"Write your report in English",
-		"go build ./...",
-		"go test -timeout 30s ./...",
-		"go vet ./...",
-		"NO_CHANGES_REQUIRED",
 	} {
 		if !strings.Contains(brief, want) {
 			t.Errorf("coder brief must mention %q", want)
@@ -175,11 +173,7 @@ func TestBuildReviewerBrief(t *testing.T) {
 		"main.go | 2 +-",
 		"CI runner",
 		"Do NOT run tests",
-		"file:line",
-		"APPROVE WITH NITS",
-		"REQUEST CHANGES",
 		"search_codebase",
-		"300-500 words",
 		"Write the entire review in English",
 	} {
 		if !strings.Contains(brief, want) {
@@ -357,27 +351,31 @@ func TestOpencodeEnvDisablesProjectConfig(t *testing.T) {
 	}
 }
 
+// TestBuildArchitectBriefBudget guards the deduplication: the response-budget
+// rules live exclusively in deploy/opencode/agents/architect.md and must not be
+// duplicated back into the brief.
 func TestBuildArchitectBriefBudget(t *testing.T) {
 	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context", "")
-	for _, want := range []string{
+	for _, moved := range []string{
 		"300-600 words",
 		"1000 words",
 		"300-400 words",
 		"do not paste whole files",
 	} {
-		if !strings.Contains(brief, want) {
-			t.Errorf("architect brief must mention %q", want)
+		if strings.Contains(brief, moved) {
+			t.Errorf("architect brief must not duplicate the response budget %q (it lives in architect.md)", moved)
 		}
 	}
 }
 
-// TestBuildArchitectBriefExplorationBudget guards against the issue #2 failure:
-// the architect burned ~30 minutes and 51 tool calls circling an out-of-scope
-// question. The brief must cap exploration and forbid empirical verification of
-// external tools, turning unknowns into stated assumptions instead.
+// TestBuildArchitectBriefExplorationBudget guards the deduplication of the
+// issue #2 failure mode (the architect burned ~30 minutes and 51 tool calls
+// circling an out-of-scope question): the exploration cap and the
+// empirical-probing ban live exclusively in deploy/opencode/agents/architect.md
+// and must not be duplicated back into the brief.
 func TestBuildArchitectBriefExplorationBudget(t *testing.T) {
 	brief := buildArchitectBrief(3, "Add feature", "issue body", "demo", "scout context", "")
-	for _, want := range []string{
+	for _, moved := range []string{
 		"Exploration budget:",
 		"at most 10 tool calls",
 		"prefer the scout brief and code-search",
@@ -386,8 +384,34 @@ func TestBuildArchitectBriefExplorationBudget(t *testing.T) {
 		"explicit assumption and risk in the design",
 		"write the design with a stated assumption rather than continuing to explore",
 	} {
-		if !strings.Contains(brief, want) {
-			t.Errorf("architect brief must mention %q", want)
+		if strings.Contains(brief, moved) {
+			t.Errorf("architect brief must not duplicate the exploration budget %q (it lives in architect.md)", moved)
+		}
+	}
+}
+// TestBriefHeadersStayCompact guards the deduplication from the other side: the
+// static headers of the four role briefs must stay compact — role identification
+// for the generic fallback agent, English-only output, the Code Mode search
+// syntax and the primary safety rule. Detailed budgets and checklists live
+// exclusively in deploy/opencode/agents/*.md, so the headers must remain well
+// below the size of the old duplicated blocks (the architect and reviewer
+// headers used to exceed 1400 bytes each).
+func TestBriefHeadersStayCompact(t *testing.T) {
+	headerBefore := func(s, marker string) string {
+		if i := strings.Index(s, marker); i >= 0 {
+			return s[:i]
+		}
+		return s
+	}
+	briefs := map[string]string{
+		"scout":     headerBefore(buildScoutBrief(1, "T", "B", "", ""), "\n\nTask to investigate:"),
+		"architect": headerBefore(buildArchitectBrief(1, "T", "B", "", "", ""), "\n\nTask:"),
+		"coder":     headerBefore(buildCoderBrief(1, "T", "B", "", "", "", defaultCoderAgent), "\n\nTask:"),
+		"reviewer":  headerBefore(buildReviewerBrief(1, "T", "B", "", "", "", "", 1), "\n\nTask:"),
+	}
+	for name, header := range briefs {
+		if n := len(header); n >= 900 {
+			t.Errorf("%s brief header must stay compact (< 900 bytes), got %d", name, n)
 		}
 	}
 }
@@ -398,7 +422,6 @@ func TestBuildScoutBrief(t *testing.T) {
 		"search_codebase",
 		"Do not modify any files",
 		"Do NOT run git commit or git push",
-		"file:line",
 		"in English",
 	} {
 		if !strings.Contains(brief, want) {
@@ -422,9 +445,6 @@ func TestBuildCoderBriefEmptyPlan(t *testing.T) {
 	brief := buildCoderBrief(4, "Quick fix", "issue body", "  \n\t\n", "", "", defaultCoderAgent)
 	if !strings.Contains(brief, "No architect plan is required") {
 		t.Error("empty design plan must be replaced with the direct-implementation note")
-	}
-	if !strings.Contains(brief, "*.test") {
-		t.Error("coder brief must warn against committing build artifacts")
 	}
 }
 
