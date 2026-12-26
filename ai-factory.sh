@@ -25,7 +25,8 @@
 #                 event (task stages scout → architect → coder → reviewer),
 #                 OK/SKIP/DEAD+FAIL counts and avg ms (default "1 hour ago")
 #   ai-notify-on / ai-notify-off / ai-notify-status — toggle and inspect the
-#                 Mac/RTX node-switch Telegram notifications via the orchestrator
+#                 task-event Telegram notifications (e.g. auto-decomposition)
+#                 via the orchestrator
 #   aistop      — stop the queue: drain every queued task, put ai-paused on it,
 #                 take ai-in-progress off; tasks are remembered for airesume
 #   airesume    — re-enqueue the stopped tasks (ai-paused off, trigger label back)
@@ -64,8 +65,8 @@ LLM-гейтвей
                        события (scout → architect → coder → reviewer), счётчики OK/SKIP/DEAD+FAIL
                        и средний ms
 
-Уведомления о нодах (Telegram)
-  ai-notify-on         включить Telegram-уведомления о перемещении задачи между нодами
+Telegram-уведомления о событиях задач
+  ai-notify-on         включить Telegram-уведомления о событиях задач (например, авто-декомпозиция)
   ai-notify-off        выключить их (состояние переживает рестарт демона)
   ai-notify-status     текущее состояние: on / off
 

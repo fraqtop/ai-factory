@@ -87,11 +87,7 @@ func coderStartFromLabels(hasMid, hasHeavy bool) string {
 // context is never retried either. If both attempts fail, the primary output is
 // returned together with both errors wrapped in errAgentsFailed: callers must
 // treat that output as unusable and fail the stage explicitly.
-// When the run moves to an agent on a different node (e.g. architect on Mac
-// falling back to RTX), onNodeSwitch — when non-nil — is called with the primary
-// and fallback agent names at the moment of the switch, so the caller can push a
-// notification.
-func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string, onNodeSwitch func(primary, fallbackAgent string)) (string, error) {
+func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, brief string) (string, error) {
 	deadline := time.Now().Add(o.cfg.AgentTimeout)
 	// The fallback attempt inherits the stage role from the primary agent so
 	// its sampling parameters match the work being done (e.g. an architect
@@ -99,9 +95,6 @@ func (o *orchestrator) runAgent(ctx context.Context, dir, primary, fallback, bri
 	// parameters, not the fallback's own "coder" mapping).
 	role := roleForAgent(primary)
 	return runAgentWithFallback(ctx, primary, fallback, func(agent string) (string, error) {
-		if agent != primary && onNodeSwitch != nil && nodeForRole(primary) != nodeForRole(agent) {
-			onNodeSwitch(primary, agent)
-		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			return "", fmt.Errorf("opencode %s: %w: stage deadline exceeded", agent, errAgentTimeout)

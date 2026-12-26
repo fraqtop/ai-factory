@@ -231,19 +231,6 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	}
 
 	// 4. + 5. Scout, architect, then the coder/reviewer loop.
-	// Node-switch notifications: track which node (Mac/RTX) the pipeline runs
-	// on and push Telegram only on actual transitions; finish announces that
-	// both nodes are free when the task leaves the agent stages.
-	nt := &nodeTracker{o: o, owner: owner, repo: repo, index: index, title: title}
-	defer nt.finish()
-
-	// Combined node-switch callback: keep the Telegram tracker and the status
-	// endpoint in sync when a stage falls back to the other node's agent.
-	onNodeSwitch := func(primary, fallbackAgent string) {
-		nt.fallbackSwitch(primary, fallbackAgent)
-		o.setRunningNode(t.key, nodeForRole(fallbackAgent))
-	}
-
 	for iteration := 1; iteration <= o.cfg.MaxReviewLoops; iteration++ {
 		if iteration == 1 {
 			if skipArchitect {
@@ -256,12 +243,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				designPlan = ""
 			} else {
 				commentIssue(client, owner, repo, index, "🔎 Скаут собирает контекст по задаче.")
-				nt.moveTo(nodeRTX, "scout", nodeMac)
-				o.setRunningStage(t.key, "scout", nodeRTX)
+				o.setRunningStage(t.key, "scout", "")
 				scoutBrief := buildScoutBrief(index, title, body, repo, conventions)
 				finishStage := beginStage("scout")
 				scoutOut, scoutErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "скаут", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief, onNodeSwitch)
+					return o.runAgent(ctx, ws, o.cfg.ScoutAgent, o.cfg.FallbackAgent, scoutBrief)
 				})
 				finishStage()
 				if scoutErr != nil {
@@ -276,12 +262,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				commentIssue(client, owner, repo, index, "🔎 Скаут собрал контекст. Запускаю архитектора.")
 
 				commentIssue(client, owner, repo, index, "🏗️ Архитектор анализирует задачу.")
-				nt.moveTo(nodeMac, "architect", nodeRTX)
-				o.setRunningStage(t.key, "architect", nodeMac)
+				o.setRunningStage(t.key, "architect", "")
 				brief := buildArchitectBrief(index, title, body, repo, scoutContext, conventions)
 				finishStage = beginStage("architect")
 				out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "архитектор", func() (string, error) {
-					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief, onNodeSwitch)
+					return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief)
 				})
 				finishStage()
 				if err != nil {
@@ -319,11 +304,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		}
 
 		commentIssue(client, owner, repo, index, fmt.Sprintf("💻 Запускаю кодера (итерация %d, уровень: %s).", iteration, coderAgent))
-		nt.moveTo(nodeRTX, fmt.Sprintf("coder (%s, итер. %d)", coderAgent, iteration), nodeMac)
-		o.setRunningStage(t.key, fmt.Sprintf("coder (iteration %d, %s)", iteration, coderAgent), nodeRTX)
+		o.setRunningStage(t.key, fmt.Sprintf("coder (iteration %d, %s)", iteration, coderAgent), "")
 		finishStage := beginStage("coder")
 		out, err := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "кодер", func() (string, error) {
-			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief, onNodeSwitch)
+			return o.runAgent(ctx, ws, coderAgent, o.cfg.FallbackAgent, coderBrief)
 		})
 		finishStage()
 		if err != nil {
@@ -337,9 +321,8 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			// being decomposed again after its own timeout: it fails normally.
 			if shouldAutoDecompose(err, t) {
 				commentIssue(client, owner, repo, index, "⏱️ Кодер упёрся в таймаут — передаю задачу архитектору для автоматической декомпозиции.")
-				nt.moveTo(nodeMac, "architect (декомпозиция)", nodeRTX)
-				o.setRunningStage(t.key, "decompose", nodeMac)
-				createdNums, derr := o.decomposeTimedOutIssue(ctx, client, ws, t, title, body, scoutContext, designPlan, out, conventions, onNodeSwitch)
+				o.setRunningStage(t.key, "decompose", "")
+				createdNums, derr := o.decomposeTimedOutIssue(ctx, client, ws, t, title, body, scoutContext, designPlan, out, conventions)
 				if derr == nil {
 					removeWorkspace(o.cfg, repo, index)
 					removeInProgressLabel(ctx, client, owner, repo, index)
@@ -476,11 +459,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// or have failed to poll, and without this comment the task looks stalled
 		// until the reviewer's first heartbeat or verdict.
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Запускаю ревьюера (итерация %d).", iteration))
-		nt.moveTo(nodeMac, fmt.Sprintf("reviewer (итер. %d)", iteration), nodeRTX)
-		o.setRunningStage(t.key, fmt.Sprintf("reviewer (iteration %d)", iteration), nodeMac)
+		o.setRunningStage(t.key, fmt.Sprintf("reviewer (iteration %d)", iteration), "")
 		finishStage = beginStage("reviewer")
 		revOut, revErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
-			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.ReviewerFallbackAgent, revBrief, onNodeSwitch)
+			return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.ReviewerFallbackAgent, revBrief)
 		})
 		finishStage()
 		if revErr != nil {
@@ -1171,7 +1153,7 @@ const maxDecomposeAttempts = 2
 // instruction; any remaining error (architect timeout, invalid JSON, Gitea
 // failure) is returned so the caller can fall back to markFailed with an
 // explanatory reason.
-func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codegitea.Client, ws string, t task, title, body, scoutContext, designPlan, coderPartial, conventions string, onNodeSwitch func(primary, fallbackAgent string)) ([]int64, error) {
+func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codegitea.Client, ws string, t task, title, body, scoutContext, designPlan, coderPartial, conventions string) ([]int64, error) {
 	baseBrief := buildDecomposeBrief(t.index, title, body, t.repo, scoutContext, designPlan, coderPartial, conventions)
 	brief := baseBrief
 	var lastParseErr error
@@ -1181,7 +1163,7 @@ func (o *orchestrator) decomposeTimedOutIssue(ctx context.Context, client *codeg
 		}
 		finishStage := beginStage("decompose")
 		out, err := runWithHeartbeat(ctx, client, t.owner, t.repo, t.index, 1, "архитектор (декомпозиция)", func() (string, error) {
-			return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief, onNodeSwitch)
+			return o.runAgent(ctx, ws, o.cfg.ArchitectAgent, o.cfg.ArchitectFallbackAgent, brief)
 		})
 		finishStage()
 		if err != nil {
