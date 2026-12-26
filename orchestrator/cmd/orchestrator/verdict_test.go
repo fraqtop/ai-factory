@@ -638,12 +638,13 @@ func markdownSection(content, header string) string {
 	return rest
 }
 
-// TestReadOnlyRolesDenyBashAndCapSteps guards the read-only scout and architect
-// roles against shell-based bypasses (issue #41: the scout edited files via
-// sed -i / git checkout / redirects despite edit: deny, then looped for 10+
-// minutes). Both roles must deny bash in frontmatter, cap steps, keep their
-// existing denies and model, and their Tools sections must point at execute /
-// read / glob / grep only — no shell command instructions.
+// TestReadOnlyRolesDenyBashAndCapSteps guards the five read-only roles (scout,
+// architect, architect-fallback, reviewer, reviewer-fallback) against
+// shell-based bypasses (issue #41: the scout edited files via sed -i / git
+// checkout / redirects despite edit: deny, then looped for 10+ minutes). All
+// roles must deny bash in frontmatter, cap steps, keep their existing denies
+// and model, and their Tools sections must point at execute / read / glob /
+// grep only — no shell command instructions.
 func TestReadOnlyRolesDenyBashAndCapSteps(t *testing.T) {
 	roles := []struct {
 		file  string
@@ -652,6 +653,9 @@ func TestReadOnlyRolesDenyBashAndCapSteps(t *testing.T) {
 	}{
 		{"scout.md", "llm-gateway/scout", 15},
 		{"architect.md", "llm-gateway/architect", 10},
+		{"architect-fallback.md", "llm-gateway/architect-fallback", 20},
+		{"reviewer.md", "llm-gateway/reviewer", 15},
+		{"reviewer-fallback.md", "llm-gateway/reviewer-fallback", 15},
 	}
 	for _, role := range roles {
 		t.Run(role.file, func(t *testing.T) {

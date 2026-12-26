@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1532,6 +1533,7 @@ type syncRecorder struct {
 	closedPRs    []int64
 	closedIssues []int64
 	labelRemoval []int64
+	labelLists   int
 	comments     []string
 }
 
@@ -1548,6 +1550,11 @@ func (r *syncRecorder) addClosedIssue(n int64) {
 func (r *syncRecorder) addLabelRemoval(n int64) {
 	r.mu.Lock()
 	r.labelRemoval = append(r.labelRemoval, n)
+	r.mu.Unlock()
+}
+func (r *syncRecorder) addLabelList() {
+	r.mu.Lock()
+	r.labelLists++
 	r.mu.Unlock()
 }
 func (r *syncRecorder) addComment(b string) {
@@ -1572,6 +1579,12 @@ func (r *syncRecorder) hasLabelRemoval(n int64) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Contains(r.labelRemoval, n)
+}
+
+func (r *syncRecorder) labelListCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.labelLists
 }
 
 func (r *syncRecorder) commentedWith(substr string) bool {
@@ -1603,6 +1616,7 @@ func newSyncHarness(t *testing.T, pullList string, comments map[string]string, s
 			_, _ = w.Write([]byte(`{"number": 42, "title": "feat: X", "body": "plain issue body",
 				"labels": [{"id": 11, "name": "ai-upstream-pr"}], "state": "open"}`))
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/labels":
+			rec.addLabelList()
 			_, _ = w.Write([]byte(`[{"id": 9, "name": "` + labelReadyHuman + `"}]`))
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/o/r/issues/"):
 			// /issues/<index>/labels/<id>: record which index lost the label.
@@ -1664,7 +1678,7 @@ func newSyncHarness(t *testing.T, pullList string, comments map[string]string, s
 	}))
 	t.Cleanup(upstream.Close)
 
-	upstreams := writeUpstreamsFile(t, fmt.Sprintf(`{"o/r": {"provider": "github", "api_base": %q, "token_env": "SYNC_TEST_TOKEN", "default_export": "pr"}}`, upstream.URL))
+	upstreams := writeUpstreamsFile(t, fmt.Sprintf(`{"o/r": {"provider": "github", "url": "https://example.com/upstream.git", "api_base": %q, "token_env": "SYNC_TEST_TOKEN", "default_export": "pr"}}`, upstream.URL))
 	statePath := filepath.Join(t.TempDir(), "upstream-state.json")
 	if len(seedState) > 0 {
 		if err := saveUpstreamState(statePath, seedState); err != nil {
@@ -1699,6 +1713,9 @@ func TestSyncUpstreamPRsMerged(t *testing.T) {
 	}
 	if !rec.hasLabelRemoval(5) || !rec.hasLabelRemoval(42) {
 		t.Errorf("ready-for-human must come off PR and issue, removals = %v", rec.labelRemoval)
+	}
+	if n := rec.labelListCount(); n != 1 {
+		t.Errorf("GET labels must be called exactly once for both removals, got %d", n)
 	}
 	if !rec.commentedWith("https://github.com/o/r/pull/71") {
 		t.Errorf("issue must carry a comment with the upstream link, comments = %v", rec.comments)
@@ -1735,6 +1752,77 @@ func TestSyncUpstreamPRsClosed(t *testing.T) {
 	}
 	if _, ok := st["o/r#42"]; ok {
 		t.Error("state key must be dropped after the terminal fate")
+	}
+}
+
+// TestSyncOneUpstreamPRUsesFreshSettings: an api_base/base_branch edit in the
+// upstreams file between the tick start (loadUpstreamReposFile snapshot) and
+// PR processing must take effect — the lookup queries the NEW api_base with
+// the NEW base branch, never the stale snapshot settings.
+func TestSyncOneUpstreamPRUsesFreshSettings(t *testing.T) {
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("stale api_base must not be queried: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(stale.Close)
+
+	var (
+		mu     sync.Mutex
+		lookup url.Values
+	)
+	fresh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/o/r/pulls" {
+			mu.Lock()
+			lookup = r.URL.Query()
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`)) // no upstream PR yet: the lookup ends the reconcile
+			return
+		}
+		t.Errorf("unexpected fresh-upstream request: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(fresh.Close)
+
+	upstreams := writeUpstreamsFile(t, fmt.Sprintf(`{"o/r": {"provider": "github", "url": "https://example.com/upstream.git", "api_base": %q, "base_branch": "main", "token_env": "SYNC_TEST_TOKEN", "default_export": "pr"}}`, stale.URL))
+	updated := fmt.Sprintf(`{"o/r": {"provider": "github", "url": "https://example.com/upstream.git", "api_base": %q, "base_branch": "release", "token_env": "SYNC_TEST_TOKEN", "default_export": "pr"}}`, fresh.URL)
+
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/pulls":
+			_, _ = w.Write([]byte(`[{"index": 5, "number": 5, "head": {"ref": "ai/issue-42"}}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/42":
+			// The hot edit lands between the tick snapshot and resolveTaskExport.
+			if err := os.WriteFile(upstreams, []byte(updated), 0o644); err != nil {
+				t.Errorf("rewrite upstreams file: %v", err)
+			}
+			_, _ = w.Write([]byte(`{"number": 42, "title": "feat: X", "body": "plain issue body",
+				"labels": [{"id": 11, "name": "ai-upstream-pr"}], "state": "open"}`))
+		default:
+			t.Errorf("unexpected gitea request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gitea.Close)
+
+	t.Setenv("SYNC_TEST_TOKEN", "tok")
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.UpstreamsFile = upstreams
+	o.cfg.UpstreamsStateFile = filepath.Join(t.TempDir(), "upstream-state.json")
+
+	o.syncUpstreamPRs(context.Background())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if lookup == nil {
+		t.Fatal("fresh api_base was never queried for the export PR")
+	}
+	if got := lookup.Get("base"); got != "release" {
+		t.Errorf("lookup base = %q, want release (fresh base_branch)", got)
+	}
+	if got := lookup.Get("head"); got != "o:export/issue-42" {
+		t.Errorf("lookup head = %q, want o:export/issue-42", got)
 	}
 }
 
@@ -1885,5 +1973,117 @@ func TestSyncUpstreamPRsQueueFull(t *testing.T) {
 	}
 	if entry, ok := st["o/r#42"]; ok && entry.LastIssueCommentID != 0 {
 		t.Errorf("cursors must not advance on a full queue: %+v", entry)
+	}
+}
+
+// TestSyncUpstreamPRsCursorsNeverGoBack: an empty issue thread must not roll
+// back a previously saved LastIssueCommentID when new review comments arrive
+// on the pulls endpoint — the revision path saves cursors monotonically.
+func TestSyncUpstreamPRsCursorsNeverGoBack(t *testing.T) {
+	comments := map[string]string{
+		"/repos/o/r/issues/71/comments": `[]`,
+		"/repos/o/r/pulls/71/comments":  `[{"id": 201, "body": "nit: naming", "user": {"login": "human"}}]`,
+	}
+	o, _, statePath := newSyncHarness(t, openPullList, comments, map[string]upstreamSyncState{
+		"o/r#42": {LastIssueCommentID: 50},
+	})
+	o.syncUpstreamPRs(context.Background())
+
+	if len(o.taskQueue) != 1 {
+		t.Fatalf("queued tasks = %d, want 1", len(o.taskQueue))
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	entry := st["o/r#42"]
+	if entry.LastIssueCommentID != 50 {
+		t.Errorf("LastIssueCommentID regressed to %d, want the saved 50", entry.LastIssueCommentID)
+	}
+	if entry.LastReviewCommentID != 201 {
+		t.Errorf("LastReviewCommentID = %d, want 201", entry.LastReviewCommentID)
+	}
+}
+
+// TestSyncUpstreamPRsOwnerOnlyCursorsNeverGoBack: the same monotonicity on the
+// empty-feedback path — filtered owner comments advance the review cursor
+// without rolling back the saved issue cursor.
+func TestSyncUpstreamPRsOwnerOnlyCursorsNeverGoBack(t *testing.T) {
+	comments := map[string]string{
+		"/repos/o/r/issues/71/comments": `[]`,
+		"/repos/o/r/pulls/71/comments":  `[{"id": 201, "body": "owner remark", "user": {"login": "bot-owner"}}]`,
+	}
+	o, _, statePath := newSyncHarness(t, openPullList, comments, map[string]upstreamSyncState{
+		"o/r#42": {AutoRounds: 1, LastIssueCommentID: 50},
+	})
+	o.syncUpstreamPRs(context.Background())
+
+	if len(o.taskQueue) != 0 {
+		t.Fatalf("owner-only comments must not queue a revision, queued = %d", len(o.taskQueue))
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	entry := st["o/r#42"]
+	if entry.LastIssueCommentID != 50 {
+		t.Errorf("LastIssueCommentID regressed to %d, want the saved 50", entry.LastIssueCommentID)
+	}
+	if entry.LastReviewCommentID != 201 {
+		t.Errorf("LastReviewCommentID = %d, want 201", entry.LastReviewCommentID)
+	}
+	if entry.AutoRounds != 1 {
+		t.Errorf("autoRounds must not grow without feedback: %d, want 1", entry.AutoRounds)
+	}
+}
+
+// TestSyncOneUpstreamPRSkipsEntryWithoutURL: an upstreams.json entry with an
+// empty url resolves the pr mode but has no remote to query — the sync must
+// not hit lookupUpstreamPR for it (consistent with prepareWorkspace and
+// deliverUpstreamAndNotify).
+func TestSyncOneUpstreamPRSkipsEntryWithoutURL(t *testing.T) {
+	var mu sync.Mutex
+	var upstreamPaths []string
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/pulls":
+			_, _ = w.Write([]byte(`[{"index": 5, "number": 5, "head": {"ref": "ai/issue-42"}}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/42":
+			_, _ = w.Write([]byte(`{"number": 42, "title": "feat: X", "body": "plain issue body",
+				"labels": [{"id": 11, "name": "ai-upstream-pr"}], "state": "open"}`))
+		default:
+			t.Errorf("unexpected gitea request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gitea.Close)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamPaths = append(upstreamPaths, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	// No url field: default_export pr still resolves the mode, delivers() is false.
+	upstreams := writeUpstreamsFile(t, fmt.Sprintf(`{"o/r": {"provider": "github", "api_base": %q, "token_env": "SYNC_TEST_TOKEN", "default_export": "pr"}}`, upstream.URL))
+	t.Setenv("SYNC_TEST_TOKEN", "tok")
+
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.UpstreamsFile = upstreams
+	o.cfg.UpstreamsStateFile = filepath.Join(t.TempDir(), "upstream-state.json")
+
+	o.syncUpstreamPRs(context.Background())
+
+	mu.Lock()
+	paths := slices.Clone(upstreamPaths)
+	mu.Unlock()
+	for _, p := range paths {
+		if strings.HasPrefix(p, "/repos/o/r/pulls") {
+			t.Errorf("entry without url must not trigger lookupUpstreamPR, requests = %v", paths)
+		}
 	}
 }

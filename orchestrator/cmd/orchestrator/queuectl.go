@@ -127,8 +127,10 @@ func loadStoppedTasks(path string) ([]task, error) {
 	return out, nil
 }
 
-// saveStoppedTasks persists the batch as an indented JSON array. An empty path
-// disables persistence.
+// saveStoppedTasks persists the batch as a JSON array, atomically: write to a
+// temp file in the target directory and rename it over the path, so a crash
+// mid-write never leaves a half-written batch behind. An empty path disables
+// persistence.
 func saveStoppedTasks(path string, tasks []task) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
@@ -141,10 +143,29 @@ func saveStoppedTasks(path string, tasks []task) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	tmp, err := os.CreateTemp(dir, ".stopped-tasks-*.json")
+	if err != nil {
+		return fmt.Errorf("create temp stopped tasks: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("write temp stopped tasks: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("close temp stopped tasks: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("rename stopped tasks: %w", err)
+	}
+	return nil
 }
 
 // mergeStoppedTasks concatenates the prev and drained batches keyed by task
@@ -222,6 +243,7 @@ func (o *orchestrator) handleQueueStop(w http.ResponseWriter, _ *http.Request) {
 	}
 	wg.Wait()
 
+	o.stoppedTasksMu.Lock()
 	prev, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
 	if err != nil {
 		slog.Warn("load stopped tasks", "error", err)
@@ -234,6 +256,7 @@ func (o *orchestrator) handleQueueStop(w http.ResponseWriter, _ *http.Request) {
 	} else if err := saveStoppedTasks(o.cfg.StoppedTasksFile, merged); err != nil {
 		slog.Warn("save stopped tasks", "error", err)
 	}
+	o.stoppedTasksMu.Unlock()
 	for _, t := range drained {
 		slog.Info("queue stopped task", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
 	}
@@ -247,14 +270,20 @@ func (o *orchestrator) handleQueueStop(w http.ResponseWriter, _ *http.Request) {
 // The dedup key is claimed before any label change so the webhooks echoed by
 // those changes are deduped instead of re-queuing a degraded payload-built
 // task; a key already tracked (a human re-triggered the issue) is skipped and
-// left to the normal flow. The stopped-tasks file is removed once consumed.
+// left to the normal flow. A task that does not fit into a full queue keeps no
+// label change and stays in the stopped-tasks file for the next airesume; the
+// file is removed only once every task has been re-queued. Every read and
+// write of the stopped-tasks file runs under o.stoppedTasksMu, so a parallel
+// handleQueueStop's batch is never clobbered by this handler's final merge.
 func (o *orchestrator) handleQueueResume(w http.ResponseWriter, _ *http.Request) {
 	if o.draining.Load() {
 		slog.Info("rejecting queue resume: orchestrator shutting down")
 		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
 		return
 	}
+	o.stoppedTasksMu.Lock()
 	stopped, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	o.stoppedTasksMu.Unlock()
 	if err != nil {
 		slog.Warn("load stopped tasks", "error", err)
 		http.Error(w, "stopped tasks file unreadable", http.StatusInternalServerError)
@@ -278,33 +307,91 @@ func (o *orchestrator) handleQueueResume(w http.ResponseWriter, _ *http.Request)
 	}
 
 	resumed, skipped := 0, 0
+	var remaining, consumed []task
 	for _, t := range stopped {
 		o.clearPaused(t.key)
 		if !o.store.try(t.key) {
 			// Already tracked (e.g. a human re-triggered it): leave the normal
 			// flow in charge, just take ai-paused off so it cannot pause the run.
 			skipped++
+			consumed = append(consumed, t)
 			restoreLabels(t, "")
 			continue
 		}
-		restoreLabels(t, t.triggerLabel)
 		select {
 		case o.taskQueue <- t:
 			resumed++
+			consumed = append(consumed, t)
+			// Only after the task is safely queued: posting the trigger label
+			// while the dedup key is already released would let an echo webhook
+			// re-queue a degraded payload-built task.
+			restoreLabels(t, t.triggerLabel)
 			slog.Info("queue resumed task", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
 		default:
 			o.store.release(t.key)
 			skipped++
+			remaining = append(remaining, t)
 			slog.Warn("queue full during resume", "key", t.key)
 		}
 	}
+	// Drop the consumed tasks from the file before wg.Wait(): a parallel
+	// handleQueueStop must merge its drained batch into the updated file, not
+	// resurrect tasks this resume already re-queued or skipped.
+	o.dropStoppedTasks(consumed)
 	wg.Wait()
 
-	if err := os.Remove(o.cfg.StoppedTasksFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		slog.Warn("remove stopped tasks file", "error", err)
+	// Merge what is left with the actual file contents: a parallel stop may
+	// have persisted new tasks during wg.Wait(). The file goes away only once
+	// the final list is empty.
+	o.stoppedTasksMu.Lock()
+	disk, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	if err != nil {
+		slog.Warn("load stopped tasks", "error", err)
 	}
+	final := mergeStoppedTasks(disk, remaining)
+	if len(final) == 0 {
+		if err := os.Remove(o.cfg.StoppedTasksFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("remove stopped tasks file", "error", err)
+		}
+	} else if err := saveStoppedTasks(o.cfg.StoppedTasksFile, final); err != nil {
+		slog.Warn("save stopped tasks", "error", err)
+	}
+	o.stoppedTasksMu.Unlock()
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	fmt.Fprintf(w, "queue resumed: %d task(s) re-queued, %d skipped", resumed, skipped)
+}
+
+// dropStoppedTasks removes the given tasks from the stopped-tasks file under
+// stoppedTasksMu. Best-effort: read/write failures are logged, never fatal —
+// handleQueueResume's final merge reconciles whatever remains on disk.
+func (o *orchestrator) dropStoppedTasks(tasks []task) {
+	if len(tasks) == 0 {
+		return
+	}
+	o.stoppedTasksMu.Lock()
+	defer o.stoppedTasksMu.Unlock()
+	disk, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	if err != nil {
+		slog.Warn("load stopped tasks", "error", err)
+		return
+	}
+	drop := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		drop[t.key] = true
+	}
+	out := make([]task, 0, len(disk))
+	for _, t := range disk {
+		if !drop[t.key] {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		if err := os.Remove(o.cfg.StoppedTasksFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			slog.Warn("remove stopped tasks file", "error", err)
+		}
+	} else if err := saveStoppedTasks(o.cfg.StoppedTasksFile, out); err != nil {
+		slog.Warn("save stopped tasks", "error", err)
+	}
 }
 
 // resumeIssueLabels is the inverse of pauseIssue's label transition: it takes

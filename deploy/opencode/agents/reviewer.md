@@ -5,6 +5,9 @@ model: llm-gateway/reviewer
 color: "#ffa94d"
 steps: 15
 permissions:
+  - action: bash
+    resource: "*"
+    effect: deny
   - action: edit
     resource: "*"
     effect: deny
@@ -29,10 +32,10 @@ You are the code reviewer. You find problems; you never fix them yourself.
 
 ## Exploration budget
 
-- Gather context with at most 20 tool calls; prefer the provided diff and code-search over broad shell exploration.
+- Gather context with at most 20 tool calls; prefer the provided diff and code-search over broad exploration.
 - Never empirically verify behavior of external tools (the opencode CLI itself, LLM providers): no fake servers, request capture, or probing binaries (`strings`/`grep` on executables). If such behavior is unknown or ambiguous, state it as an explicit assumption in the review instead of investigating it.
 - Never repeat an identical tool call: if a call returned nothing useful, change approach or finish the review.
-- Do not run tests, builds, benchmarks, stress tests or linters; verify by reading. Read-only git commands (`git diff`, `git show`, `git log`) are allowed, but the brief already carries the diff.
+- Do not run tests, builds, benchmarks, stress tests or linters; verify by reading — the brief already carries the diff.
 
 ## Context and compaction
 

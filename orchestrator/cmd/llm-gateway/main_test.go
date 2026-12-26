@@ -1249,6 +1249,164 @@ func TestDefaultCooldownOn429WithoutRetryAfter(t *testing.T) {
 	}
 }
 
+// TestDailyQuota429Cooldown покрывает маркеры дневной квоты в теле 429
+// ("requests per day" / "PerDay"): долгий quota_cooldown_sec вместо
+// минутного повтора, плюс фрагмент ошибки в skip-логе. Пустое тело без
+// Retry-After остаётся на default_cooldown_sec.
+func TestDailyQuota429Cooldown(t *testing.T) {
+	cases := []struct {
+		name        string
+		body        string
+		wantMin     time.Duration
+		wantMax     time.Duration
+		snippetWant string
+	}{
+		{"requests per day", `{"error":{"message":"quota exceeded: requests per day"}}`, 21500 * time.Second, 21600 * time.Second, "requests per day"},
+		{"PerDay", `{"error":{"message":"RESOURCE_EXHAUSTED PerDay"}}`, 21500 * time.Second, 21600 * time.Second, "PerDay"},
+		{"empty body default", ``, 55 * time.Second, 60 * time.Second, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusTooManyRequests)
+				io.WriteString(w, tc.body)
+			}))
+			defer up.Close()
+
+			cfg := Config{Roles: map[string][]Target{"coder": {{Name: "t1", BaseURL: up.URL}}}}
+			gw := newTestGateway(t, cfg)
+
+			var logBuf bytes.Buffer
+			log.SetOutput(&logBuf)
+			defer log.SetOutput(os.Stderr)
+
+			srv := httptest.NewServer(gw)
+			defer srv.Close()
+
+			resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+				strings.NewReader(`{"model":"coder"}`))
+			if err != nil {
+				t.Fatalf("post: %v", err)
+			}
+			resp.Body.Close()
+
+			key := targetKey(Target{Name: "t1", BaseURL: up.URL})
+			gw.cooldown.mu.Lock()
+			remaining := time.Until(gw.cooldown.until[key])
+			gw.cooldown.mu.Unlock()
+			if remaining < tc.wantMin || remaining > tc.wantMax {
+				t.Errorf("cooldown remaining = %v, want in [%v, %v]", remaining, tc.wantMin, tc.wantMax)
+			}
+
+			skipLine := ""
+			for line := range strings.SplitSeq(logBuf.String(), "\n") {
+				if strings.Contains(line, "skip role=coder target=t1") && strings.Contains(line, "status=429") {
+					skipLine = line
+					break
+				}
+			}
+			if skipLine == "" {
+				t.Fatalf("log missing 429 skip line (got: %s)", logBuf.String())
+			}
+			if !strings.Contains(skipLine, "err=") {
+				t.Errorf("429 skip line missing err= (got: %s)", skipLine)
+			}
+			if tc.snippetWant != "" && !strings.Contains(skipLine, tc.snippetWant) {
+				t.Errorf("429 skip line missing snippet %q (got: %s)", tc.snippetWant, skipLine)
+			}
+		})
+	}
+}
+
+// TestDailyQuota429SnippetCollapse проверяет, что многострочное тело 429
+// схлопывается в одну строку лога и обрезается до maxErrorSnippetRunes.
+func TestDailyQuota429SnippetCollapse(t *testing.T) {
+	body := "quota\nexceeded\nrequests per day\n" + strings.Repeat("x", 300)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, body)
+	}))
+	defer up.Close()
+
+	cfg := Config{Roles: map[string][]Target{"coder": {{Name: "t1", BaseURL: up.URL}}}}
+	gw := newTestGateway(t, cfg)
+
+	var logBuf bytes.Buffer
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(os.Stderr)
+
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"coder"}`))
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	resp.Body.Close()
+
+	skipLine := ""
+	for line := range strings.SplitSeq(logBuf.String(), "\n") {
+		if strings.Contains(line, "skip role=coder target=t1") && strings.Contains(line, "status=429") {
+			skipLine = line
+			break
+		}
+	}
+	if skipLine == "" {
+		t.Fatalf("log missing 429 skip line (got: %s)", logBuf.String())
+	}
+	if !strings.Contains(skipLine, "quota exceeded requests per day") {
+		t.Errorf("multi-line body not collapsed into one line (got: %s)", skipLine)
+	}
+	i := strings.Index(skipLine, `err="`)
+	if i < 0 {
+		t.Fatalf("skip line missing err= fragment (got: %s)", skipLine)
+	}
+	rest := skipLine[i+len(`err="`):]
+	end := strings.LastIndex(rest, `"`)
+	if end < 0 {
+		t.Fatalf("skip line err= fragment not closed (got: %s)", skipLine)
+	}
+	snippet := rest[:end]
+	if n := len([]rune(snippet)); n != maxErrorSnippetRunes {
+		t.Errorf("snippet = %d runes, want exactly %d", n, maxErrorSnippetRunes)
+	}
+}
+
+// TestDailyQuota429Concurrent стреляет параллельными запросами в апстрим с
+// дневной квотой 429: состояние cooldown делится чисто (проверяется под -race).
+func TestDailyQuota429Concurrent(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"message":"requests per day quota exceeded"}}`)
+	}))
+	defer up.Close()
+
+	cfg := Config{Roles: map[string][]Target{"coder": {{Name: "t1", BaseURL: up.URL}}}}
+	gw := newTestGateway(t, cfg)
+	srv := httptest.NewServer(gw)
+	defer srv.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(srv.URL+"/v1/chat/completions", "application/json",
+				strings.NewReader(`{"model":"coder"}`))
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+	}
+	wg.Wait()
+
+	key := targetKey(Target{Name: "t1", BaseURL: up.URL})
+	if !gw.cooldown.active(key) {
+		t.Error("cooldown not set after concurrent daily-quota 429s")
+	}
+}
+
 func TestModelsList(t *testing.T) {
 	cfg := Config{
 		DefaultTarget: Target{Name: "def", BaseURL: "http://127.0.0.1:1/v1"},

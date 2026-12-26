@@ -16,7 +16,7 @@ var (
 			Name: "ai_factory_tasks_total",
 			Help: "Issues processed by the AI pipeline.",
 		},
-		[]string{"repo", "status"}, // status: "success" | "failed" | "no_changes"
+		[]string{"repo", "status"}, // status: "success" | "failed" | "no_changes" | "decomposed"
 	)
 
 	activeTasks = prometheus.NewGauge(

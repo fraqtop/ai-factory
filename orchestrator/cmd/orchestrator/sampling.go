@@ -35,14 +35,15 @@ var defaultRoleSampling = map[string]sampling{
 
 // roleForAgent maps an agent name onto its sampling role: the whole coder
 // ladder (coder, coder-mid, coder-heavy) and the generic fallback share the
-// coder parameters; the reviewer and its RTX fallback share the reviewer
-// parameters. Unknown/custom agents map to themselves so operators can
-// configure them via ROLE_SAMPLING or the override file.
+// coder parameters; the architect and its RTX fallback share the architect
+// parameters, as do the reviewer and its RTX fallback. Unknown/custom agents
+// map to themselves so operators can configure them via ROLE_SAMPLING or the
+// override file.
 func roleForAgent(agent string) string {
 	switch agent {
 	case defaultScoutAgent:
 		return "scout"
-	case defaultArchitectAgent:
+	case defaultArchitectAgent, defaultArchitectFallbackAgent:
 		return "architect"
 	case defaultCoderAgent, coderAgentMid, coderAgentHeavy, defaultFallbackAgent:
 		return "coder"

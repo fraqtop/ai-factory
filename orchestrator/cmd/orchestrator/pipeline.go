@@ -186,6 +186,14 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// the loop's local summary comment is bot-filtered here.
 		if t.externalFeedback != "" {
 			humanFeedback = t.externalFeedback + "\n\n" + humanFeedback
+			// Count the upstream remarks (formatUpstreamFeedback's "- **…"
+			// entries) so the start comment does not report 0 when every remark
+			// came from the external PR/MR.
+			for line := range strings.SplitSeq(t.externalFeedback, "\n") {
+				if strings.HasPrefix(line, "- **") {
+					n++
+				}
+			}
 		}
 		humanFeedback = strings.TrimSpace(humanFeedback)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Доработка по метке ai-revise: подхвачено %d замечаний/ревью человека (PR #%d). Запускаю кодера.", n, prIndex))

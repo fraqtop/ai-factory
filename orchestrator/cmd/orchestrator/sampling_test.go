@@ -13,6 +13,7 @@ func TestRoleForAgent(t *testing.T) {
 	cases := []struct{ agent, role string }{
 		{defaultScoutAgent, "scout"},
 		{defaultArchitectAgent, "architect"},
+		{defaultArchitectFallbackAgent, "architect"},
 		{defaultCoderAgent, "coder"},
 		{coderAgentMid, "coder"},
 		{coderAgentHeavy, "coder"},

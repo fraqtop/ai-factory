@@ -584,6 +584,12 @@ type orchestrator struct {
 	cfg config
 	store
 
+	// stoppedTasksMu serializes every read-modify-write of the stopped-tasks
+	// file: handleQueueStop's load+merge+save and handleQueueResume's initial
+	// read, consumed-task drop and final merge. Without it a parallel
+	// aistop/airesume pair can clobber each other's batch on disk.
+	stoppedTasksMu sync.Mutex
+
 	// botUser is the username owning GiteaToken, resolved at startup. It is
 	// used to skip review requests that would target the PR author (Gitea
 	// rejects "poster of pr can't be reviewer").

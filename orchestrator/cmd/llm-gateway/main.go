@@ -689,12 +689,16 @@ func (g *gateway) tryTarget(w http.ResponseWriter, r *http.Request, model string
 		cooldown := time.Duration(g.cfg.DefaultCooldownSec) * time.Second
 		if bytes.Contains(buf, []byte("FreeUsageLimitError")) {
 			cooldown = time.Duration(g.cfg.FreeLimitCooldownSec) * time.Second
+		} else if bytes.Contains(buf, []byte("requests per day")) || bytes.Contains(buf, []byte("PerDay")) {
+			// Дневная квота исчерпана (например, Gemini "requests per day"):
+			// долгий quota cooldown вместо минутного повтора каждую минуту.
+			cooldown = time.Duration(g.cfg.QuotaCooldownSec) * time.Second
 		} else if d, ok := parseRetryAfter(resp.Header.Get("Retry-After")); ok {
 			cooldown = d
 		}
 		g.cooldown.set(targetKey(t), cooldown)
-		log.Printf("skip role=%s target=%s model=%s status=%d cooldown=%s ms=%d",
-			model, t.Name, sentModel, resp.StatusCode, cooldown, ms)
+		log.Printf("skip role=%s target=%s model=%s status=%d cooldown=%s ms=%d err=%q",
+			model, t.Name, sentModel, resp.StatusCode, cooldown, ms, compactErrorSnippet(buf))
 		return false, resp.StatusCode, buf
 	case resp.StatusCode == http.StatusPaymentRequired:
 		buf, _ := io.ReadAll(io.LimitReader(resp.Body, maxBufferedBody))

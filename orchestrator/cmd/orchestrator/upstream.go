@@ -308,7 +308,21 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 	if err != nil {
 		return "", false, fmt.Errorf("merge-base %s against upstream tip: %w", branch, err)
 	}
-	branchFiles, err := runGit(ctx, token, ws, "diff", "--no-renames", "--name-only", strings.TrimSpace(mbOut)+".."+branch)
+	// git merge-base prints one SHA; take the first non-empty line so stray
+	// blank lines never corrupt the <mergeBase>..branch range.
+	mergeBase := ""
+	for line := range strings.SplitSeq(mbOut, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			mergeBase = line
+			break
+		}
+	}
+	// An empty merge-base would silently widen the diff to "..<branch>" (the
+	// whole repo history) instead of the task-branch changes — refuse it.
+	if mergeBase == "" {
+		return "", false, fmt.Errorf("merge-base %s against upstream tip: empty result", branch)
+	}
+	branchFiles, err := runGit(ctx, token, ws, "diff", "--no-renames", "--name-only", mergeBase+".."+branch)
 	if err != nil {
 		return "", false, fmt.Errorf("list task branch changes: %w", err)
 	}
@@ -1179,12 +1193,12 @@ func (o *orchestrator) syncUpstreamPRs(ctx context.Context) {
 		slog.Warn("upstream sync: upstreams file ignored", "error", err)
 		return
 	}
-	for key, s := range repos {
+	for key := range repos {
 		owner, repo, _ := strings.Cut(key, "/")
 		if owner == "" || repo == "" {
 			continue
 		}
-		o.syncUpstreamRepo(ctx, key, owner, repo, s)
+		o.syncUpstreamRepo(ctx, key, owner, repo)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1192,8 +1206,9 @@ func (o *orchestrator) syncUpstreamPRs(ctx context.Context) {
 }
 
 // syncUpstreamRepo walks the open ai/ PRs of one repo and reconciles each
-// against its upstream PR/MR.
-func (o *orchestrator) syncUpstreamRepo(ctx context.Context, key, owner, repo string, s upstreamRepoSettings) {
+// against its upstream PR/MR. Per-PR settings are re-resolved from the
+// upstreams file inside syncOneUpstreamPR, so no snapshot is passed in.
+func (o *orchestrator) syncUpstreamRepo(ctx context.Context, key, owner, repo string) {
 	gitea, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
 		codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
 	if err != nil {
@@ -1218,7 +1233,7 @@ func (o *orchestrator) syncUpstreamRepo(ctx context.Context, key, owner, repo st
 			if perr != nil || !ok {
 				continue
 			}
-			o.syncOneUpstreamPR(ctx, gitea, api, s, owner, repo, pr, idx)
+			o.syncOneUpstreamPR(ctx, gitea, api, owner, repo, pr, idx)
 			if ctx.Err() != nil {
 				return
 			}
@@ -1231,8 +1246,11 @@ func (o *orchestrator) syncUpstreamRepo(ctx context.Context, key, owner, repo st
 
 // syncOneUpstreamPR reconciles one exported PR: skip when its issue already has
 // a queued/running task, resolve the delivery mode from the issue labels, look
-// up the upstream fate and act on it.
-func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.Client, api *http.Client, s upstreamRepoSettings, owner, repo string, pr *codegitea.PullRequest, idx int64) {
+// up the upstream fate and act on it. The repo settings come from the fresh
+// resolveTaskExport read of the upstreams file — never from the snapshot taken
+// at tick start — so a base_branch/api_base edit between ticks takes effect on
+// the next PR without a restart.
+func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.Client, api *http.Client, owner, repo string, pr *codegitea.PullRequest, idx int64) {
 	stateKey := fmt.Sprintf("%s/%s#%d", owner, repo, idx)
 	if o.store.contains(stateKey) {
 		return
@@ -1254,11 +1272,13 @@ func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.C
 		}
 	}
 	target := resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR)
-	if target.mode != exportPR {
+	// An entry without url resolves a mode but has no remote to query — skip it
+	// exactly like prepareWorkspace and deliverUpstreamAndNotify do.
+	if !target.delivers() || target.mode != exportPR {
 		return
 	}
 	head := upstreamExportBranch(issue.Title, issue.Body, idx)
-	info, err := lookupUpstreamPR(ctx, api, s, owner, repo, head, s.baseBranch())
+	info, err := lookupUpstreamPR(ctx, api, target.settings, owner, repo, head, target.settings.baseBranch())
 	if err != nil {
 		slog.Warn("upstream sync: lookup export PR", "owner", owner, "repo", repo, "issue", idx, "error", err)
 		return
@@ -1272,7 +1292,7 @@ func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.C
 	case "closed":
 		o.finishUpstreamPR(ctx, gitea, owner, repo, pr, idx, info.link, false)
 	case "open":
-		o.reviseFromUpstream(ctx, gitea, api, s, owner, repo, pr, idx, issue, info, target)
+		o.reviseFromUpstream(ctx, gitea, api, target.settings, owner, repo, pr, idx, issue, info, target)
 	}
 }
 
@@ -1282,24 +1302,26 @@ func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.C
 // the source issue is closed too: Gitea's issues "closed" webhook then fires
 // unblockDependents. The state key is dropped either way.
 func (o *orchestrator) finishUpstreamPR(ctx context.Context, gitea *codegitea.Client, owner, repo string, pr *codegitea.PullRequest, idx int64, link string, merged bool) {
-	removeReadyHuman := func(index int64) {
-		labels, _, err := gitea.ListRepoLabels(owner, repo, codegitea.ListLabelsOptions{})
-		if err != nil {
-			slog.Warn("upstream sync: list labels", "owner", owner, "repo", repo, "error", err)
-			return
-		}
+	// Resolve the ready-for-human label ID once: both removals below share it.
+	readyID := int64(0)
+	if labels, _, err := gitea.ListRepoLabels(owner, repo, codegitea.ListLabelsOptions{}); err != nil {
+		slog.Warn("upstream sync: list labels", "owner", owner, "repo", repo, "error", err)
+	} else {
 		for _, l := range labels {
 			if l.Name == labelReadyHuman {
-				// Gitea may reject issue-style label removal on PRs; warn only.
-				if err := removeIssueLabel(ctx, gitea, owner, repo, index, l.ID); err != nil {
-					slog.Warn("upstream sync: remove ready-for-human", "owner", owner, "repo", repo, "index", index, "error", err)
-				}
-				return
+				readyID = l.ID
+				break
 			}
 		}
 	}
-	removeReadyHuman(pr.Index)
-	removeReadyHuman(idx)
+	if readyID > 0 {
+		// Gitea may reject issue-style label removal on PRs; warn only.
+		for _, index := range []int64{pr.Index, idx} {
+			if err := removeIssueLabel(ctx, gitea, owner, repo, index, readyID); err != nil {
+				slog.Warn("upstream sync: remove ready-for-human", "owner", owner, "repo", repo, "index", index, "error", err)
+			}
+		}
+	}
 	if merged {
 		commentIssue(gitea, owner, repo, idx, fmt.Sprintf("✅ Апстрим Pull Request смержен: %s", link))
 	} else {
@@ -1366,9 +1388,11 @@ func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.
 		// that were filtered out (token owner, orchestrator chatter): persist them
 		// so they are never re-fetched. No round is consumed and no task queued.
 		if cursors.issue > st.LastIssueCommentID || cursors.reviewComment > st.LastReviewCommentID || cursors.review > st.LastReviewID {
-			st.LastIssueCommentID = cursors.issue
-			st.LastReviewCommentID = cursors.reviewComment
-			st.LastReviewID = cursors.review
+			// Monotonic per field: an empty thread on one endpoint must never
+			// roll back a cursor saved by an earlier pass.
+			st.LastIssueCommentID = max(st.LastIssueCommentID, cursors.issue)
+			st.LastReviewCommentID = max(st.LastReviewCommentID, cursors.reviewComment)
+			st.LastReviewID = max(st.LastReviewID, cursors.review)
 			o.upstreamStateSet(stateKey, st)
 			slog.Info("upstream sync: cursors advanced without feedback", "owner", owner, "repo", repo, "issue", idx)
 		}
@@ -1406,9 +1430,11 @@ func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.
 	}
 	commentIssue(gitea, owner, repo, idx, "🔁 Замечания из апстримного Pull Request — запускаю доработку.")
 	st.AutoRounds++
-	st.LastIssueCommentID = cursors.issue
-	st.LastReviewCommentID = cursors.reviewComment
-	st.LastReviewID = cursors.review
+	// Monotonic per field (see the empty-feedback branch above): a thread that
+	// came back empty here must not roll back cursors saved earlier.
+	st.LastIssueCommentID = max(st.LastIssueCommentID, cursors.issue)
+	st.LastReviewCommentID = max(st.LastReviewCommentID, cursors.reviewComment)
+	st.LastReviewID = max(st.LastReviewID, cursors.review)
 	o.upstreamStateSet(stateKey, st)
 	slog.Info("upstream sync: revision queued", "owner", owner, "repo", repo, "issue", idx, "pr", pr.Index, "round", st.AutoRounds)
 }

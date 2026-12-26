@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json/v2"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // newQueueCtlTestOrchestrator returns a test orchestrator with a private
@@ -196,6 +204,182 @@ func TestQueueResumeSkipsTrackedKeys(t *testing.T) {
 	}
 }
 
+// TestQueueResumeKeepsOverflowTasks: a task that does not fit into a full
+// queue must release its dedup key, leave Gitea labels untouched (no trigger
+// label echo that could re-queue a degraded payload-built task) and stay in
+// the stopped-tasks file for the next airesume.
+func TestQueueResumeKeepsOverflowTasks(t *testing.T) {
+	var mu sync.Mutex
+	var labelAdds, labelRemoves []string // "<issueIndex>:<labelID>"
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		rest, isIssue := strings.CutPrefix(r.URL.Path, "/api/v1/repos/fraq/demo/issues/")
+		idxStr, op, _ := strings.Cut(rest, "/")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/fraq/demo/labels":
+			_, _ = w.Write([]byte(`[{"id": 1, "name": "` + labelAIPaused + `"}, {"id": 2, "name": "` + labelAISimpleAuto + `"}]`))
+		case isIssue && r.Method == http.MethodPost && op == "labels":
+			var opt struct {
+				Labels []int64 `json:"labels"`
+			}
+			_ = json.UnmarshalRead(r.Body, &opt)
+			n, _ := strconv.Atoi(idxStr)
+			mu.Lock()
+			for _, id := range opt.Labels {
+				labelAdds = append(labelAdds, fmt.Sprintf("%d:%d", n, id))
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`[]`))
+		case isIssue && r.Method == http.MethodDelete && strings.HasPrefix(op, "labels/"):
+			n, _ := strconv.Atoi(idxStr)
+			id, _ := strconv.Atoi(strings.TrimPrefix(op, "labels/"))
+			mu.Lock()
+			labelRemoves = append(labelRemoves, fmt.Sprintf("%d:%d", n, id))
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(gitea.Close)
+
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.StoppedTasksFile = filepath.Join(t.TempDir(), "stopped-tasks.json")
+
+	// Fill the queue leaving exactly one slot: the first stopped task fits,
+	// the second overflows.
+	for i := range taskQueueBuffer - 1 {
+		o.taskQueue <- queueTask(fmt.Sprintf("fraq/demo#%d", 100+i), "fraq", "demo", int64(100+i))
+	}
+	fits, overflow := queueTask("fraq/demo#8", "fraq", "demo", 8), queueTask("fraq/demo#9", "fraq", "demo", 9)
+	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, []task{fits, overflow}); err != nil {
+		t.Fatalf("seed stopped file: %v", err)
+	}
+
+	rec := callQueueResume(o)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("queue resume: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "queue resumed: 1 task(s) re-queued, 1 skipped") {
+		t.Errorf("queue resume body: got %q", rec.Body.String())
+	}
+
+	// The fitting task is queued with its full struct and holds its dedup key.
+	var last task
+	for len(o.taskQueue) > 0 {
+		last = <-o.taskQueue
+	}
+	if !reflect.DeepEqual(last, fits) {
+		t.Errorf("queued task mismatch:\n got %+v\nwant %+v", last, fits)
+	}
+	if !o.store.contains(fits.key) {
+		t.Error("dedup key of the re-queued task was released")
+	}
+
+	// The overflowing task released its key and stayed in the stopped file.
+	if o.store.contains(overflow.key) {
+		t.Error("overflow task kept its dedup key")
+	}
+	got, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	if err != nil {
+		t.Fatalf("load stopped tasks: %v", err)
+	}
+	if len(got) != 1 || got[0].key != overflow.key {
+		t.Errorf("stopped file: got %+v, want only %s", got, overflow.key)
+	}
+
+	mu.Lock()
+	adds, removes := slices.Clone(labelAdds), slices.Clone(labelRemoves)
+	mu.Unlock()
+	if !slices.Contains(adds, "8:2") {
+		t.Errorf("re-queued task must get its trigger label back, adds = %v", adds)
+	}
+	for _, entry := range append(adds, removes...) {
+		if strings.HasPrefix(entry, "9:") {
+			t.Errorf("overflow task issue #9 must not be touched by resume, got %s", entry)
+		}
+	}
+}
+
+// TestQueueResumeParallelStopNotClobbered: a handleQueueStop that runs while
+// handleQueueResume is blocked in wg.Wait() persists its drained batch to the
+// stopped-tasks file; the resume's final write must merge with the on-disk
+// contents instead of overwriting (or deleting) them.
+func TestQueueResumeParallelStopNotClobbered(t *testing.T) {
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/fraq/demo/labels":
+			_, _ = w.Write([]byte(`[{"id": 1, "name": "` + labelAIPaused + `"}, {"id": 2, "name": "` + labelAISimpleAuto + `"}, {"id": 3, "name": "` + labelAIInProgress + `"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/fraq/demo/issues/9":
+			_, _ = w.Write([]byte(`{"number": 9, "labels": []}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/fraq/demo/issues/8/comments":
+			// Hold only the resume's own "▶️ снята с паузы" comment so the resume
+			// sits in wg.Wait() while the test runs a parallel queue stop. The
+			// stop's "⏸️ на паузу" notice has a different body and goes through
+			// immediately — gating every comment here would deadlock the stop
+			// behind the same gate (sync.Once blocks later callers too).
+			body, _ := io.ReadAll(r.Body)
+			if bytes.Contains(body, []byte("▶")) {
+				close(blocked)
+				<-release
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id": 1}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(gitea.Close)
+
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.StoppedTasksFile = filepath.Join(t.TempDir(), "stopped-tasks.json")
+
+	a := queueTask("fraq/demo#8", "fraq", "demo", 8)
+	if err := saveStoppedTasks(o.cfg.StoppedTasksFile, []task{a}); err != nil {
+		t.Fatalf("seed stopped file: %v", err)
+	}
+
+	resumeDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() { resumeDone <- callQueueResume(o) }()
+
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("resume never reached the blocking comment")
+	}
+	// A parallel aistop drains the re-queued task plus a fresh one and persists
+	// both while the resume is still in wg.Wait().
+	b := queueTask("fraq/demo#9", "fraq", "demo", 9)
+	o.taskQueue <- b
+	if rec := callQueueStop(o); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "queue stopped: 2") {
+		t.Fatalf("queue stop: got %d %q, want 200 with 2 stopped", rec.Code, rec.Body.String())
+	}
+	close(release)
+
+	rec := <-resumeDone
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "1 task(s) re-queued, 0 skipped") {
+		t.Fatalf("queue resume: got %d %q, want 200 with 1 re-queued", rec.Code, rec.Body.String())
+	}
+	got, err := loadStoppedTasks(o.cfg.StoppedTasksFile)
+	if err != nil {
+		t.Fatalf("load stopped tasks: %v", err)
+	}
+	keys := make([]string, 0, len(got))
+	for _, tk := range got {
+		keys = append(keys, tk.key)
+	}
+	slices.Sort(keys)
+	if !slices.Equal(keys, []string{"fraq/demo#8", "fraq/demo#9"}) {
+		t.Errorf("stopped file after parallel stop: got %v, want both tasks kept", keys)
+	}
+	if len(o.taskQueue) != 0 {
+		t.Errorf("queue not drained by the parallel stop: %d remaining", len(o.taskQueue))
+	}
+}
+
 func TestQueueResumeNothingToResume(t *testing.T) {
 	o := newQueueCtlTestOrchestrator(t)
 	rec := callQueueResume(o)
@@ -220,5 +404,31 @@ func TestStoppedTaskRoundTrip(t *testing.T) {
 	out := toStoppedTask(in).task()
 	if !reflect.DeepEqual(in, out) {
 		t.Errorf("stopped-task round trip mismatch:\n got %+v\nwant %+v", out, in)
+	}
+}
+
+// TestSaveStoppedTasksAtomicNoTempLeftovers: the atomic write renames its temp
+// file over the target and leaves nothing behind in the directory, and the
+// batch reads back intact through loadStoppedTasks.
+func TestSaveStoppedTasksAtomicNoTempLeftovers(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stopped-tasks.json")
+	in := []task{queueTask("fraq/demo#8", "fraq", "demo", 8), queueTask("fraq/other#9", "fraq", "other", 9)}
+	if err := saveStoppedTasks(path, in); err != nil {
+		t.Fatalf("save stopped tasks: %v", err)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(dir, ".stopped-tasks-*.json"))
+	if err != nil {
+		t.Fatalf("glob temp files: %v", err)
+	}
+	if len(leftovers) != 0 {
+		t.Errorf("temp files left behind: %v", leftovers)
+	}
+	got, err := loadStoppedTasks(path)
+	if err != nil {
+		t.Fatalf("load stopped tasks: %v", err)
+	}
+	if !reflect.DeepEqual(got, in) {
+		t.Errorf("round trip mismatch:\n got %+v\nwant %+v", got, in)
 	}
 }
