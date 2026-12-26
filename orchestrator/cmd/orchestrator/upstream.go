@@ -136,6 +136,32 @@ func resolveTaskExport(file, repoKey string, hasLocalOnly, hasPushMain, hasUpstr
 	}
 }
 
+// refreshTaskExport re-resolves the task's delivery mode from the issue's live
+// labels: two label clicks arrive as separate webhooks, so the export captured
+// at queue time can be stale (ai-upstream-pr added right after the trigger),
+// and a delivery-label change while the task runs must take effect too. A
+// failed fetch is fail-open: log and keep the fallback so the pipeline never
+// dies on a Gitea hiccup.
+func (o *orchestrator) refreshTaskExport(client *codegitea.Client, owner, repo string, index int64, fallback exportTarget) exportTarget {
+	issue, _, err := client.GetIssue(owner, repo, index)
+	if err != nil {
+		slog.Warn("refresh task export: fetch issue", "owner", owner, "repo", repo, "issue", index, "error", err)
+		return fallback
+	}
+	hasLocalOnly, hasPushMain, hasUpstreamPR := false, false, false
+	for _, l := range issue.Labels {
+		switch l.Name {
+		case labelAILocalOnly:
+			hasLocalOnly = true
+		case labelAIPushMain:
+			hasPushMain = true
+		case labelAIUpstreamPR:
+			hasUpstreamPR = true
+		}
+	}
+	return resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR)
+}
+
 // loadUpstreamReposFile reads the upstreams JSON file ({"owner/repo":{...}},
 // partial fields allowed; base_branch defaults to "main", default_export to
 // "none"). A missing file is inert (nil, nil); malformed JSON, entries with an

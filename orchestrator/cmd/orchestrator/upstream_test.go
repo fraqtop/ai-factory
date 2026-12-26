@@ -124,6 +124,51 @@ func TestResolveTaskExportNoEntry(t *testing.T) {
 	}
 }
 
+// TestRefreshTaskExport: delivery labels clicked after the webhook captured the
+// export must win on re-resolve; a failed fetch keeps the fallback untouched.
+func TestRefreshTaskExport(t *testing.T) {
+	var (
+		labelsJSON string
+		fail       bool
+	)
+	srv := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		if fail {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"number":7,"labels":`+labelsJSON+`}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	o := newDepTestOrchestrator(t, srv.URL)
+	o.cfg.UpstreamsFile = writeUpstreamsFile(t, `{"f/r": {"provider": "github", "url": "https://github.com/f/r.git"}}`)
+	client, err := codegitea.NewClient(srv.URL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	// ai-upstream-pr added after the trigger webhook: the stale exportNone
+	// fallback must be replaced by a delivering PR mode.
+	labelsJSON = `[{"id":13,"name":"ai-upstream-pr"}]`
+	if got := o.refreshTaskExport(client, "f", "r", 7, exportTarget{mode: exportNone}); got.mode != exportPR || !got.delivers() {
+		t.Errorf("ai-upstream-pr label: got (%q, delivers=%v), want pr", got.mode, got.delivers())
+	}
+
+	// ai-local-only clicked over an already-resolved PR fallback wins.
+	labelsJSON = `[{"id":14,"name":"ai-local-only"}]`
+	if got := o.refreshTaskExport(client, "f", "r", 7, exportTarget{mode: exportPR}); got.mode != exportNone {
+		t.Errorf("ai-local-only label: got %q, want none", got.mode)
+	}
+
+	// A failed fetch is fail-open: the fallback survives untouched.
+	fail = true
+	fallback := exportTarget{mode: exportPushMain, settings: upstreamRepoSettings{URL: "https://github.com/f/r.git"}}
+	if got := o.refreshTaskExport(client, "f", "r", 7, fallback); got != fallback {
+		t.Errorf("fetch error: got %+v, want fallback %+v", got, fallback)
+	}
+}
+
 func TestGitURLTokenInjection(t *testing.T) {
 	s := upstreamRepoSettings{URL: "https://github.com/o/r.git"}
 	if got := s.gitURL("secret"); got != "https://secret@github.com/o/r.git" {

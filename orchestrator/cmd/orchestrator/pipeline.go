@@ -208,7 +208,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		slog.Warn("start comment failed", "error", err)
 	}
 
-	// 2. Prepare the workspace.
+	// 2. Prepare the workspace. Re-resolve the delivery mode from the live
+	// labels first: a delivery label clicked right after the trigger (a second
+	// webhook the queue-time snapshot missed) must already enable
+	// syncUpstreamBaseBranch and the ff-only upstream->main mirror here.
+	t.export = o.refreshTaskExport(client, owner, repo, index, t.export)
 	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, index, t.export)
 	if err != nil {
 		return outcomeNone, fmt.Errorf("prepare workspace: %w", err)
@@ -560,6 +564,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			// autoMerge=false (ready-for-human). A sync error never kills the
 			// task: finalize's merge fallback hands the PR to a human if the
 			// merge cannot proceed.
+			// Re-resolve the delivery mode from the live labels once more: a
+			// delivery label added while coder/reviewer ran must reset
+			// autoMerge, sync the upstream base and rebase onto it before
+			// finalize receives the fresh t.export.
+			t.export = o.refreshTaskExport(client, owner, repo, index, t.export)
 			// pr mode never auto-merges the local PR (finalize forces this off
 			// too): reset it here so that ai-auto + ai-upstream-pr together still
 			// sync and rebase onto the upstream tip, and no CI poll runs for an
