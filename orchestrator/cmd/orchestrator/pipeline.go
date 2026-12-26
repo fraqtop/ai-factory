@@ -232,6 +232,13 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	if err != nil {
 		return outcomeNone, fmt.Errorf("git rev-parse HEAD^{tree} (task start): %w", err)
 	}
+	// Revision tasks review only the delta made since this task started (the
+	// branch already carries previously approved commits), so remember the
+	// starting commit for collectReviewDeltaDiff.
+	taskStartSHA, err := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "HEAD")
+	if err != nil {
+		return outcomeNone, fmt.Errorf("git rev-parse HEAD (task start): %w", err)
+	}
 
 	// 4. + 5. Scout, architect, then the coder/reviewer loop.
 	for iteration := 1; iteration <= o.cfg.MaxReviewLoops; iteration++ {
@@ -446,18 +453,24 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		// a pre-collected diff so it can judge immediately instead of exploring the
 		// repository itself. From iteration 2 on, the diff is the delta since the
 		// previous reviewed commit; collectReviewDeltaDiff falls back to the full
-		// branch diff when that commit is not resolvable.
+		// branch diff when that commit is not resolvable. Revision tasks (ai-revise)
+		// review only the delta made since the task started: the branch was already
+		// reviewed and approved before this task, and a full re-review burns the
+		// reviewer's step budget on unchanged code (issue #45 incident).
 		var diffCtx string
-		if iteration > 1 && prevReviewedSHA != "" {
+		switch {
+		case iteration > 1 && prevReviewedSHA != "":
 			diffCtx = collectReviewDeltaDiff(ctx, o.cfg.GiteaToken, ws, prevReviewedSHA)
-		} else {
+		case isRevision:
+			diffCtx = collectReviewDeltaDiff(ctx, o.cfg.GiteaToken, ws, taskStartSHA)
+		default:
 			diffCtx = collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
 		}
 		designIntent := designPlan
 		if strings.TrimSpace(designIntent) == "" && humanFeedback != "" {
 			designIntent = "Human revision requests:\n" + humanFeedback
 		}
-		revBrief := buildReviewerBrief(index, title, body, designIntent, diffCtx, conventions, previousReviewFindings, iteration)
+		revBrief := buildReviewerBrief(index, title, body, designIntent, diffCtx, conventions, previousReviewFindings, iteration, isRevision)
 		// Post the stage transition unconditionally: CI may be absent, timed out
 		// or have failed to poll, and without this comment the task looks stalled
 		// until the reviewer's first heartbeat or verdict.

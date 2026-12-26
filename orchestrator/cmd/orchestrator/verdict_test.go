@@ -166,7 +166,7 @@ func TestFormatCoderReportComment(t *testing.T) {
 }
 
 func TestBuildReviewerBrief(t *testing.T) {
-	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "", "Diff stat:\n main.go | 2 +-\n", "", "", 1)
+	brief := buildReviewerBrief(9, "Fix the parser", "The parser panics on empty input.", "", "Diff stat:\n main.go | 2 +-\n", "", "", 1, false)
 	for _, want := range []string{
 		"Issue #9: Fix the parser",
 		"The parser panics on empty input.",
@@ -196,20 +196,46 @@ func TestBuildReviewerBrief(t *testing.T) {
 // the architect's design intent on every iteration and previous findings on
 // re-review iterations only.
 func TestBuildReviewerBriefDesignIntentAndFindings(t *testing.T) {
-	first := buildReviewerBrief(9, "Fix parser", "Body", "Design intent marker", "diff", "", "earlier finding", 1)
+	first := buildReviewerBrief(9, "Fix parser", "Body", "Design intent marker", "diff", "", "earlier finding", 1, false)
 	if !strings.Contains(first, "Design intent (architect plan") || !strings.Contains(first, "Design intent marker") {
 		t.Error("reviewer brief must contain the design intent")
 	}
 	if strings.Contains(first, "Findings from the previous review iteration") {
 		t.Error("iteration 1 must not carry previous findings")
 	}
-	second := buildReviewerBrief(9, "Fix parser", "Body", "Design intent marker", "diff", "", "Finding A: x.go:1 broken", 2)
+	second := buildReviewerBrief(9, "Fix parser", "Body", "Design intent marker", "diff", "", "Finding A: x.go:1 broken", 2, false)
 	if !strings.Contains(second, "Findings from the previous review iteration") || !strings.Contains(second, "Finding A: x.go:1 broken") {
 		t.Error("iteration > 1 must carry the previous iteration's findings")
 	}
-	noPlan := buildReviewerBrief(9, "Fix parser", "Body", "   ", "diff", "", "", 1)
+	noPlan := buildReviewerBrief(9, "Fix parser", "Body", "   ", "diff", "", "", 1, false)
 	if !strings.Contains(noPlan, "no architect plan was produced") {
 		t.Error("empty design plan must produce the fallback note")
+	}
+}
+// TestBuildReviewerBriefRevisionScope asserts that the ai-revise brief drops the
+// full issue body and scopes the review to the human feedback delta (issue #45
+// incident: a full re-review of an already-approved branch burned the reviewer's
+// step budget and produced an empty REQUEST CHANGES verdict).
+func TestBuildReviewerBriefRevisionScope(t *testing.T) {
+	brief := buildReviewerBrief(45, "Expand fast role", "FULL ISSUE BODY MARKER", "Human revision requests:\n- rename raw to rawLog", "Diff stat:\n fast_llm.go | 4 +-\n", "", "", 1, true)
+	for _, want := range []string{
+		"Issue #45: Expand fast role — REVISION TASK",
+		"Human revision requests:",
+		"Do not re-review the whole issue",
+	} {
+		if !strings.Contains(brief, want) {
+			t.Errorf("revision brief must mention %q", want)
+		}
+	}
+	if strings.Contains(brief, "FULL ISSUE BODY MARKER") {
+		t.Error("revision brief must not embed the full issue body")
+	}
+	plain := buildReviewerBrief(45, "Expand fast role", "FULL ISSUE BODY MARKER", "", "diff", "", "", 1, false)
+	if !strings.Contains(plain, "FULL ISSUE BODY MARKER") {
+		t.Error("non-revision brief must embed the issue body")
+	}
+	if strings.Contains(plain, "REVISION TASK") {
+		t.Error("non-revision brief must not carry the revision scope block")
 	}
 }
 
@@ -226,7 +252,7 @@ func TestBriefHandoffCaps(t *testing.T) {
 	if !strings.Contains(coder, planTruncatedNote) || strings.Contains(coder, bigPlan) {
 		t.Error("oversized design plan must be capped in the coder brief")
 	}
-	reviewer := buildReviewerBrief(1, "T", "B", bigPlan, "diff", "", "", 1)
+	reviewer := buildReviewerBrief(1, "T", "B", bigPlan, "diff", "", "", 1, false)
 	if !strings.Contains(reviewer, planTruncatedNote) || strings.Contains(reviewer, bigPlan) {
 		t.Error("oversized design plan must be capped in the reviewer brief")
 	}
@@ -236,7 +262,7 @@ func TestBriefHandoffCaps(t *testing.T) {
 		t.Error("oversized transient feedback must be capped in the coder brief")
 	}
 	bigFindings := strings.Repeat("g", maxFeedbackRunes+500)
-	reviewer = buildReviewerBrief(1, "T", "B", "plan", "diff", "", bigFindings, 2)
+	reviewer = buildReviewerBrief(1, "T", "B", "plan", "diff", "", bigFindings, 2, false)
 	if !strings.Contains(reviewer, findingsTruncatedNote) || strings.Contains(reviewer, bigFindings) {
 		t.Error("oversized previous findings must be capped in the reviewer brief")
 	}
@@ -409,7 +435,7 @@ func TestBriefHeadersStayCompact(t *testing.T) {
 		"scout":     headerBefore(buildScoutBrief(1, "T", "B", "", ""), "\n\nTask to investigate:"),
 		"architect": headerBefore(buildArchitectBrief(1, "T", "B", "", "", ""), "\n\nTask:"),
 		"coder":     headerBefore(buildCoderBrief(1, "T", "B", "", "", "", defaultCoderAgent), "\n\nTask:"),
-		"reviewer":  headerBefore(buildReviewerBrief(1, "T", "B", "", "", "", "", 1), "\n\nTask:"),
+		"reviewer":  headerBefore(buildReviewerBrief(1, "T", "B", "", "", "", "", 1, false), "\n\nTask:"),
 	}
 	for name, header := range briefs {
 		if n := len(header); n >= 900 {
@@ -460,7 +486,7 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
 		"decompose": buildDecomposeBrief(1, "Title", "Body", "demo", "", "Plan", "partial", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
-		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1, false),
 	}
 	for name, brief := range briefs {
 		if strings.ContainsFunc(brief, func(r rune) bool { return unicode.Is(unicode.Cyrillic, r) }) {
@@ -481,7 +507,7 @@ func TestAgentBriefsMentionCodeSearch(t *testing.T) {
 		"scout":     buildScoutBrief(1, "Title", "Body", "demo", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "demo", "Scout context", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "Plan", "feedback", "", defaultCoderAgent),
-		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "diff context", "", "", 1, false),
 	}
 	for name, brief := range briefs {
 		if !strings.Contains(brief, "search_codebase") {
@@ -507,7 +533,7 @@ func TestAgentBriefsEmptyInputsOmitBareSearch(t *testing.T) {
 		"scout":     buildScoutBrief(1, "Title", "Body", "", ""),
 		"architect": buildArchitectBrief(1, "Title", "Body", "", "", ""),
 		"coder":     buildCoderBrief(1, "Title", "Body", "", "", "", defaultCoderAgent),
-		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "", "", "", 1),
+		"reviewer":  buildReviewerBrief(1, "Title", "Body", "", "", "", "", 1, false),
 	}
 	for name, brief := range briefs {
 		if strings.TrimSpace(brief) == "" {
@@ -654,8 +680,8 @@ func TestReadOnlyRolesDenyBashAndCapSteps(t *testing.T) {
 		{"scout.md", "llm-gateway/scout", 15},
 		{"architect.md", "llm-gateway/architect", 10},
 		{"architect-fallback.md", "llm-gateway/architect-fallback", 20},
-		{"reviewer.md", "llm-gateway/reviewer", 15},
-		{"reviewer-fallback.md", "llm-gateway/reviewer-fallback", 15},
+		{"reviewer.md", "llm-gateway/reviewer", 20},
+		{"reviewer-fallback.md", "llm-gateway/reviewer-fallback", 20},
 	}
 	for _, role := range roles {
 		t.Run(role.file, func(t *testing.T) {

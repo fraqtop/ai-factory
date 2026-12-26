@@ -3,7 +3,7 @@ description: Fallback code reviewer on RTX Tiel Coder. Inspects diffs for correc
 mode: subagent
 model: llm-gateway/reviewer-fallback
 color: "#ffa94d"
-steps: 15
+steps: 20
 permissions:
   - action: bash
     resource: "*"

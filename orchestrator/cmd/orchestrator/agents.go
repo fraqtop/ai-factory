@@ -921,7 +921,13 @@ func truncateDiffAtHunk(diff string, maxRunes int) (string, bool) {
 // follows the prefix-cache scheme: static instructions, then
 // repository conventions, then the task, then design intent and previous
 // findings, and only at the end the diff and the re-iteration note.
-func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conventions, previousFindings string, iteration int) string {
+//
+// revision marks an ai-revise task: the branch was already reviewed and approved
+// before this task, so the brief drops the full issue body and scopes the review
+// to the human feedback items inside the delta diff (issue #45 incident: a full
+// re-review burned the reviewer's step budget and produced an empty REQUEST
+// CHANGES verdict).
+func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conventions, previousFindings string, iteration int, revision bool) string {
 	diffBlock := strings.TrimSpace(diffContext)
 	if diffBlock == "" {
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
@@ -932,7 +938,12 @@ Write the entire review in English; follow your role instructions for the checkl
 	if conventions != "" {
 		b += "\n\nRepository conventions & architecture:\n" + conventions
 	}
-	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s", index, title, body)
+	if revision {
+		b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s — REVISION TASK (human feedback on an already-reviewed PR).\n", index, title)
+		b += "\nThe branch was reviewed and approved before this task; the diff below covers only changes made since the task started. Judge whether the human revision requests (design intent) are addressed by this delta. Do not re-review the whole issue or unchanged code; raise findings only inside the delta when they block the requested changes.\n"
+	} else {
+		b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s", index, title, body)
+	}
 	if plan := strings.TrimSpace(designPlan); plan != "" {
 		b += "\n\nDesign intent (architect plan — judge the implementation against it):\n" + capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
 	} else {

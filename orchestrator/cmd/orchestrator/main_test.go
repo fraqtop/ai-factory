@@ -1685,7 +1685,7 @@ func TestCollectReviewDeltaDiff(t *testing.T) {
 // back into the brief; the brief keeps only task data and the compact role
 // header.
 func TestBuildReviewerBriefChecklist(t *testing.T) {
-	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "", "Diff stat:\n csv.go | 3 +++\n", "", "", 1)
+	brief := buildReviewerBrief(7, "Add export", "Export CSV bodies.", "", "Diff stat:\n csv.go | 3 +++\n", "", "", 1, false)
 	for _, want := range []string{
 		"Issue #7: Add export",
 		"Export CSV bodies.",
@@ -1716,11 +1716,11 @@ func TestBuildReviewerBriefChecklist(t *testing.T) {
 // TestBuildReviewerBriefIterationFocus asserts that iteration > 1 adds the
 // re-review focus (verify fixes, no new bugs/workarounds, no endless nits).
 func TestBuildReviewerBriefIterationFocus(t *testing.T) {
-	first := buildReviewerBrief(1, "T", "B", "", "diff", "", "", 1)
+	first := buildReviewerBrief(1, "T", "B", "", "diff", "", "", 1, false)
 	if strings.Contains(first, "previous iteration") {
 		t.Error("iteration 1 must not mention the previous iteration")
 	}
-	second := buildReviewerBrief(2, "T", "B", "", "diff", "", "", 2)
+	second := buildReviewerBrief(2, "T", "B", "", "diff", "", "", 2, false)
 	for _, want := range []string{"Iteration 2", "previous iteration's findings", "nits"} {
 		if !strings.Contains(second, want) {
 			t.Errorf("iteration > 1 brief must mention %q", want)
@@ -1731,7 +1731,7 @@ func TestBuildReviewerBriefIterationFocus(t *testing.T) {
 // TestBuildReviewerBriefEmptyDiff asserts the fallback note when no diff could
 // be collected (e.g. git refs unavailable).
 func TestBuildReviewerBriefEmptyDiff(t *testing.T) {
-	brief := buildReviewerBrief(3, "T", "B", "", "   ", "", "", 1)
+	brief := buildReviewerBrief(3, "T", "B", "", "   ", "", "", 1, false)
 	if !strings.Contains(brief, "No pre-collected diff is available") {
 		t.Error("empty diffContext must produce the fallback note")
 	}
@@ -1799,7 +1799,7 @@ func TestBriefsEmbedConventions(t *testing.T) {
 		buildScoutBrief(1, "T", "B", "demo", conv),
 		buildArchitectBrief(1, "T", "B", "demo", "ctx", conv),
 		buildCoderBrief(1, "T", "B", "plan", "", conv, defaultCoderAgent),
-		buildReviewerBrief(1, "T", "B", "", "diff", conv, "", 1),
+		buildReviewerBrief(1, "T", "B", "", "diff", conv, "", 1, false),
 	}
 	for i, brief := range withConv {
 		if !strings.Contains(brief, "Repository conventions & architecture:\n"+conv) {
@@ -1810,7 +1810,7 @@ func TestBriefsEmbedConventions(t *testing.T) {
 		buildScoutBrief(1, "T", "B", "demo", ""),
 		buildArchitectBrief(1, "T", "B", "demo", "ctx", ""),
 		buildCoderBrief(1, "T", "B", "plan", "", "", defaultCoderAgent),
-		buildReviewerBrief(1, "T", "B", "", "diff", "", "", 1),
+		buildReviewerBrief(1, "T", "B", "", "diff", "", "", 1, false),
 	}
 	for i, brief := range without {
 		if strings.Contains(brief, "Repository conventions") {

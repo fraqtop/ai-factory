@@ -3,7 +3,7 @@ description: Code reviewer. Inspects diffs and changesets for potential problems
 mode: subagent
 model: llm-gateway/reviewer
 color: "#ffa94d"
-steps: 15
+steps: 20
 permissions:
   - action: bash
     resource: "*"
