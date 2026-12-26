@@ -43,8 +43,41 @@ const (
 
 	// maxInputRunes caps each message content before marshalling so the JSON body
 	// stays well under MaxRequestBodyBytes even after JSON escaping.
-	maxInputRunes = 10000
+	maxInputRunes = 6000
 )
+
+// fastTransport is shared across calls so each request reuses pooled
+// connections instead of allocating a fresh transport (and leaking idle ones).
+var fastTransport = func() *http.Transport {
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		return t.Clone()
+	}
+	return &http.Transport{}
+}()
+
+// chatCompletionsURL turns a gateway base URL into the chat-completions
+// endpoint. A blank or "off" value disables the helper (returns "").
+func chatCompletionsURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	for {
+		trimmed := strings.TrimSpace(strings.TrimRight(s, "/"))
+		if trimmed == s {
+			break
+		}
+		s = trimmed
+	}
+	if s == "" || strings.EqualFold(s, "off") {
+		return ""
+	}
+	switch {
+	case strings.HasSuffix(s, "/chat/completions"):
+		return s
+	case strings.HasSuffix(s, "/v1"):
+		return s + "/chat/completions"
+	default:
+		return s + "/v1/chat/completions"
+	}
+}
 
 // Call sends a chat-completions request to the gateway at gatewayURL using the
 // cloud-only "fast" role. system and prompt become the system and user
@@ -55,7 +88,8 @@ const (
 // A blank gatewayURL disables the call outright (returns the default): the
 // caller is never asked to touch the network when the gateway is unavailable.
 func Call(ctx context.Context, gatewayURL, system, prompt string) (text string, ok bool) {
-	if gatewayURL == "" {
+	endpoint := chatCompletionsURL(gatewayURL)
+	if endpoint == "" {
 		return DeterministicDefault, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
@@ -87,13 +121,13 @@ func Call(ctx context.Context, gatewayURL, system, prompt string) (text string, 
 		return DeterministicDefault, false
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return DeterministicDefault, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := (&http.Client{Timeout: Timeout}).Do(req)
+	resp, err := (&http.Client{Timeout: Timeout, Transport: fastTransport}).Do(req)
 	if err != nil {
 		return DeterministicDefault, false
 	}

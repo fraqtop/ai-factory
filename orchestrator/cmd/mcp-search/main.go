@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -26,9 +27,17 @@ import (
 )
 
 func main() {
+	gatewayDefault := "http://127.0.0.1:8318"
+	if v, ok := os.LookupEnv("LLM_GATEWAY_URL"); ok {
+		if v == "" || strings.EqualFold(v, "off") {
+			gatewayDefault = ""
+		} else {
+			gatewayDefault = v
+		}
+	}
 	ollamaURL := flag.String("ollama-url", codesearch.DefaultOllamaURL, "Ollama embeddings endpoint")
 	dbURL := flag.String("database-url", codesearch.DefaultDatabaseURL, "PostgreSQL connection URL")
-	llmGatewayURL := flag.String("llm-gateway-url", "http://127.0.0.1:8318", "LLM gateway URL for the cloud-only fast role (query expansion; empty disables)")
+	llmGatewayURL := flag.String("llm-gateway-url", gatewayDefault, "LLM gateway URL for the cloud-only fast role (query expansion; empty disables)")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))

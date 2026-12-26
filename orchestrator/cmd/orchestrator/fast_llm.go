@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"ai-factory/internal/fastllm"
 )
+
+var commitSubjectRe = regexp.MustCompile(`^(feat|fix|refactor|test|docs|chore|perf)(\([a-z0-9_.-]+\))?: .+$`)
 
 // Fast-LLM integration for the cloud-only "fast" role (Groq + gemini-3-5-flash-
 // lite). Everything here is best-effort and fail-open: on any failure the helper
@@ -33,12 +36,30 @@ func callFastLLM(ctx context.Context, gatewayURL, system, prompt string) (string
 // when the gateway is unavailable or the call fails. The fallback is the
 // pre-existing behaviour, so an unavailable gateway never changes the outcome.
 func parseVerdictWithFallback(ctx context.Context, gatewayURL, raw string) verdict {
-	if gatewayURL != "" {
-		if out, ok := callFastLLM(ctx, gatewayURL, verdictSystemPrompt, raw); ok {
-			return parseVerdict(out)
-		}
+	upper := strings.ToUpper(raw)
+	switch {
+	case strings.Contains(upper, "REQUEST CHANGES"):
+		return vRequestChanges
+	case strings.Contains(upper, "APPROVE WITH NITS"):
+		return vApprovedNits
+	case strings.Contains(upper, "APPROVE"):
+		return vApproved
 	}
-	return parseVerdict(raw)
+	if strings.TrimSpace(raw) == "" {
+		return vRequestChanges
+	}
+	out, ok := callFastLLM(ctx, gatewayURL, verdictSystemPrompt, raw)
+	if !ok {
+		return vRequestChanges
+	}
+	switch strings.ToUpper(strings.TrimSpace(out)) {
+	case "APPROVE":
+		return vApproved
+	case "APPROVE WITH NITS":
+		return vApprovedNits
+	default:
+		return vRequestChanges
+	}
 }
 
 // summarizeChangeForHumans asks the fast role for a short human-readable summary
@@ -79,7 +100,7 @@ func generateCommitMessage(ctx context.Context, gatewayURL string, index int64, 
 	if i := strings.IndexByte(msg, '\n'); i >= 0 {
 		msg = strings.TrimSpace(msg[:i])
 	}
-	if msg == "" {
+	if msg == "" || len(msg) > 72 || !commitSubjectRe.MatchString(msg) {
 		return generic
 	}
 	return msg

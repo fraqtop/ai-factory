@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -80,9 +81,11 @@ func TestCallSendsFastRoleNoToolsLowTemp(t *testing.T) {
 		gotModel    string
 		gotHasTools bool
 		gotTemp     float64
+		gotPath     string
 		body        []byte
 	)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
 		body, _ = io.ReadAll(r.Body)
 		var req struct {
 			Model       string  `json:"model"`
@@ -101,6 +104,9 @@ func TestCallSendsFastRoleNoToolsLowTemp(t *testing.T) {
 	if _, ok := fastllm.Call(context.Background(), srv.URL, "", "prompt"); !ok {
 		t.Fatal("Call = ok=false, want true")
 	}
+	if gotPath != "/v1/chat/completions" {
+		t.Errorf("path = %q, want %q", gotPath, "/v1/chat/completions")
+	}
 	if gotModel != "fast" {
 		t.Errorf("model = %q, want %q", gotModel, "fast")
 	}
@@ -109,6 +115,48 @@ func TestCallSendsFastRoleNoToolsLowTemp(t *testing.T) {
 	}
 	if gotTemp != fastllm.Temperature {
 		t.Errorf("temperature = %v, want %v", gotTemp, fastllm.Temperature)
+	}
+}
+
+func TestCallEndpointPathVariants(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	cases := []struct {
+		name string
+		url  string
+	}{
+		{"bare host", srv.URL},
+		{"trailing slashes", srv.URL + " ///"},
+		{"v1 suffix", srv.URL + "/v1"},
+		{"v1 trailing slash", srv.URL + "/v1/"},
+		{"full chat completions", srv.URL + "/v1/chat/completions"},
+		{"full chat completions slash", srv.URL + "/v1/chat/completions/"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPath = ""
+			if got, ok := fastllm.Call(context.Background(), tc.url, "sys", "prompt"); !ok || got != "ok" {
+				t.Fatalf("Call(%q) = (%q, %v), want (ok, true)", tc.url, got, ok)
+			}
+			if gotPath != "/v1/chat/completions" {
+				t.Fatalf("path = %q, want /v1/chat/completions", gotPath)
+			}
+		})
+	}
+}
+
+func TestCallDisabledURLs(t *testing.T) {
+	for _, url := range []string{"", "   ", "off", "OFF", " / "} {
+		got, ok := fastllm.Call(context.Background(), url, "sys", "prompt")
+		if ok || got != fastllm.DeterministicDefault {
+			t.Errorf("Call(%q) = (%q, %v), want (%q, false)", url, got, ok, fastllm.DeterministicDefault)
+		}
 	}
 }
 
@@ -131,6 +179,88 @@ func TestCallBodyStaysUnderCap(t *testing.T) {
 	}
 	if maxBody > fastllm.MaxRequestBodyBytes {
 		t.Errorf("request body %d bytes exceeds cap %d", maxBody, fastllm.MaxRequestBodyBytes)
+	}
+}
+
+func TestCallCyrillicBoundaryStaysUnderCap(t *testing.T) {
+	var maxBody int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		if len(b) > maxBody {
+			maxBody = len(b)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer srv.Close()
+
+	for _, n := range []int{6000, 6001} {
+		maxBody = 0
+		prompt := strings.Repeat("Ж", n)
+		got, ok := fastllm.Call(context.Background(), srv.URL, "sys", prompt)
+		if !ok || got != "ok" {
+			t.Fatalf("Call(%d runes) = (%q, %v), want (ok, true)", n, got, ok)
+		}
+		if maxBody >= fastllm.MaxRequestBodyBytes {
+			t.Errorf("Call(%d runes): body %d bytes not strictly under cap %d", n, maxBody, fastllm.MaxRequestBodyBytes)
+		}
+	}
+}
+
+func TestCallNon2xxStatusesFailOpen(t *testing.T) {
+	statuses := []int{
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusGone,
+		http.StatusRequestEntityTooLarge,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusServiceUnavailable,
+	}
+	for _, status := range statuses {
+		srv := jsonResponse(t, status, `{"error":"boom"}`)
+		got, ok := fastllm.Call(context.Background(), srv.URL, "sys", "prompt")
+		srv.Close()
+		if ok || got != fastllm.DeterministicDefault {
+			t.Errorf("Call(%d) = (%q, %v), want (%q, false)", status, got, ok, fastllm.DeterministicDefault)
+		}
+	}
+}
+
+func TestCallCanceledContextFailsOpen(t *testing.T) {
+	srv := jsonResponse(t, http.StatusOK, `{"choices":[{"message":{"content":"ok"}}]}`)
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	got, ok := fastllm.Call(ctx, srv.URL, "sys", "prompt")
+	if ok || got != fastllm.DeterministicDefault {
+		t.Fatalf("Call(canceled) = (%q, %v), want (%q, false)", got, ok, fastllm.DeterministicDefault)
+	}
+}
+
+func TestCallParallel(t *testing.T) {
+	srv := jsonResponse(t, http.StatusOK, `{"choices":[{"message":{"content":"ok"}}]}`)
+	defer srv.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan string, 32)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, ok := fastllm.Call(context.Background(), srv.URL, "sys", "prompt")
+			if !ok || got != "ok" {
+				errs <- got
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for got := range errs {
+		t.Errorf("parallel Call got %q, want ok", got)
 	}
 }
 
