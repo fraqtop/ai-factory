@@ -265,17 +265,17 @@ func syncUpstreamBaseBranch(ctx context.Context, cfg config, owner, repo, ws str
 }
 
 // deliverToUpstream pushes the task branch to the configured remote repo as a
-// single squash commit ("feat: <title> (#<N>)"). push_main pushes it straight
-// onto the upstream base branch; pr pushes an export/issue-<N> branch and
-// opens (or reuses) an upstream pull/merge request, returning its web link.
-// issueBody is the RAW source issue text: the export branch and number derive
-// from it exactly like syncOneUpstreamPR (directive lines must survive here),
-// while the PR/MR body sent to the API is the cleaned buildUpstreamPRBody
-// output. pushed is true when something was delivered; (false, nil) means the
-// upstream base already carried the work and there was nothing to push. The
-// workspace is left on the task branch. Errors are reported to the caller,
-// which comments and warns without failing the task.
-func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarget, owner, repo string, index int64, branch, title, issueBody string) (link string, pushed bool, err error) {
+// single squash commit ("feat: <title> (#<N>)", or the optional subject override
+// suffixed with "(#<N>)"). push_main pushes it straight onto the upstream base
+// branch; pr pushes an export/issue-<N> branch and opens (or reuses) an upstream
+// pull/merge request, returning its web link. issueBody is the RAW source issue
+// text: the export branch and number derive from it exactly like syncOneUpstreamPR
+// (directive lines must survive here), while the PR/MR body sent to the API is the
+// cleaned buildUpstreamPRBody output. pushed is true when something was delivered;
+// (false, nil) means the upstream base already carried the work and there was
+// nothing to push. The workspace is left on the task branch. Errors are reported
+// to the caller, which comments and warns without failing the task.
+func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarget, owner, repo string, index int64, branch, title, issueBody string, subject ...string) (link string, pushed bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, upstreamDeliveryTimeout)
 	defer cancel()
 	s := export.settings
@@ -291,6 +291,16 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 	num := upstreamIssueNumber(extractExternalIssueNumber(title, issueBody), index)
 	exportBranch := upstreamExportBranch(title, issueBody, index)
 	msg := fmt.Sprintf("feat: %s (#%s)", title, num)
+	// Optional Conventional Commit subject from finalize: keep it verbatim,
+	// appending "(#<N>)" only when it does not already carry the reference.
+	if len(subject) > 0 {
+		if subj := strings.TrimSpace(subject[0]); subj != "" {
+			msg = subj
+			if !strings.HasSuffix(msg, fmt.Sprintf("(#%s)", num)) {
+				msg = msg + fmt.Sprintf(" (#%s)", num)
+			}
+		}
+	}
 
 	// Fresh base from the upstream, then the export branch off it. The local
 	// origin/main (Gitea) is never merged into or modified here.
@@ -747,6 +757,13 @@ func buildUpstreamPRBody(title, issueBody string) string {
 			}
 		}
 		if inAgentSection || upstreamDirectiveLineRe.MatchString(line) {
+			continue
+		}
+		// buildPRBody wraps the agent report sections in collapsible
+		// <details>/<summary> tags; the tags outside a section (they precede
+		// each section header) must not survive into the clean body.
+		if strings.HasPrefix(trimmed, "<details") || strings.HasPrefix(trimmed, "<summary") ||
+			strings.HasPrefix(trimmed, "</details>") || strings.HasPrefix(trimmed, "</summary>") {
 			continue
 		}
 		kept = append(kept, line)
