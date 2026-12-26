@@ -196,6 +196,9 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 		}
 		humanFeedback = strings.TrimSpace(humanFeedback)
+		// Long review threads are condensed into a compact edit list so later
+		// comments survive the composeCoderFeedback ceiling (fail-open).
+		humanFeedback = condenseHumanFeedback(ctx, o.cfg.LLMGatewayURL, humanFeedback)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Доработка по метке ai-revise: подхвачено %d замечаний/ревью человека (PR #%d). Запускаю кодера.", n, prIndex))
 	}
 
@@ -255,7 +258,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						return outcomeNone, ctx.Err()
 					}
 					slog.Error("scout stage failed", "iteration", iteration, "error", scoutErr)
-					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("скаут", scoutErr))
+					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailureWithSummary(ctx, "скаут", scoutErr))
 				}
 				scoutContext = scoutOut
 				slog.Info("scout done", "iteration", iteration, "chars", len(scoutContext))
@@ -274,7 +277,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						return outcomeNone, ctx.Err()
 					}
 					slog.Error("architect stage failed", "iteration", iteration, "error", err)
-					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("архитектор", err))
+					return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailureWithSummary(ctx, "архитектор", err))
 				}
 				designPlan = out
 				if len(designPlan) > architectWarnChars {
@@ -341,7 +344,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				slog.Warn("auto-decomposition failed", "issue", index, "error", derr)
 				return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, fmt.Sprintf("кодер упёрся в таймаут (%d мин), и автоматическая декомпозиция также не удалась: %v", int(o.cfg.AgentTimeout.Minutes()), derr))
 			}
-			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("кодер", err))
+			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailureWithSummary(ctx, "кодер", err))
 		}
 		coderReport = out
 		slog.Info("coder done", "iteration", iteration, "chars", len(out))
@@ -397,7 +400,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 			commentIssue(client, owner, repo, index, fmt.Sprintf(
 				"⚡ Локальная проверка (gofmt / go vet) не пройдена — пропускаю CI и возвращаю кодеру (итерация %d).", iteration))
-			feedback = "[fast-gate]\n" + gateFeedback + "\n"
+			feedback = "[fast-gate]\n" + compactFailureLog(ctx, o.cfg.LLMGatewayURL, gateFeedback) + "\n"
 			continue
 		}
 
@@ -420,7 +423,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			slog.Warn("CI failed, returning to coder", "iteration", iteration, "feedback", ciFeedback)
 			ciRuns.WithLabelValues(repo, "failure").Inc()
 			commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ CI не прошёл. Возвращаюсь к кодеру (итерация %d).", iteration))
-			feedback = ciFeedback
+			feedback = compactFailureLog(ctx, o.cfg.LLMGatewayURL, ciFeedback)
 			continue
 		case "none":
 			slog.Info("no CI configured, skipping CI")
@@ -470,7 +473,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				return outcomeNone, ctx.Err()
 			}
 			slog.Error("reviewer stage failed", "iteration", iteration, "error", revErr)
-			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailure("ревьюер", revErr))
+			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailureWithSummary(ctx, "ревьюер", revErr))
 		}
 		reviewerOutput = revOut
 		previousReviewFindings = revOut
@@ -516,7 +519,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 					}
 					commentIssue(client, owner, repo, index, fmt.Sprintf(
 						"❌ CI завершился с ошибкой на финальной проверке (итерация %d). Возвращаю изменения кодеру.", iteration))
-					feedback = fmt.Sprintf("[ci-gate] CI упал после одобрения ревьюера:\n%s\n", gateFeedback)
+					feedback = fmt.Sprintf("[ci-gate] CI упал после одобрения ревьюера:\n%s\n", compactFailureLog(ctx, o.cfg.LLMGatewayURL, gateFeedback))
 					continue
 				default:
 					// Still pending when the gate budget ran out — fail-safe: better a
@@ -598,7 +601,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						} else {
 							commentIssue(client, owner, repo, index, fmt.Sprintf(
 								"⚡ Локальная проверка (gofmt / go vet) после ребейза на свежий main не пройдена — возвращаю кодеру (итерация %d).", iteration))
-							feedback = "[fast-gate-after-rebase]\n" + gateFeedback + "\n"
+							feedback = "[fast-gate-after-rebase]\n" + compactFailureLog(ctx, o.cfg.LLMGatewayURL, gateFeedback) + "\n"
 							// Rebase rewrote history: the delta baseline is gone.
 							prevReviewedSHA = ""
 							continue
@@ -661,7 +664,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 								} else {
 									commentIssue(client, owner, repo, index, fmt.Sprintf(
 										"⚠️ CI не прошёл после ребейза на свежий main. Возвращаю кодеру (итерация %d).", iteration))
-									feedback = rebaseFb
+									feedback = compactFailureLog(ctx, o.cfg.LLMGatewayURL, rebaseFb)
 									// Rebase rewrote history: the delta baseline is gone.
 									prevReviewedSHA = ""
 									continue
@@ -698,6 +701,24 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 	return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, "исчерпано количество итераций ревью")
 }
 
+// branchDiffStat collects a best-effort `git diff --stat` snapshot of ws against
+// origin/main (main...HEAD fallback) that feeds the commit-subject fast role in
+// finalize. It returns "" when the workspace is missing, neither ref resolves or
+// the git calls fail, so the subject falls back to its generic form.
+func branchDiffStat(ctx context.Context, token, ws string) string {
+	if _, statErr := os.Stat(ws); statErr != nil {
+		return ""
+	}
+	stat, err := runGit(ctx, token, ws, "diff", "--stat", "origin/main...HEAD")
+	if err != nil {
+		stat, err = runGit(ctx, token, ws, "diff", "--stat", "main...HEAD")
+		if err != nil {
+			return ""
+		}
+	}
+	return capRunes(stat, maxFeedbackRunes, feedbackTruncatedNote)
+}
+
 // finalize creates or updates the pull request and either tags it and the issue
 // with ready-for-human for human review (autoMerge == false) or merges it straight
 // into main after CI and reviewer approval (autoMerge == true). A failed
@@ -711,10 +732,27 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 // It reports whether the PR was merged into main, for the idle-notification
 // session summary.
 func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64, export exportTarget) (autoMerged bool, err error) {
-	// Best-effort human summary from the cloud fast role; empty when disabled so
+	// Best-effort human summary from the cloud fast role (Russian bullets, the
+	// reviewer's remaining nits included when present); empty when disabled so
 	// the PR body keeps its pre-summary layout.
-	summary := summarizeChangeForHumans(ctx, o.cfg.LLMGatewayURL, title, body, coderReport)
+	summary := summarizeChangeForHumans(ctx, o.cfg.LLMGatewayURL, title, body, coderReport, reviewerOutput)
 	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput, summary)
+
+	// PR and squash-merge title: a Conventional Commit subject derived from the
+	// branch diff when the fast role produces one, else the exact legacy title.
+	// Disabled gateway means zero HTTP and zero git calls — legacy title.
+	prTitle := fmt.Sprintf("feat: %s (#%d)", title, index)
+	if !fastGatewayDisabled(o.cfg.LLMGatewayURL) {
+		if diffStat := branchDiffStat(ctx, o.cfg.GiteaToken, workspaceDir(o.cfg.WorkspacesDir, repo, index)); diffStat != "" {
+			subject := generateCommitMessage(ctx, o.cfg.LLMGatewayURL, index, diffStat)
+			if subject != "" && subject != fmt.Sprintf("feat: implement #%d", index) {
+				prTitle = subject
+				if !strings.HasSuffix(subject, fmt.Sprintf("(#%d)", index)) {
+					prTitle = subject + fmt.Sprintf(" (#%d)", index)
+				}
+			}
+		}
+	}
 
 	// Upstream PR delivery: the local Gitea PR stays for human review and is
 	// never auto-merged; the upstream MR is the merge vehicle instead. The
@@ -745,7 +783,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		pr, _, err := client.CreatePullRequest(owner, repo, codegitea.CreatePullRequestOption{
 			Head:  branch,
 			Base:  "main",
-			Title: fmt.Sprintf("feat: %s (#%d)", title, index),
+			Title: prTitle,
 			Body:  prBody,
 		})
 		if err != nil {
@@ -764,7 +802,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 		// tolerates the 404 when the pull_request: closed webhook races it.
 		merged, mresp, merr := client.MergePullRequest(owner, repo, prIndex, codegitea.MergePullRequestOption{
 			Style:                  codegitea.MergeStyleSquash,
-			Title:                  fmt.Sprintf("feat: %s (#%d)", title, index),
+			Title:                  prTitle,
 			Message:                fmt.Sprintf("Closes #%d", index),
 			DeleteBranchAfterMerge: &deleteBranch,
 		})
@@ -775,7 +813,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 				mergeMsg = fmt.Sprintf("🔁 Доработка завершена, Pull Request слит в main: %s", link)
 			}
 			commentIssue(client, owner, repo, index, mergeMsg)
-			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, body)
+			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, body, prTitle)
 			removeWorkspace(o.cfg, repo, index)
 			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
 			return true, nil
@@ -830,7 +868,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 
 	// Deliver to the configured upstream (issue #16) before dropping the
 	// workspace: delivery runs git commands inside it.
-	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, body)
+	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, body, prTitle)
 
 	// The task is done: drop the workspace. Best-effort — a missing directory is
 	// not an error.
@@ -845,13 +883,15 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 // branch, pr opens/reuses the upstream MR and comments its link on the Gitea
 // issue plus a Telegram notification. issueBody is the RAW source issue text
 // (branch/number derivation and body cleaning happen inside deliverToUpstream).
-// A delivery failure is comment + warn only — the local task is complete and
-// must never fail because of it.
-func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, issueBody string) {
+// An optional subject overrides the default "feat: <title> (#N)" squash/PR title
+// with the Conventional Commit subject resolved in finalize. A delivery failure
+// is comment + warn only — the local task is complete and must never fail
+// because of it.
+func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, issueBody string, subject ...string) {
 	if !export.delivers() {
 		return
 	}
-	link, pushed, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, issueBody)
+	link, pushed, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, issueBody, subject...)
 	if err != nil {
 		slog.Warn("upstream delivery failed", "owner", owner, "repo", repo, "issue", index, "error", err)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ Не удалось доставить задачу в апстрим: %v", err))

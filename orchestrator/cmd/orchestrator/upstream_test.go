@@ -2087,3 +2087,70 @@ func TestSyncOneUpstreamPRSkipsEntryWithoutURL(t *testing.T) {
 		}
 	}
 }
+
+// TestDeliverToUpstreamSubjectOverride asserts a non-empty subject override from
+// finalize replaces the default squash/PR title and gains the "(#<N>)" reference.
+func TestDeliverToUpstreamSubjectOverride(t *testing.T) {
+	root := t.TempDir()
+	_, branch := newDeliveryWorkspace(t, root, "r", 42)
+	export := exportTarget{
+		mode: exportPushMain,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	if _, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body", "fix: bug X"); err != nil {
+		t.Fatalf("deliver: %v", err)
+	} else if !pushed {
+		t.Fatal("deliver: pushed = false, want true")
+	}
+	subject := strings.TrimSpace(runTestGitOut(t, filepath.Join(root, "upstream.git"), "log", "-1", "--format=%s", "refs/heads/main"))
+	if subject != "fix: bug X (#42)" {
+		t.Errorf("squash commit subject = %q, want %q", subject, "fix: bug X (#42)")
+	}
+}
+
+// TestDeliverToUpstreamSubjectWithReferenceNotDuplicated asserts a subject that
+// already carries the issue reference is not suffixed twice.
+func TestDeliverToUpstreamSubjectWithReferenceNotDuplicated(t *testing.T) {
+	root := t.TempDir()
+	_, branch := newDeliveryWorkspace(t, root, "r", 42)
+	export := exportTarget{
+		mode: exportPushMain,
+		settings: upstreamRepoSettings{
+			Provider: "github",
+			URL:      filepath.Join(root, "upstream.git"),
+		},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	if _, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body", "fix: bug X (#42)"); err != nil {
+		t.Fatalf("deliver: %v", err)
+	} else if !pushed {
+		t.Fatal("deliver: pushed = false, want true")
+	}
+	subject := strings.TrimSpace(runTestGitOut(t, filepath.Join(root, "upstream.git"), "log", "-1", "--format=%s", "refs/heads/main"))
+	if subject != "fix: bug X (#42)" {
+		t.Errorf("squash commit subject = %q, want %q (no duplicate reference)", subject, "fix: bug X (#42)")
+	}
+}
+
+// TestBuildUpstreamPRBodyStripsDetailsTags asserts the collapsible <details>/
+// <summary> wrapper tags around the agent report sections never survive into the
+// clean upstream body.
+func TestBuildUpstreamPRBodyStripsDetailsTags(t *testing.T) {
+	issueBody := buildPRBody(7, "feat: X", "Implement feature X.", "plan text", "coder text", "review text") + "\nUpstream issue: #123\n"
+	got := buildUpstreamPRBody("feat: X", issueBody)
+	if !strings.HasPrefix(got, "Closes #123\n\n") {
+		t.Errorf("body must start with Closes #123, got %q", got)
+	}
+	for _, banned := range []string{"plan text", "coder text", "review text", "<details", "<summary", "</details>", "</summary>"} {
+		if strings.Contains(got, banned) {
+			t.Errorf("clean body must not contain %q:\n%s", banned, got)
+		}
+	}
+	if !strings.Contains(got, "Implement feature X.") {
+		t.Errorf("clean body must keep the original issue text:\n%s", got)
+	}
+}

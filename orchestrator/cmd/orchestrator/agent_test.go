@@ -504,3 +504,43 @@ func TestRunOpencodeKillsProcessGroup(t *testing.T) {
 		break // zombie: killed
 	}
 }
+
+// TestAgentStageFailureWithSummary asserts the extended stage-failure message
+// appends the fast-role reason for non-timeout failures and keeps the exact
+// legacy messages for timeouts and when the summary is unavailable.
+func TestAgentStageFailureWithSummary(t *testing.T) {
+	srv := captureFastServer(t, "Причина: агент завершился с ошибкой компиляции.", nil)
+	defer srv.Close()
+	o := &orchestrator{cfg: config{AgentTimeout: 30 * time.Minute, LLMGatewayURL: srv.URL, GiteaToken: "tok"}}
+
+	// Timeout: exact legacy message, no fast-role call.
+	timeoutErr := fmt.Errorf("opencode reviewer: %w: signal: killed", errAgentTimeout)
+	if got, want := o.agentStageFailureWithSummary(context.Background(), "ревьюер", timeoutErr), o.agentStageFailure("ревьюер", timeoutErr); got != want {
+		t.Errorf("timeout message = %q, want the exact legacy message %q", got, want)
+	}
+
+	// Non-timeout failure: legacy message plus the fast-role reason.
+	msg := o.agentStageFailureWithSummary(context.Background(), "кодер", errors.New("opencode coder: boom tok"))
+	base := o.agentStageFailure("кодер", errors.New("x"))
+	if !strings.HasPrefix(msg, base) {
+		t.Errorf("message %q must start with the legacy message %q", msg, base)
+	}
+	if !strings.Contains(msg, "ошибкой компиляции") {
+		t.Errorf("message %q must carry the fast-role reason", msg)
+	}
+
+	// Gateway failure: falls back to the exact legacy message.
+	bad := echoServer(t, 502, "")
+	defer bad.Close()
+	o.cfg.LLMGatewayURL = bad.URL
+	err := errors.New("opencode coder: boom")
+	if got, want := o.agentStageFailureWithSummary(context.Background(), "кодер", err), o.agentStageFailure("кодер", err); got != want {
+		t.Errorf("failure message = %q, want the exact legacy message %q", got, want)
+	}
+
+	// Disabled gateway: exact legacy message, zero HTTP.
+	o.cfg.LLMGatewayURL = ""
+	if got, want := o.agentStageFailureWithSummary(context.Background(), "кодер", err), o.agentStageFailure("кодер", err); got != want {
+		t.Errorf("disabled message = %q, want the exact legacy message %q", got, want)
+	}
+}
