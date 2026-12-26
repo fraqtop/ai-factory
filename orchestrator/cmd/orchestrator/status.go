@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"time"
@@ -86,6 +87,18 @@ func (o *orchestrator) clearRunning(key string) {
 	o.statusMu.Lock()
 	defer o.statusMu.Unlock()
 	delete(o.running, key)
+}
+
+// isRunning reports whether the task owner/repo#index is currently registered
+// as running. cleanupClosedPR uses it to leave a running task's workspace
+// intact: Gitea delivers the pull_request closed webhook right after the
+// auto-merge call returns, racing finalize's upstream delivery, which runs git
+// inside that workspace. The pipeline owns workspace removal on its exit paths.
+func (o *orchestrator) isRunning(owner, repo string, index int64) bool {
+	o.statusMu.Lock()
+	defer o.statusMu.Unlock()
+	_, ok := o.running[fmt.Sprintf("%s/%s#%d", owner, repo, index)]
+	return ok
 }
 
 // handleStatus reports the factory state as JSON: which tasks are running and

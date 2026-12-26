@@ -417,6 +417,43 @@ func TestCleanupClosedPRSideEffects(t *testing.T) {
 	})
 }
 
+// TestCleanupClosedPRKeepsRunningWorkspace asserts cleanupClosedPR must not
+// remove the workspace while its task is still registered as running: the
+// auto-merge pull_request closed webhook races finalize's upstream delivery,
+// which runs git in that same workspace (removing it early failed #28's
+// delivery with "chdir ...: no such file or directory"). Once the task is
+// cleared from the running set, cleanup removes the workspace as before.
+func TestCleanupClosedPRKeepsRunningWorkspace(t *testing.T) {
+	fake := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "branches/ai") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fake.Close()
+
+	o := newTestOrchestratorWithGitea(t, fake.URL)
+	wsDir := workspaceDir(o.cfg.WorkspacesDir, "demo", 7)
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	o.setRunning(task{key: "fraq/demo#7", owner: "fraq", repo: "demo", index: 7}, "finalizing", "")
+
+	o.cleanupClosedPR(context.Background(), "fraq", "demo", 7, "ai/issue-7", false)
+	if _, err := os.Stat(wsDir); err != nil {
+		t.Fatalf("workspace dir %q removed while the task is still running: %v", wsDir, err)
+	}
+
+	// After processIssue clears the running entry (deferred clearRunning), the
+	// fallback cleanup removes the leftover workspace.
+	o.clearRunning("fraq/demo#7")
+	o.cleanupClosedPR(context.Background(), "fraq", "demo", 7, "ai/issue-7", false)
+	if _, err := os.Stat(wsDir); !os.IsNotExist(err) {
+		t.Errorf("workspace dir %q not removed after the task stopped running (err=%v)", wsDir, err)
+	}
+}
+
 // TestPullRequestMalformedPayload asserts an unparseable pull_request payload is
 // rejected with 400.
 func TestPullRequestMalformedPayload(t *testing.T) {

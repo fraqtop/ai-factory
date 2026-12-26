@@ -30,8 +30,15 @@ func prHasLabel(labels []*codegitea.Label, name string) bool {
 // cleanupClosedPR removes the workspace and remote branch for a closed ai task
 // branch, and re-indexes main when the branch was merged.
 func (o *orchestrator) cleanupClosedPR(ctx context.Context, owner, repo string, index int64, headRef string, merged bool) {
-	// 1. Remove the local workspace directory (best-effort; missing is fine).
-	removeWorkspace(o.cfg, repo, index)
+	// 1. Remove the local workspace directory (best-effort; missing is fine),
+	// unless its task is still running: the pull_request closed webhook of an
+	// auto-merge arrives while finalize is still delivering to the upstream,
+	// and deleting the workspace under it fails that delivery with "chdir ...
+	// no such file or directory". finalize/failIssue/markNoChanges drop the
+	// workspace themselves once the pipeline is done.
+	if !o.isRunning(owner, repo, index) {
+		removeWorkspace(o.cfg, repo, index)
+	}
 
 	// 2. Delete the remote ai branch, tolerating an already-gone (404) branch.
 	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken))
