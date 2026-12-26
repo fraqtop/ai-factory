@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode"
@@ -573,5 +574,163 @@ func TestAppendMissingLines(t *testing.T) {
 				t.Errorf("appendMissingLines(%q, %v) = %q, want %q", tt.existing, tt.lines, got, tt.want)
 			}
 		})
+	}
+}
+
+// parseAgentFrontmatter extracts the YAML frontmatter block delimited by the
+// first two --- lines. It is deliberately tolerant: empty input, a missing
+// trailing newline, blank lines inside the block and an unterminated block are
+// all handled without panicking (an unterminated block yields ok=false).
+func parseAgentFrontmatter(content string) (frontmatter string, ok bool) {
+	lines := strings.Split(content, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
+		return "", false
+	}
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			return strings.Join(lines[1:i], "\n"), true
+		}
+	}
+	return "", false
+}
+
+// frontmatterDenies reports whether the frontmatter permissions block denies
+// the given action (a "- action: <name>" entry followed by "effect: deny").
+func frontmatterDenies(frontmatter, action string) bool {
+	current := ""
+	for _, line := range strings.Split(frontmatter, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if rest, ok := strings.CutPrefix(trimmed, "- action:"); ok {
+			current = strings.TrimSpace(rest)
+			continue
+		}
+		if current == action && trimmed == "effect: deny" {
+			return true
+		}
+	}
+	return false
+}
+
+// frontmatterSteps reads the steps cap from the frontmatter.
+func frontmatterSteps(frontmatter string) (int, bool) {
+	for _, line := range strings.Split(frontmatter, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "steps:"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(v))
+			if err != nil {
+				return 0, false
+			}
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// markdownSection returns the text between header and the next "## " heading.
+func markdownSection(content, header string) string {
+	i := strings.Index(content, header)
+	if i < 0 {
+		return ""
+	}
+	rest := content[i+len(header):]
+	if j := strings.Index(rest, "\n## "); j >= 0 {
+		return rest[:j]
+	}
+	return rest
+}
+
+// TestReadOnlyRolesDenyBashAndCapSteps guards the read-only scout and architect
+// roles against shell-based bypasses (issue #41: the scout edited files via
+// sed -i / git checkout / redirects despite edit: deny, then looped for 10+
+// minutes). Both roles must deny bash in frontmatter, cap steps, keep their
+// existing denies and model, and their Tools sections must point at execute /
+// read / glob / grep only — no shell command instructions.
+func TestReadOnlyRolesDenyBashAndCapSteps(t *testing.T) {
+	roles := []struct {
+		file  string
+		model string
+		steps int
+	}{
+		{"scout.md", "llm-gateway/scout", 15},
+		{"architect.md", "llm-gateway/architect", 10},
+	}
+	for _, role := range roles {
+		t.Run(role.file, func(t *testing.T) {
+			path := filepath.Join("..", "..", "..", "deploy", "opencode", "agents", role.file)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			content := string(raw)
+			fm, ok := parseAgentFrontmatter(content)
+			if !ok {
+				t.Fatalf("%s: no --- delimited frontmatter block found", role.file)
+			}
+			if !strings.Contains(fm, "model: "+role.model) {
+				t.Errorf("%s frontmatter must keep model: %s", role.file, role.model)
+			}
+			n, ok := frontmatterSteps(fm)
+			if !ok || n < 1 || n > 20 {
+				t.Errorf("%s steps must be a positive integer within [1, 20], got %d (ok=%v)", role.file, n, ok)
+			}
+			if n != role.steps {
+				t.Errorf("%s frontmatter must define steps: %d, got %d", role.file, role.steps, n)
+			}
+			if !frontmatterDenies(fm, "bash") {
+				t.Errorf("%s frontmatter permissions must deny action: bash", role.file)
+			}
+			for _, action := range []string{"edit", "subagent", "webfetch", "websearch"} {
+				if !frontmatterDenies(fm, action) {
+					t.Errorf("%s frontmatter permissions must keep %s: deny", role.file, action)
+				}
+			}
+			tools := markdownSection(content, "## Tools")
+			if tools == "" {
+				t.Fatalf("%s has no ## Tools section", role.file)
+			}
+			for _, banned := range []string{"shell", "`rg`", "`find`", "git log", "git show", "git diff", "go list", "go doc"} {
+				if strings.Contains(tools, banned) {
+					t.Errorf("%s Tools section must not instruct shell commands (found %q)", role.file, banned)
+				}
+			}
+			for _, want := range []string{"execute", "read", "glob", "grep"} {
+				if !strings.Contains(tools, want) {
+					t.Errorf("%s Tools section must list %s as an exploration tool", role.file, want)
+				}
+			}
+			if !strings.Contains(content, `tools["code-search"].search_codebase`) {
+				t.Errorf("%s must keep the exact Code Mode call syntax", role.file)
+			}
+			if !strings.Contains(content, "never call `search(...)` directly") {
+				t.Errorf("%s must keep the ban on top-level search(...) calls", role.file)
+			}
+		})
+	}
+}
+
+// TestParseAgentFrontmatterEdgeCases covers the tolerant frontmatter parser:
+// empty/unterminated input must not panic, a missing trailing newline still
+// parses, and a deny sitting after the closing --- must NOT be seen as a
+// frontmatter permission.
+func TestParseAgentFrontmatterEdgeCases(t *testing.T) {
+	for _, in := range []string{"", "\n", "---\n", "no frontmatter\n", "---\nsteps: 15"} {
+		parseAgentFrontmatter(in) // must not panic
+	}
+	fm, ok := parseAgentFrontmatter("---\nsteps: 15\n---\nbody without trailing newline")
+	if !ok || !strings.Contains(fm, "steps: 15") {
+		t.Error("frontmatter must parse when the file lacks a trailing newline")
+	}
+	fm, ok = parseAgentFrontmatter("---\n\nsteps: 15\n\n---\nbody\n")
+	if !ok || !strings.Contains(fm, "steps: 15") {
+		t.Error("blank lines inside the frontmatter block must not break parsing")
+	}
+	if !frontmatterDenies("---\n- action: bash\n  effect: deny\n---\n", "bash") {
+		t.Error("bash deny inside the frontmatter block must be detected")
+	}
+	fm, ok = parseAgentFrontmatter("---\npermissions:\n---\n- action: bash\n  effect: deny\n")
+	if !ok {
+		t.Fatal("frontmatter with empty permissions must still parse")
+	}
+	if frontmatterDenies(fm, "bash") {
+		t.Error("bash deny after the closing --- must not count as a frontmatter permission")
 	}
 }

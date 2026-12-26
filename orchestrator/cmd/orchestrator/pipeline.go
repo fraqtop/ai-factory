@@ -554,9 +554,16 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			// autoMerge=false (ready-for-human). A sync error never kills the
 			// task: finalize's merge fallback hands the PR to a human if the
 			// merge cannot proceed.
+			// pr mode never auto-merges the local PR (finalize forces this off
+			// too): reset it here so that ai-auto + ai-upstream-pr together still
+			// sync and rebase onto the upstream tip, and no CI poll runs for an
+			// export-only task.
+			if t.export.mode == exportPR {
+				autoMerge = false
+			}
 			if autoMerge || (t.export.mode == exportPR && strings.TrimSpace(t.export.settings.URL) != "") {
 				syncBaseRef := "origin/main"
-				if t.export.mode == exportPR && !autoMerge {
+				if t.export.mode == exportPR {
 					if syncUpstreamBaseBranch(ctx, o.cfg, owner, repo, ws, t.export.settings) {
 						syncBaseRef = "refs/remotes/upstream/" + t.export.settings.baseBranch()
 					}
@@ -586,6 +593,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 							"⚠️ Ветка main обновилась, возник конфликт в файлах (%s). Возвращаю кодеру для разрешения конфликта (итерация %d).",
 							strings.Join(conflictFiles, ", "), iteration+1))
 						feedback = fmt.Sprintf("[rebase-conflict] Branch main was updated while this task was running, causing merge conflicts in:\n- %s\nResolve all conflict markers (<<<<<<< / ======= / >>>>>>>) in the working tree while preserving both the main branch changes and this issue's implementation, then run go test and go vet.\n", strings.Join(conflictFiles, "\n- "))
+						// The merge into the fresh base invalidates the delta
+						// baseline: the next iteration must review the full branch
+						// diff, not a diff against the pre-merge commit.
+						prevReviewedSHA = ""
 						continue
 					}
 				case rebased:
@@ -598,6 +609,8 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 							commentIssue(client, owner, repo, index, fmt.Sprintf(
 								"⚡ Локальная проверка (gofmt / go vet) после ребейза на свежий main не пройдена — возвращаю кодеру (итерация %d).", iteration))
 							feedback = "[fast-gate-after-rebase]\n" + gateFeedback + "\n"
+							// Rebase rewrote history: the delta baseline is gone.
+							prevReviewedSHA = ""
 							continue
 						}
 					}
@@ -659,6 +672,8 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 									commentIssue(client, owner, repo, index, fmt.Sprintf(
 										"⚠️ CI не прошёл после ребейза на свежий main. Возвращаю кодеру (итерация %d).", iteration))
 									feedback = rebaseFb
+									// Rebase rewrote history: the delta baseline is gone.
+									prevReviewedSHA = ""
 									continue
 								}
 							}

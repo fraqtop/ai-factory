@@ -775,6 +775,32 @@ func TestPRLabelUpdatedDetectsDecomposedIssue(t *testing.T) {
 	}
 }
 
+// TestPRLabelUpdatedCarriesIssueTitleBody asserts the revision task carries the
+// source issue's title/body when GetIssue succeeds, so GET /status shows the
+// heading immediately and processIssue skips a second fetch.
+func TestPRLabelUpdatedCarriesIssueTitleBody(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.issueJSON[7] = `{"number":7,"title":"feat: the thing","body":"issue body text","labels":[]}`
+	srv := httptest.NewServer(fg.handler())
+	t.Cleanup(srv.Close)
+
+	o := newTestOrchestratorWithGitea(t, srv.URL)
+	body := `{
+		"action": "label_updated",
+		"pull_request": {"number": 42, "state": "open", "labels": [{"id": 11, "name": "ai-revise"}], "head": {"ref": "ai/issue-7"}},
+		"repository": {"name": "r", "owner": {"login": "f"}}
+	}`
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-revise on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	task := drainTask(t, o)
+	if task.title != "feat: the thing" || task.body != "issue body text" {
+		t.Errorf("task title/body = (%q, %q), want the source issue's heading", task.title, task.body)
+	}
+}
+
 // TestPRLabelUpdatedInheritsExportLabels asserts ai-revise on an open PR
 // inherits the export override labels from the source issue (they live on the
 // issue, not the PR), so a revision does not silently fall back to the

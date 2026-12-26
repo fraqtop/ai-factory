@@ -32,59 +32,62 @@ import (
 // export is split into mode + settings because exportTarget's fields are
 // unexported.
 type stoppedTask struct {
-	Key             string               `json:"key"`
-	Owner           string               `json:"owner"`
-	Repo            string               `json:"repo"`
-	Index           int64                `json:"index"`
-	Title           string               `json:"title"`
-	Body            string               `json:"body"`
-	SkipArchitect   bool                 `json:"skipArchitect"`
-	AutoMerge       bool                 `json:"autoMerge"`
-	IsRevision      bool                 `json:"isRevision"`
-	PrIndex         int64                `json:"prIndex"`
-	TriggerLabel    string               `json:"triggerLabel"`
-	IsDecomposed    bool                 `json:"isDecomposed"`
-	ExportMode      string               `json:"exportMode"`
-	ExportSettings  upstreamRepoSettings `json:"exportSettings"`
-	CoderStartLevel string               `json:"coderStartLevel"`
+	Key              string               `json:"key"`
+	Owner            string               `json:"owner"`
+	Repo             string               `json:"repo"`
+	Index            int64                `json:"index"`
+	Title            string               `json:"title"`
+	Body             string               `json:"body"`
+	ExternalFeedback string               `json:"externalFeedback,omitempty"`
+	SkipArchitect    bool                 `json:"skipArchitect"`
+	AutoMerge        bool                 `json:"autoMerge"`
+	IsRevision       bool                 `json:"isRevision"`
+	PrIndex          int64                `json:"prIndex"`
+	TriggerLabel     string               `json:"triggerLabel"`
+	IsDecomposed     bool                 `json:"isDecomposed"`
+	ExportMode       string               `json:"exportMode"`
+	ExportSettings   upstreamRepoSettings `json:"exportSettings"`
+	CoderStartLevel  string               `json:"coderStartLevel"`
 }
 
 func toStoppedTask(t task) stoppedTask {
 	return stoppedTask{
-		Key:             t.key,
-		Owner:           t.owner,
-		Repo:            t.repo,
-		Index:           t.index,
-		Title:           t.title,
-		Body:            t.body,
-		SkipArchitect:   t.skipArchitect,
-		AutoMerge:       t.autoMerge,
-		IsRevision:      t.isRevision,
-		PrIndex:         t.prIndex,
-		TriggerLabel:    t.triggerLabel,
-		IsDecomposed:    t.isDecomposed,
-		ExportMode:      t.export.mode,
-		ExportSettings:  t.export.settings,
-		CoderStartLevel: t.coderStartLevel,
+		Key:              t.key,
+		Owner:            t.owner,
+		Repo:             t.repo,
+		Index:            t.index,
+		Title:            t.title,
+		Body:             t.body,
+		ExternalFeedback: t.externalFeedback,
+		SkipArchitect:    t.skipArchitect,
+		AutoMerge:        t.autoMerge,
+		IsRevision:       t.isRevision,
+		PrIndex:          t.prIndex,
+		TriggerLabel:     t.triggerLabel,
+		IsDecomposed:     t.isDecomposed,
+		ExportMode:       t.export.mode,
+		ExportSettings:   t.export.settings,
+		CoderStartLevel:  t.coderStartLevel,
 	}
 }
 
 func (s stoppedTask) task() task {
 	return task{
-		key:             s.Key,
-		owner:           s.Owner,
-		repo:            s.Repo,
-		index:           s.Index,
-		title:           s.Title,
-		body:            s.Body,
-		skipArchitect:   s.SkipArchitect,
-		autoMerge:       s.AutoMerge,
-		isRevision:      s.IsRevision,
-		prIndex:         s.PrIndex,
-		triggerLabel:    s.TriggerLabel,
-		isDecomposed:    s.IsDecomposed,
-		export:          exportTarget{mode: s.ExportMode, settings: s.ExportSettings},
-		coderStartLevel: s.CoderStartLevel,
+		key:              s.Key,
+		owner:            s.Owner,
+		repo:             s.Repo,
+		index:            s.Index,
+		title:            s.Title,
+		body:             s.Body,
+		externalFeedback: s.ExternalFeedback,
+		skipArchitect:    s.SkipArchitect,
+		autoMerge:        s.AutoMerge,
+		isRevision:       s.IsRevision,
+		prIndex:          s.PrIndex,
+		triggerLabel:     s.TriggerLabel,
+		isDecomposed:     s.IsDecomposed,
+		export:           exportTarget{mode: s.ExportMode, settings: s.ExportSettings},
+		coderStartLevel:  s.CoderStartLevel,
 	}
 }
 

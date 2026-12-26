@@ -906,6 +906,7 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 	// so the chain stays bounded. Skipped entirely once the request context is
 	// gone.
 	isDecomposed := false
+	issueTitle, issueBody := "", ""
 	if ctx.Err() == nil {
 		client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
 			codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
@@ -916,6 +917,9 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 			if gerr != nil {
 				slog.Warn("revision label webhook: fetch source issue for ai-decomposed check", "owner", owner, "repo", repo, "issue", issueIndex, "error", gerr)
 			} else {
+				// Carry the heading into the task: GET /status shows it right away
+				// and processIssue skips a second GetIssue.
+				issueTitle, issueBody = issue.Title, issue.Body
 				for _, l := range issue.Labels {
 					switch l.Name {
 					case labelAIDecomposed:
@@ -955,6 +959,8 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 		owner:           owner,
 		repo:            repo,
 		index:           issueIndex,
+		title:           issueTitle,
+		body:            issueBody,
 		skipArchitect:   true,
 		isRevision:      true,
 		autoMerge:       hasAuto || hasSimpleAuto,

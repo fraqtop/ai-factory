@@ -36,20 +36,21 @@ func callQueueResume(o *orchestrator) *httptest.ResponseRecorder {
 // round trip is checked against the full struct, not just the key.
 func queueTask(key, owner, repo string, index int64) task {
 	return task{
-		key:             key,
-		owner:           owner,
-		repo:            repo,
-		index:           index,
-		title:           "task " + key,
-		body:            "body",
-		skipArchitect:   true,
-		autoMerge:       true,
-		isRevision:      true,
-		prIndex:         42,
-		triggerLabel:    labelAISimpleAuto,
-		isDecomposed:    true,
-		export:          exportTarget{mode: exportPR, settings: upstreamRepoSettings{Provider: "github", URL: "https://example.com/upstream.git", DefaultExport: exportPR}},
-		coderStartLevel: "coderStartMid",
+		key:              key,
+		owner:            owner,
+		repo:             repo,
+		index:            index,
+		title:            "task " + key,
+		body:             "body",
+		externalFeedback: "upstream feedback for " + key,
+		skipArchitect:    true,
+		autoMerge:        true,
+		isRevision:       true,
+		prIndex:          42,
+		triggerLabel:     labelAISimpleAuto,
+		isDecomposed:     true,
+		export:           exportTarget{mode: exportPR, settings: upstreamRepoSettings{Provider: "github", URL: "https://example.com/upstream.git", DefaultExport: exportPR}},
+		coderStartLevel:  "coderStartMid",
 	}
 }
 

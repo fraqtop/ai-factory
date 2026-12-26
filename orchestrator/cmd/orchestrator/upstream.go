@@ -203,6 +203,12 @@ func defaultUpstreamsFilePath() string {
 // variable so tests can override it.
 var upstreamDeliveryTimeout = 2 * time.Minute
 
+// upstreamCleanupTimeout bounds the deferred workspace cleanup (reset --hard +
+// checkout back to the task branch). It runs on a context detached from the
+// delivery one, so an expired delivery deadline still leaves the workspace
+// restored. A package variable so tests can override it.
+var upstreamCleanupTimeout = 10 * time.Second
+
 // syncUpstreamBaseBranch fetches the upstream base branch into its own
 // refs/remotes/upstream/<base> ref — strictly, never with --force — and mirrors
 // it fast-forward-only onto Gitea's refs/heads/main (a plain push, no --force
@@ -224,8 +230,10 @@ func syncUpstreamBaseBranch(ctx context.Context, cfg config, owner, repo, ws str
 	}
 	upRef := "refs/remotes/upstream/" + base
 	originRef := "refs/remotes/origin/main"
-	upSHA, err1 := runGit(ctx, token, ws, "rev-parse", upRef)
-	originSHA, err2 := runGit(ctx, token, ws, "rev-parse", originRef)
+	// Local rev-parse calls: mask with cfg.GiteaToken like the push/update-ref
+	// below, never with the upstream token.
+	upSHA, err1 := runGit(ctx, cfg.GiteaToken, ws, "rev-parse", upRef)
+	originSHA, err2 := runGit(ctx, cfg.GiteaToken, ws, "rev-parse", originRef)
 	if err1 == nil && err2 == nil && strings.TrimSpace(upSHA) == strings.TrimSpace(originSHA) {
 		return true // Gitea main already sits at the upstream tip: nothing to push
 	}
@@ -236,16 +244,19 @@ func syncUpstreamBaseBranch(ctx context.Context, cfg config, owner, repo, ws str
 	}
 	// Fast-forward-only push: a rejection (non-ff, e.g. a manual commit on local
 	// main) leaves Gitea main untouched — refs/remotes/upstream/<base> is already
-	// fresh either way, so the sync itself succeeded.
-	if _, err := runGit(ctx, token, ws, "push", giteaURL, upRef+":refs/heads/main"); err != nil {
+	// fresh either way, so the sync itself succeeded. giteaURL carries
+	// cfg.GiteaToken in its authority, so runGit gets that token to mask: with
+	// the upstream token the clone URL would leak into the error and this warning.
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "push", giteaURL, upRef+":refs/heads/main"); err != nil {
 		slog.Warn("upstream base mirror push rejected (not a fast-forward); Gitea main left untouched",
 			"owner", owner, "repo", repo, "branch", base, "error", err)
 		return true
 	}
 	// Keep the workspace's origin/main tracking ref at the mirrored tip so
 	// indexWorkspaceIfNeeded and collectReviewDiff rely on the fresh base right
-	// away. update-ref is safe with HEAD on the task branch.
-	if _, err := runGit(ctx, token, ws, "update-ref", originRef, upRef); err != nil {
+	// away. update-ref is safe with HEAD on the task branch. Local Gitea-side
+	// operation: mask with cfg.GiteaToken like the push above.
+	if _, err := runGit(ctx, cfg.GiteaToken, ws, "update-ref", originRef, upRef); err != nil {
 		slog.Warn("upstream base mirror: update origin/main tracking ref", "error", err)
 	}
 	slog.Info("mirrored upstream base branch onto Gitea main (fast-forward)",
@@ -286,14 +297,44 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 	if _, err := runGit(ctx, token, ws, "fetch", cloneURL, fmt.Sprintf("refs/heads/%s", base)); err != nil {
 		return "", false, fmt.Errorf("fetch upstream %s: %w", base, err)
 	}
+	// Files the task branch changed relative to its merge base with the fresh
+	// upstream tip. The squash below must stage nothing else: when the local
+	// base is stale and upstream moved on, the three-way merge can drag
+	// unrelated content into the index. Both this diff and the staged one
+	// below run with --no-renames so a rename inside the task branch keeps
+	// both its old and new path in the allowed set, matching the raw paths
+	// the staged diff reports.
+	mbOut, err := runGit(ctx, token, ws, "merge-base", "FETCH_HEAD", branch)
+	if err != nil {
+		return "", false, fmt.Errorf("merge-base %s against upstream tip: %w", branch, err)
+	}
+	branchFiles, err := runGit(ctx, token, ws, "diff", "--no-renames", "--name-only", strings.TrimSpace(mbOut)+".."+branch)
+	if err != nil {
+		return "", false, fmt.Errorf("list task branch changes: %w", err)
+	}
+	allowed := make(map[string]bool)
+	for _, f := range strings.Split(branchFiles, "\n") {
+		if f = strings.TrimSpace(f); f != "" {
+			allowed[f] = true
+		}
+	}
 	if _, err := runGit(ctx, token, ws, "checkout", "-B", exportBranch, "FETCH_HEAD"); err != nil {
 		_, _ = runGit(ctx, token, ws, "checkout", branch)
 		return "", false, fmt.Errorf("checkout %s: %w", exportBranch, err)
 	}
 	// From here on the workspace sits on the export branch: restore the task
 	// branch on every exit (success, error, or panic) exactly once, so no path
-	// can leave the pipeline workspace stranded on the export branch.
-	defer func() { _, _ = runGit(ctx, token, ws, "checkout", branch) }()
+	// can leave the pipeline workspace stranded on the export branch. The
+	// cleanup runs on a fresh short-lived context detached from the delivery
+	// one — an expired delivery deadline must not break reset/checkout — and
+	// resets first so a staged squash result (e.g. after a failed commit) can
+	// never block the checkout back to the task branch.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upstreamCleanupTimeout)
+		defer cancel()
+		_, _ = runGit(cleanupCtx, token, ws, "reset", "--hard")
+		_, _ = runGit(cleanupCtx, token, ws, "checkout", branch)
+	}()
 	if _, err := runGit(ctx, token, ws, "merge", "--squash", branch); err != nil {
 		_, _ = runGit(ctx, token, ws, "merge", "--abort")
 		return "", false, fmt.Errorf("merge --squash %s: %w", branch, err)
@@ -303,6 +344,25 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 		slog.Warn("upstream base already contains the work; nothing to deliver",
 			"owner", owner, "repo", repo, "issue", index)
 		return "", false, nil
+	}
+	// Safety net: only files the task branch itself changed may ride the squash
+	// commit. A staged file outside that set means the merge dragged in
+	// unrelated upstream content — refuse to deliver it; the deferred cleanup
+	// (reset --hard + checkout) restores the task branch cleanly.
+	stagedOut, err := runGit(ctx, token, ws, "diff", "--cached", "--no-renames", "--name-only")
+	if err != nil {
+		return "", false, fmt.Errorf("list staged files: %w", err)
+	}
+	var foreign []string
+	for _, f := range strings.Split(stagedOut, "\n") {
+		if f = strings.TrimSpace(f); f != "" && !allowed[f] {
+			foreign = append(foreign, f)
+		}
+	}
+	if len(foreign) > 0 {
+		slog.Warn("squash staged files outside the task branch changes; refusing delivery",
+			"owner", owner, "repo", repo, "issue", index, "files", foreign)
+		return "", false, fmt.Errorf("squash staged files outside the task branch changes: %s", strings.Join(foreign, ", "))
 	}
 	// Explicit identity: the squash commit must not depend on any
 	// pre-recorded user.name/user.email in the workspace's .git/config.
@@ -437,7 +497,9 @@ func upstreamAPICall(ctx context.Context, client *http.Client, s upstreamRepoSet
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("upstream api %s %s: %w", method, apiURL, err)
+		// Transport errors can echo request details (proxies, redirects); mask the
+		// token exactly like the non-2xx branch below.
+		return nil, fmt.Errorf("upstream api %s %s: %s", method, apiURL, maskSecret(err.Error(), s.token()))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -874,11 +936,15 @@ type upstreamPRInfo struct {
 // server-filtered (GitHub head=<owner>:<branch>&base=<base>, GitLab
 // source_branch=<head>&target_branch=<base>) and paginated 100 at a time; the
 // final branch-pair match is client-side (a head branch may exist for several
-// PRs over time). GitHub's list endpoint has no boolean "merged" field — merged
+// PRs over time), so every page is walked and the most relevant match wins: an
+// open PR/MR beats any terminal one, and among equals the higher number/iid (the
+// newer entry) — an old closed PR on the same export branch must not shadow a
+// new open one. GitHub's list endpoint has no boolean "merged" field — merged
 // PRs carry merged_at — so both fields are decoded to tell merged from closed.
 func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (upstreamPRInfo, error) {
 	if s.Provider == "gitlab" {
 		project := gitLabProject(s, owner, repo)
+		var best *upstreamPRInfo
 		for page := 1; ; page++ {
 			apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=all&source_branch=%s&target_branch=%s&per_page=100&page=%d",
 				s.apiBase(), project, url.QueryEscape(head), url.QueryEscape(base), page)
@@ -898,15 +964,16 @@ func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSe
 			}
 			for _, mr := range mrs {
 				if mr.Source == head && mr.Target == base && mr.Link != "" {
-					return upstreamPRInfo{state: gitLabPRState(mr.State), number: int64(mr.IID), link: mr.Link}, nil
+					best = preferUpstreamPR(best, upstreamPRInfo{state: gitLabPRState(mr.State), number: int64(mr.IID), link: mr.Link})
 				}
 			}
 			if len(mrs) < 100 {
-				return upstreamPRInfo{}, nil
+				return derefUpstreamPR(best), nil
 			}
 		}
 	}
 	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
+	var best *upstreamPRInfo
 	for page := 1; ; page++ {
 		apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&head=%s&base=%s&per_page=100&page=%d",
 			s.apiBase(), apiOwner, apiRepo,
@@ -936,13 +1003,42 @@ func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSe
 				} else if p.State == "closed" {
 					state = "closed"
 				}
-				return upstreamPRInfo{state: state, number: int64(p.Number), link: p.Link}, nil
+				best = preferUpstreamPR(best, upstreamPRInfo{state: state, number: int64(p.Number), link: p.Link})
 			}
 		}
 		if len(pulls) < 100 {
-			return upstreamPRInfo{}, nil
+			return derefUpstreamPR(best), nil
 		}
 	}
+}
+
+// preferUpstreamPR keeps the more relevant of two branch-pair matches: an open
+// PR/MR wins over any terminal one, and among equals the higher number/iid (the
+// newer entry) wins. A nil current simply adopts the candidate.
+func preferUpstreamPR(cur *upstreamPRInfo, cand upstreamPRInfo) *upstreamPRInfo {
+	if cur == nil {
+		return &cand
+	}
+	curOpen, candOpen := cur.state == "open", cand.state == "open"
+	if curOpen != candOpen {
+		if candOpen {
+			return &cand
+		}
+		return cur
+	}
+	if cand.number > cur.number {
+		return &cand
+	}
+	return cur
+}
+
+// derefUpstreamPR turns the winner of preferUpstreamPR into the zero value when
+// no branch-pair match was found at all.
+func derefUpstreamPR(best *upstreamPRInfo) upstreamPRInfo {
+	if best == nil {
+		return upstreamPRInfo{}
+	}
+	return *best
 }
 
 // gitLabPRState maps a GitLab MR state to the sync loop's fate vocabulary.
@@ -1266,7 +1362,17 @@ func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.
 		cursors = upstreamCursors{issue: issueCursor, reviewComment: rcCursor, review: rCursor}
 	}
 	if strings.TrimSpace(feedback) == "" {
-		return // nothing new from humans
+		// Nothing new from humans, but the cursors may have moved past comments
+		// that were filtered out (token owner, orchestrator chatter): persist them
+		// so they are never re-fetched. No round is consumed and no task queued.
+		if cursors.issue > st.LastIssueCommentID || cursors.reviewComment > st.LastReviewCommentID || cursors.review > st.LastReviewID {
+			st.LastIssueCommentID = cursors.issue
+			st.LastReviewCommentID = cursors.reviewComment
+			st.LastReviewID = cursors.review
+			o.upstreamStateSet(stateKey, st)
+			slog.Info("upstream sync: cursors advanced without feedback", "owner", owner, "repo", repo, "issue", idx)
+		}
+		return
 	}
 	if o.draining.Load() {
 		return

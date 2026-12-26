@@ -810,6 +810,189 @@ func TestDeliverToUpstreamNothingToDo(t *testing.T) {
 	}
 }
 
+// TestDeliverToUpstreamRejectsForeignStagedFile asserts the squash safety net:
+// upstream renamed a file the task branch modified, so rename detection makes
+// merge --squash stage the edit onto the renamed path — a file outside the
+// task branch's changes. Delivery must be refused without commit or push, and
+// the workspace must return to the task branch clean.
+func TestDeliverToUpstreamRejectsForeignStagedFile(t *testing.T) {
+	root := t.TempDir()
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", upstream, seed)
+	if err := os.WriteFile(filepath.Join(seed, "old.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write old.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", "old.txt")
+	runTestGit(t, seed, "commit", "-m", "base")
+	runTestGit(t, seed, "push", "origin", "main")
+
+	ws := workspaceDir(root, "r", 42)
+	if err := os.MkdirAll(filepath.Dir(ws), 0o755); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
+	runTestGit(t, root, "clone", upstream, ws)
+	runTestGit(t, ws, "config", "user.name", "Test")
+	runTestGit(t, ws, "config", "user.email", "test@example.com")
+	branch := "ai/issue-42"
+	runTestGit(t, ws, "checkout", "-b", branch)
+	if err := os.WriteFile(filepath.Join(ws, "old.txt"), []byte("task\n"), 0o644); err != nil {
+		t.Fatalf("write task old.txt: %v", err)
+	}
+	runTestGit(t, ws, "add", "old.txt")
+	runTestGit(t, ws, "commit", "-m", "work")
+
+	// Upstream renames the file the task branch modified.
+	seed2 := filepath.Join(root, "seed2")
+	runTestGit(t, root, "clone", upstream, seed2)
+	runTestGit(t, seed2, "mv", "old.txt", "renamed.txt")
+	runTestGit(t, seed2, "commit", "-m", "rename")
+	runTestGit(t, seed2, "push", "origin", "main")
+
+	export := exportTarget{
+		mode:     exportPushMain,
+		settings: upstreamRepoSettings{Provider: "github", URL: upstream},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	link, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body")
+	if err == nil {
+		t.Fatal("staged file outside the task branch changes must refuse delivery")
+	}
+	if pushed || link != "" {
+		t.Errorf("refused delivery: got (%q, %v), want (\"\", false)", link, pushed)
+	}
+	if !strings.Contains(err.Error(), "renamed.txt") {
+		t.Errorf("error = %v, want it to name the foreign file renamed.txt", err)
+	}
+
+	// Nothing was pushed: upstream main still sits at base + rename.
+	if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/main"); n != 2 {
+		t.Errorf("upstream main commits = %d, want 2 (base + rename)", n)
+	}
+	// The workspace is back on the task branch, clean.
+	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
+		t.Errorf("workspace branch = %q, want %q", cur, branch)
+	}
+	if st := strings.TrimSpace(runTestGitOut(t, ws, "status", "--porcelain")); st != "" {
+		t.Errorf("workspace not clean after refusal: %s", st)
+	}
+}
+
+// TestDeliverToUpstreamRenameInBranchDelivers asserts the --no-renames guard
+// does not false-reject a valid export: the task branch renames old.txt to
+// new.txt while upstream concurrently appends a comment to old.txt. The
+// allowed set must carry both raw paths, so the squash (which stages the edit
+// onto the renamed path) passes the check and is delivered.
+func TestDeliverToUpstreamRenameInBranchDelivers(t *testing.T) {
+	root := t.TempDir()
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", upstream, seed)
+	if err := os.WriteFile(filepath.Join(seed, "old.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatalf("write old.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", "old.txt")
+	runTestGit(t, seed, "commit", "-m", "base")
+	runTestGit(t, seed, "push", "origin", "main")
+
+	ws := workspaceDir(root, "r", 42)
+	if err := os.MkdirAll(filepath.Dir(ws), 0o755); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
+	runTestGit(t, root, "clone", upstream, ws)
+	runTestGit(t, ws, "config", "user.name", "Test")
+	runTestGit(t, ws, "config", "user.email", "test@example.com")
+	branch := "ai/issue-42"
+	runTestGit(t, ws, "checkout", "-b", branch)
+	runTestGit(t, ws, "mv", "old.txt", "new.txt")
+	runTestGit(t, ws, "commit", "-m", "rename")
+
+	// Upstream appends a comment to the old path in parallel.
+	seed2 := filepath.Join(root, "seed2")
+	runTestGit(t, root, "clone", upstream, seed2)
+	if err := os.WriteFile(filepath.Join(seed2, "old.txt"), []byte("base\nupstream comment\n"), 0o644); err != nil {
+		t.Fatalf("write commented old.txt: %v", err)
+	}
+	runTestGit(t, seed2, "commit", "-am", "comment")
+	runTestGit(t, seed2, "push", "origin", "main")
+
+	export := exportTarget{
+		mode:     exportPushMain,
+		settings: upstreamRepoSettings{Provider: "github", URL: upstream},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	link, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body")
+	if err != nil {
+		t.Fatalf("rename inside the task branch must deliver: %v", err)
+	}
+	if link != "" || !pushed {
+		t.Errorf("push_main: got (%q, %v), want (\"\", true)", link, pushed)
+	}
+
+	// The delivered tree keeps the rename and the upstream edit merged into
+	// new.txt; old.txt is gone.
+	tree := strings.TrimSpace(runTestGitOut(t, upstream, "ls-tree", "--name-only", "refs/heads/main"))
+	if !strings.Contains(tree, "new.txt") {
+		t.Errorf("upstream main tree = %q, want it to contain new.txt", tree)
+	}
+	if strings.Contains(tree, "old.txt") {
+		t.Errorf("upstream main tree = %q, want old.txt gone (renamed)", tree)
+	}
+	if content := runTestGitOut(t, upstream, "show", "refs/heads/main:new.txt"); !strings.Contains(content, "upstream comment") {
+		t.Errorf("new.txt content = %q, want the upstream comment merged in", content)
+	}
+	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
+		t.Errorf("workspace branch = %q, want %q", cur, branch)
+	}
+}
+
+// TestDeliverToUpstreamRestoresBranchOnPushFailure asserts the deferred
+// cleanup runs on any post-squash failure: a pre-receive hook rejects the
+// push after the squash commit exists locally, and the workspace must still
+// return to the task branch with a clean tree (reset --hard first, on a
+// context detached from the delivery one).
+func TestDeliverToUpstreamRestoresBranchOnPushFailure(t *testing.T) {
+	root := t.TempDir()
+	ws, branch := newDeliveryWorkspace(t, root, "r", 42)
+	upstream := filepath.Join(root, "upstream.git")
+
+	// Reject every push after it arrives: the failure lands after merge
+	// --squash and the local commit, exactly the window the cleanup covers.
+	hook := filepath.Join(upstream, "hooks", "pre-receive")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("write pre-receive hook: %v", err)
+	}
+
+	export := exportTarget{
+		mode:     exportPushMain,
+		settings: upstreamRepoSettings{Provider: "github", URL: upstream},
+	}
+	o := &orchestrator{cfg: config{WorkspacesDir: root}}
+	link, pushed, err := o.deliverToUpstream(context.Background(), export, "o", "r", 42, branch, "Title", "body")
+	if err == nil {
+		t.Fatal("rejected push must fail the delivery")
+	}
+	if !strings.Contains(err.Error(), "push upstream") {
+		t.Errorf("error = %v, want a push failure", err)
+	}
+	if pushed || link != "" {
+		t.Errorf("failed delivery: got (%q, %v), want (\"\", false)", link, pushed)
+	}
+	if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/main"); n != 1 {
+		t.Errorf("upstream main commits = %d, want 1 (nothing delivered)", n)
+	}
+	if cur := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "--abbrev-ref", "HEAD")); cur != branch {
+		t.Errorf("workspace branch = %q, want %q", cur, branch)
+	}
+	if st := strings.TrimSpace(runTestGitOut(t, ws, "status", "--porcelain")); st != "" {
+		t.Errorf("workspace not clean after push failure: %s", st)
+	}
+}
+
 func TestUpstreamAPICallMasksToken(t *testing.T) {
 	t.Setenv("UPSTREAM_TEST_TOKEN", "s3cret-token")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -828,6 +1011,32 @@ func TestUpstreamAPICallMasksToken(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "***") {
 		t.Errorf("error must carry the masked marker: %v", err)
+	}
+}
+
+// errTokenTransport fails every request with an error text that carries the
+// token, mimicking a proxy or gateway that echoes credentials back.
+type errTokenTransport struct{ token string }
+
+func (tr errTokenTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("proxy rejected credentials %s", tr.token)
+}
+
+// TestUpstreamAPICallMasksTransportError asserts the transport-error branch of
+// upstreamAPICall masks the token exactly like the non-2xx branch.
+func TestUpstreamAPICallMasksTransportError(t *testing.T) {
+	t.Setenv("UPSTREAM_TEST_TOKEN", "s3cret-token")
+	s := upstreamRepoSettings{Provider: "github", APIBase: "http://upstream.invalid", TokenEnv: "UPSTREAM_TEST_TOKEN"}
+	client := &http.Client{Transport: errTokenTransport{token: "s3cret-token"}}
+	_, err := upstreamAPICall(context.Background(), client, s, http.MethodGet, "http://upstream.invalid/x", nil)
+	if err == nil {
+		t.Fatal("transport error must fail")
+	}
+	if strings.Contains(err.Error(), "s3cret-token") {
+		t.Errorf("transport error leaks the token: %v", err)
+	}
+	if !strings.Contains(err.Error(), "***") {
+		t.Errorf("transport error must carry the masked marker: %v", err)
 	}
 }
 
@@ -1001,6 +1210,65 @@ func TestSyncUpstreamBaseBranch(t *testing.T) {
 	}
 }
 
+// TestSyncUpstreamBaseBranchMasksGiteaTokenOnRejectedPush asserts the mirror
+// push masks cfg.GiteaToken, not the upstream token: the Gitea clone URL
+// carries cfg.GiteaToken in its authority, so masking with the upstream token
+// would leak it verbatim into the rejection warning.
+func TestSyncUpstreamBaseBranchMasksGiteaTokenOnRejectedPush(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	root := t.TempDir()
+	gitea := filepath.Join(root, "f", "r.git")
+	if err := os.MkdirAll(filepath.Dir(gitea), 0o755); err != nil {
+		t.Fatalf("mkdir gitea owner dir: %v", err)
+	}
+	runTestGit(t, root, "init", "--bare", "-b", "main", gitea)
+	giteaURL := serveGitPushable(t, root)
+
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", gitea, seed)
+	runTestGit(t, seed, "commit", "--allow-empty", "-m", "base")
+	runTestGit(t, seed, "push", "origin", "main")
+
+	ws := filepath.Join(root, "ws")
+	runTestGit(t, root, "clone", giteaURL+"/f/r.git", ws)
+
+	upstream := filepath.Join(root, "upstream.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+	useed := filepath.Join(root, "seed-upstream")
+	runTestGit(t, root, "clone", gitea, useed)
+	runTestGit(t, useed, "commit", "--allow-empty", "-m", "upstream commit")
+	runTestGit(t, useed, "push", upstream, "main")
+
+	// A manual commit on Gitea main makes the mirror push of the upstream tip
+	// non-fast-forward, so it is refused.
+	seed2 := filepath.Join(root, "seed2")
+	runTestGit(t, root, "clone", giteaURL+"/f/r.git", seed2)
+	runTestGit(t, seed2, "commit", "--allow-empty", "-m", "manual main commit")
+	runTestGit(t, seed2, "push", "origin", "main")
+
+	t.Setenv("UPSTREAM_MASK_TEST_TOKEN", "upstream-secret-token")
+	s := upstreamRepoSettings{Provider: "github", URL: upstream, TokenEnv: "UPSTREAM_MASK_TEST_TOKEN"}
+	cfg := config{GiteaURL: giteaURL, GiteaToken: "gitea-secret-token"}
+
+	if !syncUpstreamBaseBranch(t.Context(), cfg, "f", "r", ws, s) {
+		t.Fatal("rejected mirror push must still report success")
+	}
+	log := buf.String()
+	if !strings.Contains(log, "mirror push rejected") {
+		t.Fatalf("expected the rejection warning in the log, got: %s", log)
+	}
+	if strings.Contains(log, cfg.GiteaToken) {
+		t.Errorf("warning log leaks cfg.GiteaToken: %s", log)
+	}
+	if !strings.Contains(log, "***") {
+		t.Errorf("warning log must mask the Gitea token with ***: %s", log)
+	}
+}
+
 // TestLookupUpstreamPRGitHubMergedAt asserts the GitHub lookup carries
 // server-side head/base filters and reads merged_at — the list endpoint has
 // no boolean "merged" field — to tell merged from closed.
@@ -1076,6 +1344,105 @@ func TestLookupUpstreamPRGitLabTargetFilter(t *testing.T) {
 	}
 	if info.state != "merged" || info.number != 2 || info.link != "https://gitlab.com/o/r/-/merge_requests/2" {
 		t.Errorf("info = %+v, want the target-matched merged MR #2", info)
+	}
+}
+
+// TestLookupUpstreamPRPrefersOpenOverOldClosed asserts the lookup walks every
+// match instead of returning the first: an old closed PR on the same export
+// branch must not shadow a newer open one, and with no open entry the highest
+// number wins.
+func TestLookupUpstreamPRPrefersOpenOverOldClosed(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantState string
+		wantNum   int64
+	}{
+		{"open beats old closed",
+			`[
+				{"number": 3, "html_url": "https://github.com/o/r/pull/3", "state": "closed", "head": {"ref": "export/issue-7"}},
+				{"number": 9, "html_url": "https://github.com/o/r/pull/9", "state": "open", "head": {"ref": "export/issue-7"}}
+			]`,
+			"open", 9},
+		{"no open: highest number wins",
+			`[
+				{"number": 5, "html_url": "https://github.com/o/r/pull/5", "state": "closed", "merged_at": "2026-12-01T10:00:00Z", "head": {"ref": "export/issue-7"}},
+				{"number": 12, "html_url": "https://github.com/o/r/pull/12", "state": "closed", "head": {"ref": "export/issue-7"}}
+			]`,
+			"closed", 12},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			info, err := lookupUpstreamPR(t.Context(), srv.Client(),
+				upstreamRepoSettings{Provider: "github", APIBase: srv.URL}, "o", "r", "export/issue-7", "main")
+			if err != nil {
+				t.Fatalf("lookup: %v", err)
+			}
+			if info.state != tt.wantState || info.number != tt.wantNum {
+				t.Errorf("info = %+v, want state %q number %d", info, tt.wantState, tt.wantNum)
+			}
+		})
+	}
+}
+
+// TestLookupUpstreamPRGitLabPrefersOpenOverOldClosed is the GitLab counterpart:
+// an old closed MR must not shadow a newer open one on the same branch pair.
+func TestLookupUpstreamPRGitLabPrefersOpenOverOldClosed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"iid": 1, "web_url": "https://gitlab.com/o/r/-/merge_requests/1", "state": "closed", "source_branch": "feat/x", "target_branch": "main"},
+			{"iid": 4, "web_url": "https://gitlab.com/o/r/-/merge_requests/4", "state": "opened", "source_branch": "feat/x", "target_branch": "main"}
+		]`))
+	}))
+	defer srv.Close()
+
+	info, err := lookupUpstreamPR(t.Context(), srv.Client(),
+		upstreamRepoSettings{Provider: "gitlab", APIBase: srv.URL}, "o", "r", "feat/x", "main")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if info.state != "open" || info.number != 4 {
+		t.Errorf("info = %+v, want the open MR !4 over the old closed !1", info)
+	}
+}
+
+// TestLookupUpstreamPRWalksAllPages asserts a full first page (100 entries, no
+// match) does not end the lookup: the match on page 2 must still be found.
+func TestLookupUpstreamPRWalksAllPages(t *testing.T) {
+	var filler strings.Builder
+	filler.WriteString("[")
+	for i := range 100 {
+		if i > 0 {
+			filler.WriteString(",")
+		}
+		fmt.Fprintf(&filler, `{"number": %d, "html_url": "https://github.com/o/r/pull/%d", "state": "open", "head": {"ref": "other/branch-%d"}}`, i+1, i+1, i+1)
+	}
+	filler.WriteString("]")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "2" {
+			_, _ = w.Write([]byte(`[{"number": 101, "html_url": "https://github.com/o/r/pull/101", "state": "open", "head": {"ref": "export/issue-7"}}]`))
+			return
+		}
+		_, _ = w.Write([]byte(filler.String()))
+	}))
+	defer srv.Close()
+
+	info, err := lookupUpstreamPR(t.Context(), srv.Client(),
+		upstreamRepoSettings{Provider: "github", APIBase: srv.URL}, "o", "r", "export/issue-7", "main")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if info.number != 101 || info.state != "open" {
+		t.Errorf("info = %+v, want the page-2 match #101", info)
 	}
 }
 
@@ -1432,6 +1799,40 @@ func TestSyncUpstreamPRsOpen(t *testing.T) {
 	o.syncUpstreamPRs(context.Background())
 	if len(o.taskQueue) != 0 {
 		t.Fatalf("second pass must not duplicate the revision, queued = %d", len(o.taskQueue))
+	}
+}
+
+// TestSyncUpstreamPRsOwnerOnlyAdvancesCursors: when only token-owner comments
+// arrived (all filtered out), the cursors still move past them on disk — no
+// auto round is consumed and no revision is queued.
+func TestSyncUpstreamPRsOwnerOnlyAdvancesCursors(t *testing.T) {
+	comments := map[string]string{
+		"/repos/o/r/issues/71/comments": `[{"id": 105, "body": "owner remark", "user": {"login": "bot-owner"}}]`,
+	}
+	o, rec, statePath := newSyncHarness(t, openPullList, comments, map[string]upstreamSyncState{
+		"o/r#42": {AutoRounds: 1, LastIssueCommentID: 100},
+	})
+	o.syncUpstreamPRs(context.Background())
+
+	if len(o.taskQueue) != 0 {
+		t.Fatalf("owner-only comments must not queue a revision, queued = %d", len(o.taskQueue))
+	}
+	if rec.commentedWith("доработку") {
+		t.Errorf("no revision notice must be posted, comments = %v", rec.comments)
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	entry, ok := st["o/r#42"]
+	if !ok {
+		t.Fatal("state entry missing")
+	}
+	if entry.LastIssueCommentID != 105 {
+		t.Errorf("cursor must advance past the filtered comment: %+v", entry)
+	}
+	if entry.AutoRounds != 1 {
+		t.Errorf("autoRounds must not grow without feedback: %d, want 1", entry.AutoRounds)
 	}
 }
 
