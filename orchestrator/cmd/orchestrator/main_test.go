@@ -234,10 +234,11 @@ type fakeGitea struct {
 	comments   map[int64][]string
 	listHits   int // GET /issues list call count
 
-	failMerge      bool                  // merge endpoint answers 409 instead of merging
-	prsCreated     int                   // POST /pulls call count
-	merges         map[int64][]mergeCall // PR index -> recorded merge calls
-	reviewRequests map[int64][]string    // PR index -> requested reviewers
+	failMerge       bool                  // merge endpoint answers 409 instead of merging
+	prsCreated      int                   // POST /pulls call count
+	createdPRTitles []string              // POST /pulls titles, in creation order
+	merges          map[int64][]mergeCall // PR index -> recorded merge calls
+	reviewRequests  map[int64][]string    // PR index -> requested reviewers
 
 	pullsJSON          string                     // GET /pulls (list) response
 	edits              map[int64]string           // PR index -> body sent via PATCH
@@ -412,6 +413,12 @@ func (fg *fakeGitea) handler() http.Handler {
 			fmt.Fprint(w, orEmptyArray(fg.reviewCommentsJSON[n][id]))
 		case len(parts) == 1 && parts[0] == "pulls" && r.Method == http.MethodPost:
 			fg.prsCreated++
+			var po struct {
+				Title string `json:"title"`
+			}
+			if err := json.UnmarshalRead(r.Body, &po); err == nil {
+				fg.createdPRTitles = append(fg.createdPRTitles, po.Title)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			// The SDK parses PullRequest.Index from the "number" field.
 			fmt.Fprint(w, `{"number":42,"html_url":"http://fake.local/f/r/pulls/42"}`)
@@ -2659,5 +2666,86 @@ func TestNodeNotifySuppression(t *testing.T) {
 	}
 	if p := mock.path(0); !strings.Contains(p, "/botTESTTOKEN/sendMessage") {
 		t.Errorf("request path = %q, want the bot sendMessage path", p)
+	}
+}
+
+// initFinalizeWorkspaceGit seeds a git workspace for finalize tests: main with
+// one commit plus a task branch carrying one change, so branchDiffStat finds a
+// non-empty diff against main.
+func initFinalizeWorkspaceGit(t *testing.T, o *orchestrator, repo string, index int64) {
+	t.Helper()
+	ws := workspaceDir(o.cfg.WorkspacesDir, repo, index)
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatalf("mkdir workspace: %v", err)
+	}
+	runTestGit(t, ws, "init", "-b", "main")
+	runTestGit(t, ws, "commit", "--allow-empty", "-m", "initial")
+	runTestGit(t, ws, "checkout", "-b", "ai/issue-"+strconv.FormatInt(index, 10))
+	if err := os.WriteFile(filepath.Join(ws, "feature.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatalf("write feature file: %v", err)
+	}
+	runTestGit(t, ws, "add", "feature.txt")
+	runTestGit(t, ws, "commit", "-m", "work")
+}
+
+// TestFinalizeUsesConventionalCommitSubject asserts finalize derives both the PR
+// title and the squash-merge title from a valid Conventional Commit subject
+// returned by the fast role, appending the "(#<N>)" reference exactly once.
+func TestFinalizeUsesConventionalCommitSubject(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+	gw := captureFastServer(t, "fix: correct title", nil)
+	defer gw.Close()
+	o.cfg.LLMGatewayURL = gw.URL
+	initFinalizeWorkspaceGit(t, o, "r", 7)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	merged, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0, exportTarget{})
+	if err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	if !merged {
+		t.Error("finalize did not report auto-merge")
+	}
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if len(fg.createdPRTitles) != 1 || fg.createdPRTitles[0] != "fix: correct title (#7)" {
+		t.Errorf("created PR titles = %v, want [%q]", fg.createdPRTitles, "fix: correct title (#7)")
+	}
+	if len(fg.merges[42]) != 1 || fg.merges[42][0].title != "fix: correct title (#7)" {
+		t.Errorf("merge calls = %+v, want title %q", fg.merges[42], "fix: correct title (#7)")
+	}
+}
+
+// TestFinalizeSubjectFallbackIsLegacy asserts finalize keeps the exact legacy
+// "feat: <title> (#N)" title when the fast role returns a generic fallback
+// subject (invalid Conventional Commit output).
+func TestFinalizeSubjectFallbackIsLegacy(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	o, _ := newFinalizeTestOrchestrator(t, fg)
+	gw := echoServer(t, http.StatusOK, "update: nope")
+	defer gw.Close()
+	o.cfg.LLMGatewayURL = gw.URL
+	initFinalizeWorkspaceGit(t, o, "r", 7)
+
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken("dummy-token"))
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if _, err := o.finalize(context.Background(), client, "f", "r", 7, "ai/issue-7", "title", "body", "", "report", "", true, false, 0, exportTarget{}); err != nil {
+		t.Fatalf("finalize: %v", err)
+	}
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if len(fg.createdPRTitles) != 1 || fg.createdPRTitles[0] != "feat: title (#7)" {
+		t.Errorf("created PR titles = %v, want [%q]", fg.createdPRTitles, "feat: title (#7)")
+	}
+	if len(fg.merges[42]) != 1 || fg.merges[42][0].title != "feat: title (#7)" {
+		t.Errorf("merge calls = %+v, want title %q", fg.merges[42], "feat: title (#7)")
 	}
 }
