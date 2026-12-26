@@ -13,8 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	codegitea "code.gitea.io/sdk/gitea"
 )
 
 // ---- upstream delivery (issue #16) ----
@@ -233,8 +237,12 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 	token := s.token()
 	cloneURL := s.gitURL(token)
 	base := s.baseBranch()
-	exportBranch := fmt.Sprintf("export/issue-%d", index)
-	msg := fmt.Sprintf("feat: %s (#%d)", title, index)
+	// The export branch and the commit reference the external issue number when
+	// one is explicitly mentioned, else the Gitea index. The ai/ prefix is
+	// Gitea-internal and never leaks upstream.
+	num := upstreamIssueNumber(extractExternalIssueNumber(title, prBody), index)
+	exportBranch := upstreamExportBranch(title, prBody, index)
+	msg := fmt.Sprintf("feat: %s (#%s)", title, num)
 
 	// Fresh base from the upstream, then the export branch off it. The local
 	// origin/main (Gitea) is never merged into or modified here.
@@ -521,4 +529,741 @@ func createGitLabMergeRequest(ctx context.Context, client *http.Client, s upstre
 		return "", fmt.Errorf("decode merge request: %w", err)
 	}
 	return mr.Link, nil
+}
+
+// ---- upstream PR sync (issue #37) ----
+//
+// A background loop reconciles every exported PR with its upstream fate: a
+// merged/closed upstream PR closes the local artifacts, new human comments on
+// an open one trigger an automatic revision round (capped), and comment cursors
+// plus round counters persist in a state file so restarts never re-send old
+// feedback or loop forever.
+
+// maxUpstreamAutoRounds caps how many automatic revision rounds one upstream
+// PR may trigger; after that the sync loop leaves it to humans. A manual
+// ai-revise resets the counter.
+const maxUpstreamAutoRounds = 3
+
+// upstreamPRSyncInterval is the default tick of the sync loop, a package
+// variable so tests can shorten it.
+var upstreamPRSyncInterval = 3 * time.Minute
+
+var (
+	// upstreamIssueMentionRe matches explicit external issue references such
+	// as "upstream issue: 37" or "external_issue #37".
+	upstreamIssueMentionRe = regexp.MustCompile(`(?i)\b(?:upstream|external)[ _]+issue\s*[:=]?\s*#?(\d+)`)
+	// upstreamIssueURLRe matches issue links, including GitLab's "/-/issues/N".
+	upstreamIssueURLRe = regexp.MustCompile(`(?i)/(?:-/)?issues/(\d+)`)
+	// upstreamDirectiveLineRe matches issue-directive lines stripped from the
+	// clean upstream body: they reference Gitea-internal numbers the upstream
+	// cannot resolve ("Parent issue:", "Closes #N", "Fixes", "Resolves #N").
+	upstreamDirectiveLineRe = regexp.MustCompile(`(?i)^\s*(?:parent\s+issue\s*:|closes\b|fixes\b|resolves\b)`)
+)
+
+// agentPRSectionHeaders are the buildPRBody section headers cut from the clean
+// upstream body: agent reports are Gitea-internal process noise.
+var agentPRSectionHeaders = []string{
+	"## 🏗️ Дизайн и план (архитектор)",
+	"## 💻 Реализация (кодер)",
+	"## 🔍 Ревьюер",
+}
+
+// extractExternalIssueNumber finds the external (upstream) issue number in an
+// issue title or body: an explicit "upstream/external issue" mention wins over
+// an issues/<N> link (GitLab: /-/issues/<N>); the title is searched first.
+// Returns "" when no explicit external number is present.
+func extractExternalIssueNumber(title, body string) string {
+	for _, text := range []string{title, body} {
+		if m := upstreamIssueMentionRe.FindStringSubmatch(text); m != nil {
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 {
+				return strconv.FormatInt(n, 10)
+			}
+		}
+	}
+	for _, text := range []string{title, body} {
+		if m := upstreamIssueURLRe.FindStringSubmatch(text); m != nil {
+			if n, err := strconv.ParseInt(m[1], 10, 64); err == nil && n > 0 {
+				return strconv.FormatInt(n, 10)
+			}
+		}
+	}
+	return ""
+}
+
+// upstreamIssueNumber resolves the issue number used for the export branch and
+// the upstream commit/PR reference: the explicit external number when found,
+// else the Gitea issue index.
+func upstreamIssueNumber(ext string, index int64) string {
+	if ext != "" {
+		return ext
+	}
+	return strconv.FormatInt(index, 10)
+}
+
+// upstreamExportBranch is the export branch for an issue: export/issue-<N> with
+// N the external number when explicitly mentioned, else the Gitea index. Never
+// the Gitea-internal ai/ prefix — upstream must not see it.
+func upstreamExportBranch(title, body string, giteaIndex int64) string {
+	return fmt.Sprintf("export/issue-%s", upstreamIssueNumber(extractExternalIssueNumber(title, body), giteaIndex))
+}
+
+// buildUpstreamPRBody renders the clean upstream PR body: the issue body with
+// the agent report sections cut, directive lines (Parent issue:, Closes, Fixes,
+// Resolves #N) stripped, and "Closes #<ext>" prepended ONLY when an explicit
+// external number was found — never the Gitea index, which would close a random
+// upstream issue with the same number.
+func buildUpstreamPRBody(title, issueBody string) string {
+	ext := extractExternalIssueNumber(title, issueBody)
+	var kept []string
+	inAgentSection := false
+	for _, line := range strings.Split(issueBody, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inAgentSection = false
+			for _, h := range agentPRSectionHeaders {
+				if trimmed == h {
+					inAgentSection = true
+					break
+				}
+			}
+			if inAgentSection {
+				continue
+			}
+		}
+		if inAgentSection || upstreamDirectiveLineRe.MatchString(line) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	clean := strings.TrimSpace(strings.Join(kept, "\n"))
+	if ext != "" {
+		return fmt.Sprintf("Closes #%s\n\n%s", ext, clean)
+	}
+	return clean
+}
+
+// ---- persisted sync state ----
+
+// upstreamSyncState is the persisted per-key state of the sync loop ("owner/
+// repo#N"): comment cursors keep feedback from being re-sent after a restart,
+// AutoRounds caps the automatic revision rounds.
+type upstreamSyncState struct {
+	LastIssueCommentID  int64 `json:"last_issue_comment_id"`
+	LastReviewCommentID int64 `json:"last_review_comment_id"`
+	LastReviewID        int64 `json:"last_review_id"`
+	AutoRounds          int   `json:"auto_rounds"`
+}
+
+// defaultUpstreamStateFilePath is ~/.local/share/ai-factory/upstream-state.json.
+func defaultUpstreamStateFilePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".local", "share", "ai-factory", "upstream-state.json")
+}
+
+// loadUpstreamState reads the sync state file. A missing file is inert (empty
+// map, nil error); malformed JSON is reported so the caller starts fresh
+// instead of crashing the loop.
+func loadUpstreamState(path string) (map[string]upstreamSyncState, error) {
+	if strings.TrimSpace(path) == "" {
+		return map[string]upstreamSyncState{}, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]upstreamSyncState{}, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", path, err)
+	}
+	state := map[string]upstreamSyncState{}
+	if err := json.UnmarshalRead(strings.NewReader(string(data)), &state); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return state, nil
+}
+
+// saveUpstreamState writes the state atomically: a temp file in the same
+// directory followed by os.Rename, so a crash mid-write can never corrupt the
+// state the next restart depends on.
+func saveUpstreamState(path string, state map[string]upstreamSyncState) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return fmt.Errorf("encode state: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create state dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, ".upstream-state-*.json")
+	if err != nil {
+		return fmt.Errorf("create temp state: %w", err)
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return fmt.Errorf("write temp state: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("close temp state: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		os.Remove(tmpName)
+		return fmt.Errorf("rename state: %w", err)
+	}
+	return nil
+}
+
+// loadUpstreamStateLocked lazily loads the state file into o.upstreamState.
+// The caller must hold o.upstreamStateMu.
+func (o *orchestrator) loadUpstreamStateLocked() {
+	if o.upstreamState != nil {
+		return
+	}
+	state, err := loadUpstreamState(o.cfg.UpstreamsStateFile)
+	if err != nil {
+		slog.Warn("upstream state file ignored; starting fresh", "error", err)
+		state = map[string]upstreamSyncState{}
+	}
+	o.upstreamState = state
+}
+
+// upstreamStateGet returns the state entry for key (zero value when unknown).
+func (o *orchestrator) upstreamStateGet(key string) upstreamSyncState {
+	o.upstreamStateMu.Lock()
+	defer o.upstreamStateMu.Unlock()
+	o.loadUpstreamStateLocked()
+	return o.upstreamState[key]
+}
+
+// upstreamStateSet stores st for key and persists the whole map atomically.
+func (o *orchestrator) upstreamStateSet(key string, st upstreamSyncState) {
+	o.upstreamStateMu.Lock()
+	defer o.upstreamStateMu.Unlock()
+	o.loadUpstreamStateLocked()
+	o.upstreamState[key] = st
+	if err := saveUpstreamState(o.cfg.UpstreamsStateFile, o.upstreamState); err != nil {
+		slog.Warn("save upstream state failed", "key", key, "error", err)
+	}
+}
+
+// upstreamStateDelete removes the key and persists. Called when the upstream
+// PR reached a terminal fate, so a re-delivered branch starts a fresh budget.
+func (o *orchestrator) upstreamStateDelete(key string) {
+	o.upstreamStateMu.Lock()
+	defer o.upstreamStateMu.Unlock()
+	o.loadUpstreamStateLocked()
+	delete(o.upstreamState, key)
+	if err := saveUpstreamState(o.cfg.UpstreamsStateFile, o.upstreamState); err != nil {
+		slog.Warn("save upstream state failed", "error", err)
+	}
+}
+
+// resetUpstreamAutoRounds zeroes the auto-round counter for key (a manual
+// ai-revise grants a fresh budget); the cursors are kept so the sync loop does
+// not re-send old comments. Creates no entry when the key is unknown.
+func (o *orchestrator) resetUpstreamAutoRounds(key string) {
+	o.upstreamStateMu.Lock()
+	defer o.upstreamStateMu.Unlock()
+	o.loadUpstreamStateLocked()
+	st, ok := o.upstreamState[key]
+	if !ok {
+		return
+	}
+	st.AutoRounds = 0
+	o.upstreamState[key] = st
+	if err := saveUpstreamState(o.cfg.UpstreamsStateFile, o.upstreamState); err != nil {
+		slog.Warn("save upstream state failed", "key", key, "error", err)
+	}
+}
+
+// tokenOwnerLogin returns the login of the upstream API token's owner (GitHub
+// "login", GitLab "username"), cached per API base so the sync loop can filter
+// the token's own comments out of human feedback without re-querying.
+func (o *orchestrator) tokenOwnerLogin(ctx context.Context, client *http.Client, s upstreamRepoSettings) string {
+	base := s.apiBase()
+	o.upstreamOwnerMu.Lock()
+	if o.upstreamOwnerCache == nil {
+		o.upstreamOwnerCache = map[string]string{}
+	}
+	login := o.upstreamOwnerCache[base]
+	o.upstreamOwnerMu.Unlock()
+	if login != "" {
+		return login
+	}
+	data, err := upstreamAPICall(ctx, client, s, http.MethodGet, base+"/user", nil)
+	if err != nil {
+		slog.Warn("upstream token owner lookup failed", "error", err)
+		return ""
+	}
+	var u struct {
+		Login    string `json:"login"`
+		Username string `json:"username"`
+	}
+	if err := json.UnmarshalRead(bytes.NewReader(data), &u); err != nil {
+		slog.Warn("decode upstream user", "error", err)
+		return ""
+	}
+	login = cmp.Or(u.Login, u.Username)
+	if login != "" {
+		o.upstreamOwnerMu.Lock()
+		o.upstreamOwnerCache[base] = login
+		o.upstreamOwnerMu.Unlock()
+	}
+	return login
+}
+
+// ---- upstream PR fate lookup ----
+
+// upstreamPRInfo is the upstream fate of one export branch: open, merged or
+// closed, plus the PR number and web link.
+type upstreamPRInfo struct {
+	state  string // open | merged | closed
+	number int64
+	link   string
+}
+
+// lookupUpstreamPR finds the upstream PR/MR for the export branch in any state
+// (GitHub state=all, GitLab state=all) and reports its fate. Branch matching is
+// client-side (a head branch may exist for several PRs over time); pages are
+// 100 entries and a short page ends the scan.
+func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (upstreamPRInfo, error) {
+	if s.Provider == "gitlab" {
+		project := gitLabProject(s, owner, repo)
+		for page := 1; ; page++ {
+			apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=all&source_branch=%s&per_page=100&page=%d",
+				s.apiBase(), project, url.QueryEscape(head), page)
+			data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+			if err != nil {
+				return upstreamPRInfo{}, err
+			}
+			var mrs []struct {
+				IID    int    `json:"iid"`
+				Link   string `json:"web_url"`
+				State  string `json:"state"`
+				Source string `json:"source_branch"`
+			}
+			if err := json.UnmarshalRead(bytes.NewReader(data), &mrs); err != nil {
+				return upstreamPRInfo{}, fmt.Errorf("decode merge requests: %w", err)
+			}
+			for _, mr := range mrs {
+				if mr.Source == head && mr.Link != "" {
+					return upstreamPRInfo{state: gitLabPRState(mr.State), number: int64(mr.IID), link: mr.Link}, nil
+				}
+			}
+			if len(mrs) < 100 {
+				return upstreamPRInfo{}, nil
+			}
+		}
+	}
+	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
+	for page := 1; ; page++ {
+		apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&per_page=100&page=%d",
+			s.apiBase(), apiOwner, apiRepo, page)
+		data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return upstreamPRInfo{}, err
+		}
+		var pulls []struct {
+			Number int    `json:"number"`
+			Link   string `json:"html_url"`
+			State  string `json:"state"`
+			Merged bool   `json:"merged"`
+			Head   struct {
+				Ref string `json:"ref"`
+			} `json:"head"`
+		}
+		if err := json.UnmarshalRead(bytes.NewReader(data), &pulls); err != nil {
+			return upstreamPRInfo{}, fmt.Errorf("decode pull requests: %w", err)
+		}
+		for _, p := range pulls {
+			if p.Head.Ref == head && p.Link != "" {
+				state := "open"
+				if p.State == "closed" && p.Merged {
+					state = "merged"
+				} else if p.State == "closed" {
+					state = "closed"
+				}
+				return upstreamPRInfo{state: state, number: int64(p.Number), link: p.Link}, nil
+			}
+		}
+		if len(pulls) < 100 {
+			return upstreamPRInfo{}, nil
+		}
+	}
+}
+
+// gitLabPRState maps a GitLab MR state to the sync loop's fate vocabulary.
+func gitLabPRState(state string) string {
+	switch state {
+	case "merged":
+		return "merged"
+	case "closed", "locked":
+		return "closed"
+	default:
+		return "open"
+	}
+}
+
+// ---- upstream comment collection ----
+
+// upstreamComment is one human comment on the upstream PR.
+type upstreamComment struct {
+	ID    int64
+	Login string
+	Body  string
+}
+
+// upstreamCursors are the per-category cursors a pass advances to: the maximum
+// comment id seen (including filtered bot/orchestrator ones, so they are never
+// re-fetched).
+type upstreamCursors struct{ issue, reviewComment, review int64 }
+
+// fetchUpstreamComments pages one comments endpoint 100 at a time and returns
+// the entries above cursor that pass the human filter (non-empty body, not the
+// token owner, not an orchestrator service comment). The returned maxID is the
+// highest id seen on the wire, filtered or not.
+func fetchUpstreamComments(ctx context.Context, client *http.Client, s upstreamRepoSettings, apiURL string, cursor int64, ownerLogin string) ([]upstreamComment, int64, error) {
+	var kept []upstreamComment
+	var maxID int64
+	for page := 1; ; page++ {
+		pageURL := apiURL
+		if strings.Contains(pageURL, "?") {
+			pageURL += fmt.Sprintf("&per_page=100&page=%d", page)
+		} else {
+			pageURL += fmt.Sprintf("?per_page=100&page=%d", page)
+		}
+		data, err := upstreamAPICall(ctx, client, s, http.MethodGet, pageURL, nil)
+		if err != nil {
+			return nil, 0, err
+		}
+		var cs []struct {
+			ID   int64  `json:"id"`
+			Body string `json:"body"`
+			User struct {
+				Login string `json:"login"`
+			} `json:"user"`
+			Author struct {
+				Username string `json:"username"`
+			} `json:"author"`
+			System bool `json:"system"`
+		}
+		if err := json.UnmarshalRead(bytes.NewReader(data), &cs); err != nil {
+			return nil, 0, fmt.Errorf("decode comments: %w", err)
+		}
+		for _, c := range cs {
+			if c.ID > maxID {
+				maxID = c.ID
+			}
+			if c.ID <= cursor || c.System || strings.TrimSpace(c.Body) == "" {
+				continue
+			}
+			login := cmp.Or(c.User.Login, c.Author.Username)
+			if ownerLogin != "" && strings.EqualFold(login, ownerLogin) {
+				continue
+			}
+			if isOrchestratorComment(c.Body) {
+				continue
+			}
+			kept = append(kept, upstreamComment{ID: c.ID, Login: login, Body: strings.TrimSpace(c.Body)})
+		}
+		if len(cs) < 100 {
+			return kept, maxID, nil
+		}
+	}
+}
+
+// formatUpstreamFeedback assembles the collected comments into the revision
+// feedback block handed to the coder (same shape as collectHumanFeedback's).
+func formatUpstreamFeedback(issueComments, reviewComments, reviews []upstreamComment) string {
+	var b strings.Builder
+	sections := []struct {
+		header string
+		list   []upstreamComment
+	}{
+		{"## Upstream PR Discussion", issueComments},
+		{"## Upstream PR Review Comments", reviewComments},
+		{"## Upstream PR Reviews", reviews},
+	}
+	for _, sec := range sections {
+		if len(sec.list) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "%s\n\n", sec.header)
+		for _, c := range sec.list {
+			fmt.Fprintf(&b, "- **%s** (#%d): %s\n", c.Login, c.ID, c.Body)
+		}
+		b.WriteString("\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// ---- the sync loop ----
+
+// runUpstreamPRSync is the background loop reconciling every exported PR with
+// its upstream fate. It runs on reindexCtx (cancelled at shutdown) and ticks on
+// cfg.UpstreamPRSyncMinutes (the package variable upstreamPRSyncInterval is the
+// fallback used by tests).
+func (o *orchestrator) runUpstreamPRSync(ctx context.Context) {
+	interval := upstreamPRSyncInterval
+	if o.cfg.UpstreamPRSyncMinutes > 0 {
+		interval = time.Duration(o.cfg.UpstreamPRSyncMinutes) * time.Minute
+	}
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		o.syncUpstreamPRs(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// syncUpstreamPRs performs one pass over every configured upstream repository.
+func (o *orchestrator) syncUpstreamPRs(ctx context.Context) {
+	repos, err := loadUpstreamReposFile(o.cfg.UpstreamsFile)
+	if err != nil {
+		slog.Warn("upstream sync: upstreams file ignored", "error", err)
+		return
+	}
+	for key, s := range repos {
+		owner, repo, _ := strings.Cut(key, "/")
+		if owner == "" || repo == "" {
+			continue
+		}
+		o.syncUpstreamRepo(ctx, key, owner, repo, s)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// syncUpstreamRepo walks the open ai/ PRs of one repo and reconciles each
+// against its upstream PR/MR.
+func (o *orchestrator) syncUpstreamRepo(ctx context.Context, key, owner, repo string, s upstreamRepoSettings) {
+	gitea, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
+		codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
+	if err != nil {
+		slog.Warn("upstream sync: gitea client", "repo", key, "error", err)
+		return
+	}
+	api := &http.Client{Timeout: dependencyCheckTimeout}
+	for page := 1; ; page++ {
+		prs, _, err := gitea.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{
+			State:       codegitea.StateOpen,
+			ListOptions: codegitea.ListOptions{Page: page, PageSize: 50},
+		})
+		if err != nil {
+			slog.Warn("upstream sync: list open PRs", "repo", key, "page", page, "error", err)
+			return
+		}
+		for _, pr := range prs {
+			if pr == nil || pr.Head == nil {
+				continue
+			}
+			idx, ok, perr := parseAiIssueBranch(pr.Head.Ref)
+			if perr != nil || !ok {
+				continue
+			}
+			o.syncOneUpstreamPR(ctx, gitea, api, s, owner, repo, pr, idx)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		if len(prs) < 50 {
+			return
+		}
+	}
+}
+
+// syncOneUpstreamPR reconciles one exported PR: skip when its issue already has
+// a queued/running task, resolve the delivery mode from the issue labels, look
+// up the upstream fate and act on it.
+func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.Client, api *http.Client, s upstreamRepoSettings, owner, repo string, pr *codegitea.PullRequest, idx int64) {
+	stateKey := fmt.Sprintf("%s/%s#%d", owner, repo, idx)
+	if o.store.contains(stateKey) {
+		return
+	}
+	issue, _, err := gitea.GetIssue(owner, repo, idx)
+	if err != nil {
+		slog.Warn("upstream sync: fetch source issue", "owner", owner, "repo", repo, "issue", idx, "error", err)
+		return
+	}
+	hasLocalOnly, hasPushMain, hasUpstreamPR := false, false, false
+	for _, l := range issue.Labels {
+		switch l.Name {
+		case labelAILocalOnly:
+			hasLocalOnly = true
+		case labelAIPushMain:
+			hasPushMain = true
+		case labelAIUpstreamPR:
+			hasUpstreamPR = true
+		}
+	}
+	target := resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR)
+	if target.mode != exportPR {
+		return
+	}
+	head := upstreamExportBranch(issue.Title, issue.Body, idx)
+	info, err := lookupUpstreamPR(ctx, api, s, owner, repo, head, s.baseBranch())
+	if err != nil {
+		slog.Warn("upstream sync: lookup export PR", "owner", owner, "repo", repo, "issue", idx, "error", err)
+		return
+	}
+	if info.number == 0 && info.link == "" {
+		return // no upstream PR for this branch yet
+	}
+	switch info.state {
+	case "merged":
+		o.finishUpstreamPR(ctx, gitea, owner, repo, pr, idx, info.link, true)
+	case "closed":
+		o.finishUpstreamPR(ctx, gitea, owner, repo, pr, idx, info.link, false)
+	case "open":
+		o.reviseFromUpstream(ctx, gitea, api, s, owner, repo, pr, idx, info, target)
+	}
+}
+
+// finishUpstreamPR reconciles a merged or closed upstream PR/MR: ready-for-human
+// comes off the PR and the issue, the upstream link is commented, the local PR
+// is closed (never merged — the upstream merge is the merge) and, when merged,
+// the source issue is closed too: Gitea's issues "closed" webhook then fires
+// unblockDependents. The state key is dropped either way.
+func (o *orchestrator) finishUpstreamPR(ctx context.Context, gitea *codegitea.Client, owner, repo string, pr *codegitea.PullRequest, idx int64, link string, merged bool) {
+	removeReadyHuman := func(index int64) {
+		labels, _, err := gitea.ListRepoLabels(owner, repo, codegitea.ListLabelsOptions{})
+		if err != nil {
+			slog.Warn("upstream sync: list labels", "owner", owner, "repo", repo, "error", err)
+			return
+		}
+		for _, l := range labels {
+			if l.Name == labelReadyHuman {
+				// Gitea may reject issue-style label removal on PRs; warn only.
+				if err := removeIssueLabel(ctx, gitea, owner, repo, index, l.ID); err != nil {
+					slog.Warn("upstream sync: remove ready-for-human", "owner", owner, "repo", repo, "index", index, "error", err)
+				}
+				return
+			}
+		}
+	}
+	removeReadyHuman(pr.Index)
+	removeReadyHuman(idx)
+	if merged {
+		commentIssue(gitea, owner, repo, idx, fmt.Sprintf("✅ Апстрим Pull Request смержен: %s", link))
+	} else {
+		commentIssue(gitea, owner, repo, idx, fmt.Sprintf("ℹ️ Апстрим Pull Request закрыт без слияния: %s", link))
+	}
+	closed := codegitea.StateClosed
+	if _, _, err := gitea.EditPullRequest(owner, repo, pr.Index, codegitea.EditPullRequestOption{State: &closed}); err != nil {
+		slog.Warn("upstream sync: close local PR", "owner", owner, "repo", repo, "pr", pr.Index, "error", err)
+	}
+	if merged {
+		if _, _, err := gitea.EditIssue(owner, repo, idx, codegitea.EditIssueOption{State: &closed}); err != nil {
+			slog.Warn("upstream sync: close source issue", "owner", owner, "repo", repo, "issue", idx, "error", err)
+		}
+	}
+	o.upstreamStateDelete(fmt.Sprintf("%s/%s#%d", owner, repo, idx))
+	terminal := "closed"
+	if merged {
+		terminal = "merged"
+	}
+	slog.Info("upstream sync: upstream PR terminal", "owner", owner, "repo", repo, "issue", idx, "pr", pr.Index, "state", terminal)
+}
+
+// reviseFromUpstream queues an automatic revision when an open upstream PR
+// carries new human comments: collect strictly-above-cursor comments, filter
+// the token owner and orchestrator chatter, hand the feedback to the coder via
+// task.externalFeedback and advance the cursors + round counter atomically.
+func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.Client, api *http.Client, s upstreamRepoSettings, owner, repo string, pr *codegitea.PullRequest, idx int64, info upstreamPRInfo, target exportTarget) {
+	stateKey := fmt.Sprintf("%s/%s#%d", owner, repo, idx)
+	st := o.upstreamStateGet(stateKey)
+	if st.AutoRounds >= maxUpstreamAutoRounds {
+		slog.Info("upstream sync: auto rounds exhausted", "owner", owner, "repo", repo, "issue", idx, "rounds", st.AutoRounds)
+		return
+	}
+	ownerLogin := o.tokenOwnerLogin(ctx, api, s)
+	issueComments, issueCursor, err := o.upstreamIssueComments(ctx, api, s, owner, repo, info.number, ownerLogin, st)
+	if err != nil {
+		slog.Warn("upstream sync: collect comments", "owner", owner, "repo", repo, "issue", idx, "error", err)
+		return
+	}
+	feedback := formatUpstreamFeedback(issueComments, nil, nil)
+	cursors := upstreamCursors{issue: issueCursor}
+	if s.Provider != "gitlab" {
+		apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
+		reviewComments, rcCursor, err := fetchUpstreamComments(ctx, api, s,
+			fmt.Sprintf("%s/repos/%s/%s/pulls/%d/comments", s.apiBase(), apiOwner, apiRepo, info.number), st.LastReviewCommentID, ownerLogin)
+		if err != nil {
+			slog.Warn("upstream sync: collect review comments", "owner", owner, "repo", repo, "issue", idx, "error", err)
+			return
+		}
+		reviews, rCursor, err := fetchUpstreamComments(ctx, api, s,
+			fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", s.apiBase(), apiOwner, apiRepo, info.number), st.LastReviewID, ownerLogin)
+		if err != nil {
+			slog.Warn("upstream sync: collect reviews", "owner", owner, "repo", repo, "issue", idx, "error", err)
+			return
+		}
+		feedback = formatUpstreamFeedback(issueComments, reviewComments, reviews)
+		cursors = upstreamCursors{issue: issueCursor, reviewComment: rcCursor, review: rCursor}
+	}
+	if strings.TrimSpace(feedback) == "" {
+		return // nothing new from humans
+	}
+	if o.draining.Load() {
+		return
+	}
+	if !o.store.try(stateKey) {
+		slog.Info("upstream sync: task already queued or running; skip", "key", stateKey)
+		return
+	}
+	t := task{
+		key:              stateKey,
+		owner:            owner,
+		repo:             repo,
+		index:            idx,
+		skipArchitect:    true,
+		isRevision:       true,
+		autoMerge:        false,
+		prIndex:          pr.Index,
+		export:           target,
+		externalFeedback: feedback,
+	}
+	select {
+	case o.taskQueue <- t:
+	default:
+		// Queue full: release the dedup key and leave the cursors unadvanced so
+		// the comments are picked up on the next pass.
+		o.store.release(stateKey)
+		slog.Info("upstream sync: queue full; cursors not advanced", "key", stateKey)
+		return
+	}
+	commentIssue(gitea, owner, repo, idx, "🔁 Замечания из апстримного Pull Request — запускаю доработку.")
+	st.AutoRounds++
+	st.LastIssueCommentID = cursors.issue
+	st.LastReviewCommentID = cursors.reviewComment
+	st.LastReviewID = cursors.review
+	o.upstreamStateSet(stateKey, st)
+	slog.Info("upstream sync: revision queued", "owner", owner, "repo", repo, "issue", idx, "pr", pr.Index, "round", st.AutoRounds)
+}
+
+// upstreamIssueComments fetches the issue/notes thread of the upstream PR:
+// GitHub issues comments, GitLab non-system MR notes.
+func (o *orchestrator) upstreamIssueComments(ctx context.Context, api *http.Client, s upstreamRepoSettings, owner, repo string, number int64, ownerLogin string, st upstreamSyncState) ([]upstreamComment, int64, error) {
+	if s.Provider == "gitlab" {
+		return fetchUpstreamComments(ctx, api, s,
+			fmt.Sprintf("%s/projects/%s/merge_requests/%d/notes", s.apiBase(), gitLabProject(s, owner, repo), number), st.LastIssueCommentID, ownerLogin)
+	}
+	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
+	return fetchUpstreamComments(ctx, api, s,
+		fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", s.apiBase(), apiOwner, apiRepo, number), st.LastIssueCommentID, ownerLogin)
 }

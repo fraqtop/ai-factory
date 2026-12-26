@@ -191,6 +191,11 @@ type task struct {
 	// upstream settings, resolved from the export override labels and the
 	// hot-reloaded upstreams file when the webhook was received.
 	export exportTarget
+	// externalFeedback carries human comments collected from the upstream PR
+	// by the sync loop (issue #37) straight into the revision task: the loop's
+	// own summary comment on the local PR would be filtered out by
+	// collectHumanFeedback's bot filter, so the feedback travels with the task.
+	externalFeedback string
 	// coderStartLevel is the explicit starting coder level from the
 	// ai-coder-mid / ai-coder-heavy labels (coderStartMid / coderStartHeavy);
 	// coderStartBase when neither label is present. The architect plan hint is
@@ -941,6 +946,10 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 	if hasAuto || hasSimpleAuto {
 		triggerLabel = labelAIAuto
 	}
+	// A manual ai-revise resets the upstream sync loop's auto-round budget for
+	// this issue — the human just asked for another round explicitly. The
+	// comment cursors are kept so old feedback is never re-sent.
+	o.resetUpstreamAutoRounds(key)
 	t := task{
 		key:             key,
 		owner:           owner,

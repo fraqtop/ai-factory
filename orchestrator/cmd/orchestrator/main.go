@@ -267,6 +267,14 @@ type config struct {
 	// Empty file or missing entry = no delivery (legacy behaviour).
 	UpstreamsFile string
 
+	// UpstreamsStateFile persists the upstream PR sync state (comment cursors
+	// and auto-round counters) across restarts; empty disables persistence.
+	UpstreamsStateFile string
+
+	// UpstreamPRSyncMinutes is the tick of the background upstream PR sync
+	// loop; <= 0 disables the loop entirely.
+	UpstreamPRSyncMinutes int
+
 	WorkspacesDir      string
 	MaxReviewLoops     int
 	MaxConcurrentTasks int
@@ -343,6 +351,9 @@ func loadConfig() config {
 		Sampling: newSamplingSettings(os.Getenv("ROLE_SAMPLING"), getEnv("ROLE_SAMPLING_FILE", defaultRoleSamplingFilePath())),
 
 		UpstreamsFile: getEnv("UPSTREAM_REPOS_FILE", defaultUpstreamsFilePath()),
+
+		UpstreamsStateFile:    getEnv("UPSTREAM_STATE_FILE", defaultUpstreamStateFilePath()),
+		UpstreamPRSyncMinutes: getEnvInt("UPSTREAM_PR_SYNC_MINUTES", 3),
 
 		WorkspacesDir:      workspacesDir,
 		MaxReviewLoops:     maxLoops,
@@ -501,6 +512,21 @@ func main() {
 		})
 	}
 
+	// Background upstream PR sync (issue #37): reconciles exported PRs with
+	// their upstream fate (merged/closed/new human comments) on a fixed tick.
+	// Disabled when UPSTREAM_PR_SYNC_MINUTES <= 0; runs on reindexWg so
+	// shutdown cancels and joins it.
+	if cfg.UpstreamPRSyncMinutes > 0 {
+		srv.reindexWg.Go(func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("recovered panic in upstream PR sync", "error", fmt.Errorf("panic: %v", rec))
+				}
+			}()
+			srv.runUpstreamPRSync(srv.reindexCtx)
+		})
+	}
+
 	go func() {
 		slog.Info("orchestrator listening", "addr", cfg.ListenAddr, "gitea_url", cfg.GiteaURL)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -636,6 +662,19 @@ type orchestrator struct {
 	// telegramClient sends idle notifications; nil when Telegram is not
 	// configured (missing token/chat ID or non-positive timeout).
 	telegramClient *http.Client
+
+	// upstreamStateMu guards upstreamState, the persisted upstream PR sync
+	// state (comment cursors + auto-round counters), lazily loaded from
+	// cfg.UpstreamsStateFile. Mutated by the sync loop and by the ai-revise
+	// webhook (which resets the round counter for a manual revision).
+	upstreamStateMu sync.Mutex
+	upstreamState   map[string]upstreamSyncState
+
+	// upstreamOwnerMu guards upstreamOwnerCache: the upstream API token owner
+	// logins per API base (GET {apiBase}/user), fetched once so the sync loop
+	// can filter the token's own comments out of human feedback.
+	upstreamOwnerMu    sync.Mutex
+	upstreamOwnerCache map[string]string
 
 	// nodeNotifyEnabled gates the Mac/RTX node-switch notifications. It is
 	// toggled at runtime by POST /notify/nodes/{on,off} and persisted through

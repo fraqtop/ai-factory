@@ -11,10 +11,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	codegitea "code.gitea.io/sdk/gitea"
 )
 
 // writeUpstreamsFile writes an upstreams.json payload and returns its path.
@@ -866,5 +871,413 @@ func TestSyncUpstreamBaseBranch(t *testing.T) {
 	}
 	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != originBefore {
 		t.Errorf("origin/main moved on divergence: %q, want unchanged %q", after, originBefore)
+	}
+}
+
+// ---- issue #37: external number extraction, clean body, sync loop ----
+
+func TestExtractExternalIssueNumber(t *testing.T) {
+	tests := []struct {
+		name  string
+		title string
+		body  string
+		want  string
+	}{
+		{"mention in title", "feat: X (Upstream issue: #123)", "", "123"},
+		{"mention in body", "feat: X", "Upstream issue: #123", "123"},
+		{"external without hash", "feat: X", "external issue: 123", "123"},
+		{"github url", "feat: X", "see https://github.com/o/r/issues/456", "456"},
+		{"gitlab url", "feat: X", "see https://gitlab.com/grp/proj/-/issues/7", "7"},
+		{"mention wins over url", "Upstream issue: #123", "https://github.com/o/r/issues/456", "123"},
+		{"title wins over body", "Upstream issue: #11", "Upstream issue: #22", "11"},
+		{"no number", "feat: X", "just a plain body", ""},
+		{"zero is not a number", "feat: X", "Upstream issue: #0", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extractExternalIssueNumber(tt.title, tt.body); got != tt.want {
+				t.Errorf("extractExternalIssueNumber(%q, %q) = %q, want %q", tt.title, tt.body, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestUpstreamExportBranch(t *testing.T) {
+	if got := upstreamExportBranch("feat: X", "Upstream issue: #123", 42); got != "export/issue-123" {
+		t.Errorf("explicit number: got %q, want export/issue-123", got)
+	}
+	if got := upstreamExportBranch("feat: X", "plain body", 42); got != "export/issue-42" {
+		t.Errorf("default: got %q, want export/issue-42", got)
+	}
+	// The Gitea-internal ai/ prefix must never leak into an export branch.
+	for _, body := range []string{"", "Upstream issue: #123"} {
+		if got := upstreamExportBranch("feat: X", body, 42); strings.HasPrefix(got, "ai/") {
+			t.Errorf("export branch %q must not use the ai/ prefix", got)
+		}
+	}
+}
+
+func TestBuildUpstreamPRBody(t *testing.T) {
+	issueBody := "Implement feature X.\nParent issue: #7\nCloses #7\n\n" +
+		agentPRSectionHeaders[0] + "\nplan text\n\n" +
+		agentPRSectionHeaders[1] + "\ncoder text\n\n" +
+		agentPRSectionHeaders[2] + "\nreview text\n\n" +
+		"Upstream issue: #123\n"
+
+	got := buildUpstreamPRBody("feat: X", issueBody)
+	if !strings.HasPrefix(got, "Closes #123\n\n") {
+		t.Errorf("explicit external number: body must start with Closes #123, got %q", got)
+	}
+	for _, banned := range []string{"plan text", "coder text", "review text", "Parent issue: #7", "Closes #7", agentPRSectionHeaders[0], agentPRSectionHeaders[1], agentPRSectionHeaders[2]} {
+		if strings.Contains(got, banned) {
+			t.Errorf("clean body must not contain %q:\n%s", banned, got)
+		}
+	}
+	if !strings.Contains(got, "Implement feature X.") {
+		t.Errorf("clean body must keep the original issue text:\n%s", got)
+	}
+
+	// No explicit external number: no Closes line at all (a random upstream
+	// issue with the same number must not be closed), internal directives gone.
+	got = buildUpstreamPRBody("feat: X", "Implement feature X.\nFixes #7\nResolves #7\n")
+	if strings.Contains(got, "Closes") || strings.Contains(got, "Fixes") || strings.Contains(got, "Resolves") {
+		t.Errorf("body without external number must carry no directive lines:\n%s", got)
+	}
+	if !strings.Contains(got, "Implement feature X.") {
+		t.Errorf("clean body must keep the original issue text:\n%s", got)
+	}
+
+	// Mention in the title only is enough for the Closes line.
+	got = buildUpstreamPRBody("feat: X (External issue: 123)", "plain body\n")
+	if !strings.HasPrefix(got, "Closes #123\n\n") {
+		t.Errorf("title mention: body must start with Closes #123, got %q", got)
+	}
+}
+
+// syncRecorder captures the Gitea side effects of one sync pass.
+type syncRecorder struct {
+	mu           sync.Mutex
+	closedPRs    []int64
+	closedIssues []int64
+	labelRemoval []int64
+	comments     []string
+}
+
+func (r *syncRecorder) addClosedPR(n int64) {
+	r.mu.Lock()
+	r.closedPRs = append(r.closedPRs, n)
+	r.mu.Unlock()
+}
+func (r *syncRecorder) addClosedIssue(n int64) {
+	r.mu.Lock()
+	r.closedIssues = append(r.closedIssues, n)
+	r.mu.Unlock()
+}
+func (r *syncRecorder) addLabelRemoval(n int64) {
+	r.mu.Lock()
+	r.labelRemoval = append(r.labelRemoval, n)
+	r.mu.Unlock()
+}
+func (r *syncRecorder) addComment(b string) {
+	r.mu.Lock()
+	r.comments = append(r.comments, b)
+	r.mu.Unlock()
+}
+
+func (r *syncRecorder) hasClosedPR(n int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.closedPRs, n)
+}
+
+func (r *syncRecorder) hasClosedIssue(n int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.closedIssues, n)
+}
+
+func (r *syncRecorder) hasLabelRemoval(n int64) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Contains(r.labelRemoval, n)
+}
+
+func (r *syncRecorder) commentedWith(substr string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.comments {
+		if strings.Contains(c, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// newSyncHarness wires an orchestrator to a fake Gitea (one open ai/issue-42
+// PR and its source issue) and a fake upstream GitHub API (the fate and
+// comments of export/issue-42). pullList is the JSON array the upstream
+// /pulls endpoint returns; comments maps upstream comment endpoint paths to
+// their JSON payloads; seedState pre-populates upstream-state.json.
+func newSyncHarness(t *testing.T, pullList string, comments map[string]string, seedState map[string]upstreamSyncState) (*orchestrator, *syncRecorder, string) {
+	t.Helper()
+	rec := &syncRecorder{}
+
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/pulls":
+			_, _ = w.Write([]byte(`[{"index": 5, "number": 5, "head": {"ref": "ai/issue-42"}}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues/42":
+			_, _ = w.Write([]byte(`{"number": 42, "title": "feat: X", "body": "plain issue body",
+				"labels": [{"id": 11, "name": "ai-upstream-pr"}], "state": "open"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/labels":
+			_, _ = w.Write([]byte(`[{"id": 9, "name": "` + labelReadyHuman + `"}]`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/repos/o/r/issues/"):
+			// /issues/<index>/labels/<id>: record which index lost the label.
+			rest := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/o/r/issues/")
+			idx, _, _ := strings.Cut(rest, "/")
+			n, _ := strconv.Atoi(idx)
+			rec.addLabelRemoval(int64(n))
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/issues/42/comments":
+			var opt struct {
+				Body string `json:"body"`
+			}
+			_ = json.UnmarshalRead(r.Body, &opt)
+			rec.addComment(opt.Body)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id": 1}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/pulls/5":
+			var opt struct {
+				State string `json:"state"`
+			}
+			_ = json.UnmarshalRead(r.Body, &opt)
+			if opt.State == string(codegitea.StateClosed) {
+				rec.addClosedPR(5)
+			}
+			_, _ = w.Write([]byte(`{"index": 5, "number": 5}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/o/r/issues/42":
+			var opt struct {
+				State string `json:"state"`
+			}
+			_ = json.UnmarshalRead(r.Body, &opt)
+			if opt.State == string(codegitea.StateClosed) {
+				rec.addClosedIssue(42)
+			}
+			_, _ = w.Write([]byte(`{"number": 42}`))
+		default:
+			t.Errorf("unexpected gitea request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gitea.Close)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login": "bot-owner"}`))
+		case "/repos/o/r/pulls":
+			_, _ = w.Write([]byte(pullList))
+		case "/repos/o/r/issues/71/comments", "/repos/o/r/pulls/71/comments", "/repos/o/r/pulls/71/reviews":
+			if body, ok := comments[r.URL.Path]; ok {
+				_, _ = w.Write([]byte(body))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		default:
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	upstreams := writeUpstreamsFile(t, fmt.Sprintf(`{"o/r": {"provider": "github", "api_base": %q, "token_env": "SYNC_TEST_TOKEN", "default_export": "pr"}}`, upstream.URL))
+	statePath := filepath.Join(t.TempDir(), "upstream-state.json")
+	if len(seedState) > 0 {
+		if err := saveUpstreamState(statePath, seedState); err != nil {
+			t.Fatalf("seed sync state: %v", err)
+		}
+	}
+	t.Setenv("SYNC_TEST_TOKEN", "tok")
+
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.UpstreamsFile = upstreams
+	o.cfg.UpstreamsStateFile = statePath
+	return o, rec, statePath
+}
+
+const mergedPullList = `[{"number": 71, "html_url": "https://github.com/o/r/pull/71", "state": "closed", "merged": true, "head": {"ref": "export/issue-42"}}]`
+const closedPullList = `[{"number": 71, "html_url": "https://github.com/o/r/pull/71", "state": "closed", "merged": false, "head": {"ref": "export/issue-42"}}]`
+const openPullList = `[{"number": 71, "html_url": "https://github.com/o/r/pull/71", "state": "open", "head": {"ref": "export/issue-42"}}]`
+
+// TestSyncUpstreamPRsMerged: a merged upstream PR closes the local PR without
+// merging and closes the source issue; the state key is dropped.
+func TestSyncUpstreamPRsMerged(t *testing.T) {
+	o, rec, statePath := newSyncHarness(t, mergedPullList, nil, map[string]upstreamSyncState{
+		"o/r#42": {AutoRounds: 2, LastIssueCommentID: 50},
+	})
+	o.syncUpstreamPRs(context.Background())
+
+	if !rec.hasClosedPR(5) {
+		t.Error("local PR must be closed")
+	}
+	if !rec.hasClosedIssue(42) {
+		t.Error("source issue must be closed on upstream merge")
+	}
+	if !rec.hasLabelRemoval(5) || !rec.hasLabelRemoval(42) {
+		t.Errorf("ready-for-human must come off PR and issue, removals = %v", rec.labelRemoval)
+	}
+	if !rec.commentedWith("https://github.com/o/r/pull/71") {
+		t.Errorf("issue must carry a comment with the upstream link, comments = %v", rec.comments)
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if _, ok := st["o/r#42"]; ok {
+		t.Error("state key must be dropped after the terminal fate")
+	}
+}
+
+// TestSyncUpstreamPRsClosed: a closed-without-merge upstream PR closes the
+// local PR but leaves the source issue open; the state key is dropped.
+func TestSyncUpstreamPRsClosed(t *testing.T) {
+	o, rec, statePath := newSyncHarness(t, closedPullList, nil, map[string]upstreamSyncState{
+		"o/r#42": {AutoRounds: 1},
+	})
+	o.syncUpstreamPRs(context.Background())
+
+	if !rec.hasClosedPR(5) {
+		t.Error("local PR must be closed")
+	}
+	if rec.hasClosedIssue(42) {
+		t.Error("source issue must stay open when the upstream PR was closed without merge")
+	}
+	if !rec.commentedWith("https://github.com/o/r/pull/71") {
+		t.Errorf("issue must carry a comment with the upstream link, comments = %v", rec.comments)
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if _, ok := st["o/r#42"]; ok {
+		t.Error("state key must be dropped after the terminal fate")
+	}
+}
+
+// TestSyncUpstreamPRsOpen covers the open-PR path: token-owner comments are
+// filtered, the rest travel into task.externalFeedback and the local PR
+// comment, the cursors persist to disk (a second pass does not duplicate),
+// and the auto-round cap stops further rounds.
+func TestSyncUpstreamPRsOpen(t *testing.T) {
+	comments := map[string]string{
+		"/repos/o/r/issues/71/comments": `[
+			{"id": 101, "body": "please fix X", "user": {"login": "human"}},
+			{"id": 102, "body": "owner remark", "user": {"login": "bot-owner"}}
+		]`,
+		"/repos/o/r/pulls/71/comments": `[{"id": 201, "body": "nit: naming", "user": {"login": "human"}}]`,
+		"/repos/o/r/pulls/71/reviews":  `[{"id": 301, "body": "approve after fix", "user": {"login": "human"}}]`,
+	}
+	o, rec, statePath := newSyncHarness(t, openPullList, comments, nil)
+
+	o.syncUpstreamPRs(context.Background())
+
+	// One revision task carries the human feedback (token-owner remark out).
+	if len(o.taskQueue) != 1 {
+		t.Fatalf("queued tasks = %d, want 1", len(o.taskQueue))
+	}
+	task1 := <-o.taskQueue
+	if !task1.isRevision || task1.prIndex != 5 || !task1.skipArchitect || task1.autoMerge {
+		t.Errorf("task = %+v, want revision on PR 5, skipArchitect, no autoMerge", task1)
+	}
+	if task1.export.mode != exportPR {
+		t.Errorf("task export mode = %q, want pr", task1.export.mode)
+	}
+	for _, want := range []string{"please fix X", "nit: naming", "approve after fix"} {
+		if !strings.Contains(task1.externalFeedback, want) {
+			t.Errorf("externalFeedback must carry %q:\n%s", want, task1.externalFeedback)
+		}
+	}
+	if strings.Contains(task1.externalFeedback, "owner remark") {
+		t.Errorf("token-owner comment must be filtered:\n%s", task1.externalFeedback)
+	}
+	if !rec.commentedWith("доработку") {
+		t.Errorf("local PR must carry the revision notice, comments = %v", rec.comments)
+	}
+
+	// Cursors and round counter persisted atomically to the state file.
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	entry, ok := st["o/r#42"]
+	if !ok {
+		t.Fatal("state entry missing after revision")
+	}
+	if entry.LastIssueCommentID != 102 || entry.LastReviewCommentID != 201 || entry.LastReviewID != 301 {
+		t.Errorf("cursors = %+v, want issue=102 reviewComment=201 review=301", entry)
+	}
+	if entry.AutoRounds != 1 {
+		t.Errorf("autoRounds = %d, want 1", entry.AutoRounds)
+	}
+
+	// Second pass: cursors on disk keep the comments from being re-sent.
+	o.store.release("o/r#42")
+	o.syncUpstreamPRs(context.Background())
+	if len(o.taskQueue) != 0 {
+		t.Fatalf("second pass must not duplicate the revision, queued = %d", len(o.taskQueue))
+	}
+}
+
+// TestSyncUpstreamPRsAutoRoundsCap: at maxUpstreamAutoRounds the loop stops
+// queueing revisions and leaves the cursors untouched.
+func TestSyncUpstreamPRsAutoRoundsCap(t *testing.T) {
+	comments := map[string]string{
+		"/repos/o/r/issues/71/comments": `[{"id": 101, "body": "please fix X", "user": {"login": "human"}}]`,
+	}
+	o, _, statePath := newSyncHarness(t, openPullList, comments, map[string]upstreamSyncState{
+		"o/r#42": {AutoRounds: maxUpstreamAutoRounds},
+	})
+	o.syncUpstreamPRs(context.Background())
+
+	if len(o.taskQueue) != 0 {
+		t.Fatalf("auto rounds exhausted: queued = %d, want 0", len(o.taskQueue))
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	entry := st["o/r#42"]
+	if entry.AutoRounds != maxUpstreamAutoRounds || entry.LastIssueCommentID != 0 {
+		t.Errorf("state = %+v, want unchanged (rounds=%d, cursors=0)", entry, maxUpstreamAutoRounds)
+	}
+}
+
+// TestSyncUpstreamPRsQueueFull: a full task queue releases the dedup key and
+// leaves the cursors unadvanced so the next pass retries.
+func TestSyncUpstreamPRsQueueFull(t *testing.T) {
+	comments := map[string]string{
+		"/repos/o/r/issues/71/comments": `[{"id": 101, "body": "please fix X", "user": {"login": "human"}}]`,
+	}
+	o, _, statePath := newSyncHarness(t, openPullList, comments, nil)
+	for i := 0; i < taskQueueBuffer; i++ {
+		o.taskQueue <- task{key: "filler"}
+	}
+
+	o.syncUpstreamPRs(context.Background())
+
+	if len(o.taskQueue) != taskQueueBuffer {
+		t.Errorf("queue must stay full, len = %d, want %d", len(o.taskQueue), taskQueueBuffer)
+	}
+	if o.store.contains("o/r#42") {
+		t.Error("dedup key must be released when the queue is full")
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if entry, ok := st["o/r#42"]; ok && entry.LastIssueCommentID != 0 {
+		t.Errorf("cursors must not advance on a full queue: %+v", entry)
 	}
 }

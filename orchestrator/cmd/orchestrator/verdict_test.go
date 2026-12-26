@@ -389,6 +389,7 @@ func TestBuildArchitectBriefExplorationBudget(t *testing.T) {
 		}
 	}
 }
+
 // TestBriefHeadersStayCompact guards the deduplication from the other side: the
 // static headers of the four role briefs must stay compact — role identification
 // for the generic fallback agent, English-only output, the Code Mode search
