@@ -69,16 +69,16 @@ func TestHandleStatusRunningTask(t *testing.T) {
 		t.Error("started is zero, want a timestamp")
 	}
 
-	o.setRunningStage(tk.key, "coder (iteration 2, coder-mid)", nodeRTX)
+	o.setRunningStage(tk.key, "coder (iteration 2, coder-mid)", "RTX")
 	resp = decodeStatus(t, getStatus(o))
-	if got := resp.Running[0]; got.Stage != "coder (iteration 2, coder-mid)" || got.Node != nodeRTX {
-		t.Errorf("after setRunningStage = %+v, want coder stage on %s", got, nodeRTX)
+	if got := resp.Running[0]; got.Stage != "coder (iteration 2, coder-mid)" || got.Node != "RTX" {
+		t.Errorf("after setRunningStage = %+v, want coder stage on %s", got, "RTX")
 	}
 
-	o.setRunningNode(tk.key, nodeMac)
+	o.setRunningNode(tk.key, "Mac")
 	resp = decodeStatus(t, getStatus(o))
-	if got := resp.Running[0]; got.Node != nodeMac || got.Stage != "coder (iteration 2, coder-mid)" {
-		t.Errorf("after setRunningNode = %+v, want node %s with stage kept", got, nodeMac)
+	if got := resp.Running[0]; got.Node != "Mac" || got.Stage != "coder (iteration 2, coder-mid)" {
+		t.Errorf("after setRunningNode = %+v, want node %s with stage kept", got, "Mac")
 	}
 
 	o.clearRunning(tk.key)
@@ -92,8 +92,8 @@ func TestHandleStatusRunningTask(t *testing.T) {
 // key are no-ops (a finished task can never be resurrected).
 func TestSetRunningStageUnknownKey(t *testing.T) {
 	o := newTestOrchestrator(t)
-	o.setRunningStage("no/such#1", "scout", nodeRTX)
-	o.setRunningNode("no/such#1", nodeMac)
+	o.setRunningStage("no/such#1", "scout", "RTX")
+	o.setRunningNode("no/such#1", "Mac")
 	resp := decodeStatus(t, getStatus(o))
 	if !resp.Idle {
 		t.Errorf("idle = false after updates to unknown key: %+v", resp.Running)
@@ -104,10 +104,10 @@ func TestSetRunningStageUnknownKey(t *testing.T) {
 // owner, repo, index so repeated calls are deterministic.
 func TestHandleStatusSorted(t *testing.T) {
 	o := newTestOrchestrator(t)
-	o.setRunning(task{key: "b/r#1", owner: "b", repo: "r", index: 1}, "scout", nodeRTX)
-	o.setRunning(task{key: "a/z#9", owner: "a", repo: "z", index: 9}, "scout", nodeRTX)
-	o.setRunning(task{key: "a/r#2", owner: "a", repo: "r", index: 2}, "coder", nodeRTX)
-	o.setRunning(task{key: "a/r#10", owner: "a", repo: "r", index: 10}, "reviewer", nodeMac)
+	o.setRunning(task{key: "b/r#1", owner: "b", repo: "r", index: 1}, "scout", "RTX")
+	o.setRunning(task{key: "a/z#9", owner: "a", repo: "z", index: 9}, "scout", "RTX")
+	o.setRunning(task{key: "a/r#2", owner: "a", repo: "r", index: 2}, "coder", "RTX")
+	o.setRunning(task{key: "a/r#10", owner: "a", repo: "r", index: 10}, "reviewer", "Mac")
 
 	resp := decodeStatus(t, getStatus(o))
 	want := []string{"a/r#2", "a/r#10", "a/z#9", "b/r#1"}

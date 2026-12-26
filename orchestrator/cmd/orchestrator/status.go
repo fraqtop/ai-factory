@@ -11,8 +11,7 @@ import (
 // runningTask describes a task a worker is currently processing. It backs
 // GET /status (the aistatus shell command). Stage labels here are English and
 // deliberately separate from the Russian stage strings used for Telegram
-// notifications (nodeTracker.moveTo): the two audiences must not leak into
-// each other's output.
+// notifications: the two audiences must not leak into each other's output.
 type runningTask struct {
 	Owner   string    `json:"owner"`
 	Repo    string    `json:"repo"`
@@ -67,8 +66,8 @@ func (o *orchestrator) setRunningStage(key, stage, node string) {
 	o.running[key] = rt
 }
 
-// setRunningNode updates only the node of a running task; used when a stage
-// falls back to the other node's agent mid-stage. A no-op for unknown keys.
+// setRunningNode updates only the node of a running task, leaving the stage
+// untouched. A no-op for unknown keys.
 func (o *orchestrator) setRunningNode(key, node string) {
 	o.statusMu.Lock()
 	defer o.statusMu.Unlock()

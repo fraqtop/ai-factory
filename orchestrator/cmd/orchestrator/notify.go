@@ -120,8 +120,8 @@ func (o *orchestrator) handleNodeNotifyStatus(w http.ResponseWriter, _ *http.Req
 	_, _ = fmt.Fprint(w, state)
 }
 
-// handleNodeNotifyOn enables node-switch notifications and removes the off
-// marker so the choice survives restarts. Accepts GET as well for browser use.
+// handleNodeNotifyOn enables task-event Telegram notifications and removes the
+// off marker so the choice survives restarts. Accepts GET as well for browser use.
 func (o *orchestrator) handleNodeNotifyOn(w http.ResponseWriter, _ *http.Request) {
 	o.nodeNotifyEnabled.Store(true)
 	if err := os.Remove(o.cfg.NodeNotifyFlagFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -130,8 +130,8 @@ func (o *orchestrator) handleNodeNotifyOn(w http.ResponseWriter, _ *http.Request
 	_, _ = fmt.Fprint(w, "node notifications: on")
 }
 
-// handleNodeNotifyOff disables node-switch notifications and writes the off
-// marker so the choice survives restarts. Accepts GET as well for browser use.
+// handleNodeNotifyOff disables task-event Telegram notifications and writes
+// the off marker so the choice survives restarts. Accepts GET as well for browser use.
 func (o *orchestrator) handleNodeNotifyOff(w http.ResponseWriter, _ *http.Request) {
 	o.nodeNotifyEnabled.Store(false)
 	if err := os.WriteFile(o.cfg.NodeNotifyFlagFile, []byte("off\n"), 0o644); err != nil {
@@ -201,32 +201,11 @@ func maskTelegramSecret(s string, cfg config) string {
 	return maskSecret(maskSecret(s, cfg.TelegramBotToken), cfg.TelegramRelaySecret)
 }
 
-// nodeMac and nodeRTX are the two machine names used in node-switch
-// notifications: Node 1 (Mac M2 Max) and Node 2 (RTX 3080).
-const (
-	nodeMac = "Mac"
-	nodeRTX = "RTX"
-)
-
-// nodeForRole maps a pipeline agent role to the machine it runs on: Mac hosts
-// architect/reviewer, RTX hosts scout, the coder ladder, the fallback and the
-// node-specific fallbacks (reviewer-fallback/architect-fallback, rtx/tiel-coder).
-// Unknown roles map to themselves.
-func nodeForRole(role string) string {
-	switch role {
-	case defaultArchitectAgent, defaultReviewerAgent:
-		return nodeMac
-	case defaultScoutAgent, defaultCoderAgent, coderAgentMid, coderAgentHeavy, defaultFallbackAgent, defaultReviewerFallbackAgent, defaultArchitectFallbackAgent:
-		return nodeRTX
-	default:
-		return role
-	}
-}
-
-// pushTelegram sends text to the configured chat asynchronously on reindexWg
-// (joined at shutdown), skipping entirely when Telegram is not configured or
-// node notifications are toggled off. It never blocks the caller and a panic
-// in the send is recovered, so a notification can never take the daemon down.
+// pushTelegram sends a task-event notification (e.g. automatic task
+// decomposition) to the configured chat asynchronously on reindexWg (joined at
+// shutdown), skipping entirely when Telegram is not configured or task-event
+// notifications are toggled off. It never blocks the caller and a panic in the
+// send is recovered, so a notification can never take the daemon down.
 func (o *orchestrator) pushTelegram(text string) {
 	if o.telegramClient == nil || !o.nodeNotifyEnabled.Load() {
 		return
@@ -238,88 +217,7 @@ func (o *orchestrator) pushTelegram(text string) {
 			}
 		}()
 		if err := sendTelegramMessage(o.telegramClient, o.cfg, text); err != nil {
-			slog.Warn("telegram node notification failed", "error", err)
-		}
-	})
-}
-
-// notifyNodeSwitch pushes a compact notification that the task moved to
-// targetNode for stage, freeing freeNode. An empty freeNode means the agent
-// stages are done and both nodes are free.
-func (o *orchestrator) notifyNodeSwitch(owner, repo string, index int64, title, targetNode, stage, freeNode string) {
-	var msg string
-	if freeNode != "" {
-		msg = fmt.Sprintf("🔀 [%s] %s/%s #%d (%s) → этап: %s. Нода %s свободна.", targetNode, owner, repo, index, title, stage, freeNode)
-	} else {
-		msg = fmt.Sprintf("⚪ %s/%s #%d (%s) — %s. Обе ноды свободны.", owner, repo, index, title, stage)
-	}
-	o.pushTelegram(msg)
-}
-
-// nodeTracker follows which node a task's pipeline currently runs on and pushes
-// notifications only on actual node transitions: a stage restarting on the same
-// node (fast-gate or CI feedback loops) stays silent. All mutations happen on
-// the task's own goroutine, so no locking is needed.
-type nodeTracker struct {
-	o       *orchestrator
-	owner   string
-	repo    string
-	index   int64
-	title   string
-	current string
-}
-
-// moveTo records that the pipeline moved to node for stage and notifies when
-// that is a real transition (node differs from the current one).
-func (n *nodeTracker) moveTo(node, stage, freeNode string) {
-	if n.current == node {
-		return
-	}
-	n.current = node
-	n.o.notifyNodeSwitch(n.owner, n.repo, n.index, n.title, node, stage, freeNode)
-}
-
-// fallbackSwitch records that a stage moved from its primary node to the
-// fallback agent's node (e.g. architect on Mac falling back to RTX) and pushes
-// the warning notification.
-func (n *nodeTracker) fallbackSwitch(primary, fallbackAgent string) {
-	n.current = nodeForRole(fallbackAgent)
-	n.o.pushTelegram(fmt.Sprintf("⚠️ [RTX Fallback] %s/%s #%d: Mac недоступен, этап %s переключён на RTX.", n.owner, n.repo, n.index, primary))
-}
-
-// finish announces at task end that the agent stages are done and both nodes
-// are free. It is a no-op when the pipeline never reached an agent stage, and
-// also when the factory immediately continues with another task — a queued task
-// or one running on another worker makes "both nodes free" stale the moment it
-// lands, so only a truly idle factory announces it.
-func (n *nodeTracker) finish() {
-	if n.current == "" {
-		return
-	}
-	// This worker still holds its activeWorkers slot while processIssue runs,
-	// so >1 means another task is running concurrently; a non-empty queue means
-	// the next task starts the instant this one ends.
-	if len(n.o.taskQueue) > 0 || n.o.activeWorkers.Load() > 1 {
-		return
-	}
-	// Auto-merge closes the issue, and Gitea's "closed" webhook re-queues
-	// dependent tasks asynchronously (unblockDependents on reindexWg) — that
-	// lands after this point, so an immediate push would announce "both nodes
-	// free" a moment before the factory picks up the next task. Re-check after
-	// a short pause and stay silent when work has arrived in the meantime.
-	n.o.reindexWg.Go(func() {
-		defer func() {
-			if rec := recover(); rec != nil {
-				slog.Error("recovered panic in finish notification", "error", fmt.Errorf("panic: %v", rec))
-			}
-		}()
-		select {
-		case <-time.After(nodeFinishDelay):
-		case <-n.o.reindexCtx.Done():
-			return
-		}
-		if n.o.activeWorkers.Load() == 0 && len(n.o.taskQueue) == 0 && !n.o.draining.Load() {
-			n.o.notifyNodeSwitch(n.owner, n.repo, n.index, n.title, "", "этап агентов завершён", "")
+			slog.Warn("telegram notification failed", "error", err)
 		}
 	})
 }

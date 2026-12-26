@@ -306,7 +306,7 @@ esac
 	}
 
 	o := &orchestrator{cfg: config{OpenCodeBin: fakeBin, AgentTimeout: 30 * time.Second}}
-	out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "brief", nil)
+	out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "brief")
 	if err != nil || out != "fallback-ok" {
 		t.Fatalf("runAgent = (%q, %v), want (%q, nil)", out, err, "fallback-ok")
 	}
@@ -361,7 +361,7 @@ esac
 		}
 
 		o := &orchestrator{cfg: config{OpenCodeBin: fakeBin, AgentTimeout: 100 * time.Millisecond}}
-		out, err := o.runAgent(t.Context(), dir, defaultCoderAgent, defaultFallbackAgent, "brief", nil)
+		out, err := o.runAgent(t.Context(), dir, defaultCoderAgent, defaultFallbackAgent, "brief")
 		if !errors.Is(err, errAgentTimeout) {
 			t.Fatalf("error = %v, want it to wrap errAgentTimeout", err)
 		}
@@ -400,7 +400,7 @@ esac
 		}
 
 		o := &orchestrator{cfg: config{OpenCodeBin: fakeBin, AgentTimeout: 500 * time.Millisecond}}
-		out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "brief", nil)
+		out, err := o.runAgent(t.Context(), dir, defaultArchitectAgent, defaultFallbackAgent, "brief")
 		if !errors.Is(err, errAgentTimeout) {
 			t.Fatalf("error = %v, want fallback to hit the shared deadline", err)
 		}
