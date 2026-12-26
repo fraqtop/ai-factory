@@ -479,7 +479,9 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		reviewerOutput = revOut
 		previousReviewFindings = revOut
 		prevReviewedSHA = headSHA
-		v := parseVerdict(revOut)
+		// Normalize the reviewer's free-form verdict with the cloud fast role,
+		// falling back to the local keyword parser if the gateway is down.
+		v := parseVerdictWithFallback(ctx, o.cfg.LLMGatewayURL, revOut)
 		slog.Info("reviewer done", "iteration", iteration, "verdict", v)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔍 Ревьюер (итерация %d): %s.", iteration, v))
 
@@ -676,7 +678,10 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 // It reports whether the PR was merged into main, for the idle-notification
 // session summary.
 func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, owner, repo string, index int64, branch, title, body string, designPlan, coderReport, reviewerOutput string, autoMerge bool, isRevision bool, prIndex int64, export exportTarget) (autoMerged bool, err error) {
-	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput)
+	// Best-effort human summary from the cloud fast role; empty when disabled so
+	// the PR body keeps its pre-summary layout.
+	summary := summarizeChangeForHumans(ctx, o.cfg.LLMGatewayURL, title, body, coderReport)
+	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput, summary)
 
 	// Upstream PR delivery: the local Gitea PR stays for human review and is
 	// never auto-merged; the upstream MR is the merge vehicle instead.

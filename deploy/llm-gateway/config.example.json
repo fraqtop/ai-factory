@@ -6,7 +6,7 @@
   "quota_cooldown_sec": 21600,
   "error_cooldown_sec": 15,
   "proxy_url": "http://127.0.0.1:12334",
-  "default_target": "rtx-scout",
+  "default_target": "omlx-node1",
   "targets": {
     "gemini-3-5-flash-lite": {
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -92,7 +92,14 @@
       "gemini-4-hydrogen",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
+      "omlx-node1",
       "rtx-scout"
+    ],
+    "fast": [
+      "groq-qwen3-8-27b",
+      "groq-gpt-oss-120b",
+      "groq-gpt-oss-20b",
+      "gemini-3-5-flash-lite"
     ],
     "coder": ["rtx-scout"],
     "coder-mid": ["rtx-coder-mid"],
@@ -106,6 +113,7 @@
       "gemini-4-hydrogen",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
+      "omlx-node1",
       "rtx-scout"
     ],
     "architect": [
@@ -117,7 +125,8 @@
       "groq-gpt-oss-120b",
       "zai-glm-4-5-flash",
       "groq-gpt-oss-20b",
-      "gemini-gemma-4-31b"
+      "gemini-gemma-4-31b",
+      "rtx-scout"
     ],
     "reviewer": [
       "gemini-3-5-flash-lite",

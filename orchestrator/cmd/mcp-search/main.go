@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"ai-factory/internal/codesearch"
+	"ai-factory/internal/fastllm"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -27,6 +28,7 @@ import (
 func main() {
 	ollamaURL := flag.String("ollama-url", codesearch.DefaultOllamaURL, "Ollama embeddings endpoint")
 	dbURL := flag.String("database-url", codesearch.DefaultDatabaseURL, "PostgreSQL connection URL")
+	llmGatewayURL := flag.String("llm-gateway-url", "http://127.0.0.1:8318", "LLM gateway URL for the cloud-only fast role (query expansion; empty disables)")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
@@ -69,6 +71,9 @@ func main() {
 		}
 		repo := request.GetString("repo", "")
 		limit := codesearch.ClampLimit(int(request.GetFloat("limit", codesearch.DefaultLimit)))
+		// Best-effort query expansion via the cloud fast role; on any failure the
+		// original query is used unchanged (fail-open).
+		query = fastllm.ExpandQuery(ctx, *llmGatewayURL, query)
 		embedding, err := embedder.Embed(ctx, query)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("embedding failed: %v", err)), nil

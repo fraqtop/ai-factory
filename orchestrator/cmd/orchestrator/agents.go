@@ -944,24 +944,21 @@ End strictly with one verdict: APPROVE, APPROVE WITH NITS, or REQUEST CHANGES.`
 // buildPRBody assembles the pull request description. The leading "Closes #N"
 // makes Gitea close the issue when the PR is merged; that fires the issues
 // "closed" webhook which drives unblockDependents.
-func buildPRBody(index int64, title, body, designPlan, coderReport, reviewerOutput string) string {
-	return fmt.Sprintf("Closes #%d\n\n"+`## 🎯 Проблема
-
-%s
-
-%s
-
-## 🏗️ Дизайн и план (архитектор)
-
-%s
-
-## 💻 Реализация (кодер)
-
-%s
-
-## 🔍 Ревьюер
-
-%s`, index, title, body, codeBlock(designPlan), codeBlock(coderReport), codeBlock(reviewerOutput))
+func buildPRBody(index int64, title, body, designPlan, coderReport, reviewerOutput string, summary ...string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Closes #%d\n\n## 🎯 Проблема\n\n%s\n\n%s\n", index, title, body)
+	// Optional human summary (best-effort, from the cloud fast role): rendered
+	// inline under the problem when present. Omitting it leaves the body identical
+	// to the pre-summary layout.
+	if len(summary) > 0 {
+		if s := strings.TrimSpace(strings.Join(summary, " ")); s != "" {
+			fmt.Fprintf(&b, "\n_Краткое резюме: %s_\n", s)
+		}
+	}
+	b.WriteString("\n## 🏗️ Дизайн и план (архитектор)\n\n")
+	fmt.Fprintf(&b, "%s\n\n## 💻 Реализация (кодер)\n\n%s\n\n## 🔍 Ревьюер\n\n%s",
+		codeBlock(designPlan), codeBlock(coderReport), codeBlock(reviewerOutput))
+	return b.String()
 }
 
 func codeBlock(s string) string {

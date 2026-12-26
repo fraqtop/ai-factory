@@ -365,7 +365,11 @@ func resolveCoderResult(ctx context.Context, cfg config, ws string, index int64,
 		if _, err := runGit(ctx, cfg.GiteaToken, ws, "add", "-A"); err != nil {
 			return false, "", fmt.Errorf("git add: %w", err)
 		}
-		if _, err := runGit(ctx, cfg.GiteaToken, ws, "commit", "-m", fmt.Sprintf("feat: implement #%d", index)); err != nil {
+		// Best-effort commit subject from the cloud fast role; fall back to the
+		// generic message when the gateway is down or the diff is empty.
+		diff, _ := runGit(ctx, cfg.GiteaToken, ws, "diff", "--cached")
+		msg := generateCommitMessage(ctx, cfg.LLMGatewayURL, index, diff)
+		if _, err := runGit(ctx, cfg.GiteaToken, ws, "commit", "-m", msg); err != nil {
 			return false, "", fmt.Errorf("git commit: %w", err)
 		}
 	}

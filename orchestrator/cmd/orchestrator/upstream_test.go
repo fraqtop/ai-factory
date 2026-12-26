@@ -354,9 +354,9 @@ func TestFindGitHubPullRequestPaginates(t *testing.T) {
 // clone URL, including the fallbacks that keep local-path test setups working.
 func TestGithubAPIRepo(t *testing.T) {
 	tests := []struct {
-		url        string
-		wantOwner  string
-		wantRepo   string
+		url       string
+		wantOwner string
+		wantRepo  string
 	}{
 		{"https://github.com/upstream-owner/repo.git", "upstream-owner", "repo"},
 		{"https://github.com/upstream-owner/repo", "upstream-owner", "repo"},

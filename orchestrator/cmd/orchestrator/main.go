@@ -36,6 +36,11 @@ const (
 	defaultHumanReviewer  = "fraq"
 	defaultMaxReviewLoops = 4
 
+	// defaultGatewayURL is the LLM_GATEWAY_URL default: the local gateway that
+	// serves the cloud-only "fast" role. Unset env -> this value; an explicit
+	// empty or "off" value disables the fast-LLM tasks instead.
+	defaultGatewayURL = "http://127.0.0.1:8318"
+
 	// defaultCITimeoutMinutes is the budget for the main CI poll; CI_TIMEOUT_MINUTES
 	// overrides it. If CI does not resolve within this budget the task still goes to
 	// the reviewer, but finalize waits for the final CI gate (ciGateTimeout) and only
@@ -290,6 +295,13 @@ type config struct {
 	// re-enqueue them even after a daemon restart. An empty path disables
 	// persistence.
 	StoppedTasksFile string
+
+	// LLMGatewayURL is the OpenAI-compatible gateway that serves the cloud-only
+	// "fast" role (Groq + gemini-3-5-flash-lite). It backs the lightweight
+	// fast-LLM tasks (summaries, verdict normalization, search-query expansion,
+	// commit messages). An empty string disables them: every fast call then
+	// fails open to the pre-existing local logic.
+	LLMGatewayURL string
 }
 
 func loadConfig() config {
@@ -348,6 +360,8 @@ func loadConfig() config {
 		NodeNotifyFlagFile: getEnv("NODE_NOTIFY_FLAG_FILE", filepath.Join(workspacesDir, ".node-notify-disabled")),
 
 		StoppedTasksFile: getEnv("AI_STOPPED_TASKS_FILE", defaultStoppedTasksFilePath()),
+
+		LLMGatewayURL: loadGatewayURL(),
 	}
 }
 
@@ -374,6 +388,20 @@ func getEnvBool(key string, def bool) bool {
 		}
 	}
 	return def
+}
+
+// loadGatewayURL reads LLM_GATEWAY_URL for the cloud-only "fast" role. An unset
+// variable yields defaultGatewayURL; an explicit empty or "off" value disables
+// the fast-LLM tasks (returns ""). LookupEnv is required here because getEnv
+// collapses "unset" and "empty" and could not express disable-via-empty.
+func loadGatewayURL() string {
+	if v, ok := os.LookupEnv("LLM_GATEWAY_URL"); ok {
+		if v == "" || strings.EqualFold(v, "off") {
+			return ""
+		}
+		return v
+	}
+	return defaultGatewayURL
 }
 
 func main() {
