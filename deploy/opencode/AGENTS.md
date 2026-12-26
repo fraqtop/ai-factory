@@ -10,7 +10,7 @@ Primary agents: for broad or unfamiliar-code surveys — locating modules, symbo
 
     const r = await tools["code-search"].search_codebase({ query: "...", repo: "<repo>", limit: 8 });
 
-Only tools declared in `request.tools` may be called; there is no bare `search` tool — never call `search(...)` directly. Inside Code Mode (`execute`), namespace discovery via the built-in `search()` function is allowed — the ban applies only to top-level tool calls. Open the best matches with `read`/`grep`/read-only `shell` and verify every claim against actual code; if code-search is unavailable or returns nothing useful, fall back to `grep`/`glob`/`read`. The `explore` subagent follows the same rule.
+Only tools declared in `request.tools` may be called. Open the best matches with `read`/`grep`/read-only `shell` and verify every claim against actual code; if code-search is unavailable or returns nothing useful, fall back to `grep`/`glob`/`read`. The `explore` subagent follows the same rule.
 
 # Browser testing
 

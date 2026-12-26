@@ -386,6 +386,37 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				tasksTotal.WithLabelValues(repo, "no_changes").Inc()
 				return outcomeNoChanges, nil
 			}
+			// Iteration > 1 on a branch that already carries commits: the coder
+			// explicitly confirms NO_CHANGES_REQUIRED after reviewer feedback — it
+			// believes its earlier fixes addressed the remarks. That is not a stall
+			// to fail: hand the branch to human review with the coder's report
+			// instead of ai-failed. Silent stalls and returns after CI/fast-gate
+			// feedback keep failing below.
+			if stalled && noChangesRequired(coderReport) && strings.HasPrefix(feedback, "[reviewer]") {
+				slog.Info("coder confirmed no changes after reviewer feedback; handing branch to human review", "iteration", iteration)
+				autoMerge = false
+				commentIssue(client, owner, repo, index, formatCoderReportComment(coderReport)+
+					"\n\n✅ Кодер подтвердил, что правки после замечаний ревьюера уже внесены — передаю ветку на ручное ревью.")
+				t.export = o.refreshTaskExport(client, owner, repo, index, t.export)
+				o.setRunningStage(t.key, "finalizing", "")
+				// The PR description must carry the coder's confirmation next to
+				// the previous reviewer verdict: reviewerOutput alone still says
+				// REQUEST CHANGES from the earlier iteration.
+				reviewSummary := reviewerOutput
+				if trimmed := strings.TrimSpace(coderReport); trimmed != "" {
+					if strings.TrimSpace(reviewSummary) == "" {
+						reviewSummary = "Coder response: " + trimmed
+					} else {
+						reviewSummary += "\n\nCoder response: " + trimmed
+					}
+				}
+				if _, ferr := o.finalize(ctx, client, owner, repo, index, branch, title, body, designPlan, coderReport, reviewSummary, autoMerge, isRevision, prIndex, t.export); ferr != nil {
+					return outcomeNone, ferr
+				}
+				outcomeRecorded = true
+				tasksTotal.WithLabelValues(repo, "success").Inc()
+				return outcomeCompleted, nil
+			}
 			if strings.TrimSpace(coderReport) != "" {
 				commentIssue(client, owner, repo, index, formatCoderReportComment(coderReport))
 			}
@@ -455,18 +486,20 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 
 		// Reviewer: hand it the issue context, design intent, previous findings and
 		// a pre-collected diff so it can judge immediately instead of exploring the
-		// repository itself. From iteration 2 on, the diff is the delta since the
-		// previous reviewed commit; collectReviewDeltaDiff falls back to the full
-		// branch diff when that commit is not resolvable. Revision tasks (ai-revise)
-		// review only the delta made since the task started: the branch was already
-		// reviewed and approved before this task, and a full re-review burns the
-		// reviewer's step budget on unchanged code (issue #45 incident).
+		// repository itself. Revision tasks (ai-revise) review only the delta made
+		// since the task started on EVERY iteration — including a repeat iteration
+		// after a no-change answer, where prevReviewedSHA would otherwise hand the
+		// reviewer an empty diff: the branch was already reviewed and approved
+		// before this task, and a full re-review burns the reviewer's step budget on
+		// unchanged code (issue #45 incident). Other tasks use the delta since the
+		// previous reviewed commit from iteration 2 on; collectReviewDeltaDiff falls
+		// back to the full branch diff when that commit is not resolvable.
 		var diffCtx string
 		switch {
-		case iteration > 1 && prevReviewedSHA != "":
-			diffCtx = collectReviewDeltaDiff(ctx, o.cfg.GiteaToken, ws, prevReviewedSHA)
 		case isRevision:
 			diffCtx = collectReviewDeltaDiff(ctx, o.cfg.GiteaToken, ws, taskStartSHA)
+		case iteration > 1 && prevReviewedSHA != "":
+			diffCtx = collectReviewDeltaDiff(ctx, o.cfg.GiteaToken, ws, prevReviewedSHA)
 		default:
 			diffCtx = collectReviewDiff(ctx, o.cfg.GiteaToken, ws)
 		}
@@ -491,6 +524,26 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 			}
 			slog.Error("reviewer stage failed", "iteration", iteration, "error", revErr)
 			return outcomeFailed, markFailed(ctx, client, o.cfg, owner, repo, index, o.agentStageFailureWithSummary(ctx, "ревьюер", revErr))
+		}
+		// A reviewer cut off by its step limit can end without any verdict marker;
+		// parseVerdictWithFallback would read that fragment as REQUEST CHANGES and
+		// send the coder an unusable fragment. Re-run once with the same brief plus
+		// a no-tools requirement to answer from the already-embedded diff and emit
+		// a final Verdict: line. The retry result replaces the original only when
+		// it succeeds and the task was not cancelled meanwhile.
+		if !hasExplicitVerdict(revOut) {
+			slog.Info("reviewer output lacks an explicit verdict; retrying once", "iteration", iteration)
+			finishStage = beginStage("reviewer")
+			retryOut, retryErr := runWithHeartbeat(ctx, client, owner, repo, index, iteration, "ревьюер", func() (string, error) {
+				return o.runAgent(ctx, ws, o.cfg.ReviewerAgent, o.cfg.ReviewerFallbackAgent, revBrief+reviewerVerdictRetryNote)
+			})
+			finishStage()
+			if retryErr != nil {
+				slog.Warn("reviewer verdict retry failed; keeping the original output", "iteration", iteration, "error", retryErr)
+			} else if ctx.Err() == nil && strings.TrimSpace(retryOut) != "" {
+				// An empty retry answer must not erase the first pass's text.
+				revOut = retryOut
+			}
 		}
 		reviewerOutput = revOut
 		previousReviewFindings = revOut

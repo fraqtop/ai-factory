@@ -578,7 +578,7 @@ func repoContextBlock(repo, conventions string) string {
 // the generic fallback agent.
 func buildScoutBrief(index int64, title, body, repo, conventions string) string {
 	b := `You are the context scout: read-only. Do not modify any files. Do NOT run git commit or git push; the orchestrator performs all git operations.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls).
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); call only tools declared in request.tools (execute, read, glob, grep).
 Write your report in English; follow your role instructions for budgets and output format.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask to investigate:\nIssue #%d: %s\n\n%s", index, title, body)
@@ -598,7 +598,7 @@ func buildArchitectBrief(index int64, title, body, repo, scoutContext, conventio
 	}
 	context = capRunes(context, maxScoutContextRunes, scoutContextTruncatedNote)
 	b := `You are the software architect: read-only — you design solutions and never modify the project. Your plan must NOT contain git commit / git push steps; the orchestrator performs all git operations.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every claim against actual code.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); call only tools declared in request.tools (execute, read, glob, grep); verify every claim against actual code.
 Write your response in English; follow your role instructions for budgets and output format.`
 	b += repoContextBlock(repo, conventions)
 	b += fmt.Sprintf("\n\nTask:\nIssue #%d: %s\n\n%s\n\nContext brief from the scout:\n%s", index, title, body, context)
@@ -770,7 +770,7 @@ func buildCoderBrief(index int64, title, body, designPlan, feedback, conventions
 	}
 	plan = capRunes(plan, maxArchitectPlanRunes, planTruncatedNote)
 	b := `You are the implementation coder: do NOT run git commit or git push; leave all changes in the working tree — the orchestrator commits and pushes them.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); read matched files to verify before editing.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); call only tools declared in request.tools (execute, read, glob, grep); read matched files to verify before editing.
 Write your report in English; follow your role instructions for verification commands and report format.`
 	if conventions != "" {
 		b += "\n\nRepository conventions & architecture:\n" + conventions
@@ -933,7 +933,7 @@ func buildReviewerBrief(index int64, title, body, designPlan, diffContext, conve
 		diffBlock = "No pre-collected diff is available — run git diff main...HEAD yourself."
 	}
 	b := `You are a code inspector, not a test runner: a CI runner already runs the tests. Do NOT run tests, builds, benchmarks, stress tests or linters; verify by reading.
-Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); there is no bare search tool — only tools declared in request.tools may be called; inside execute, namespace discovery via the built-in search function is allowed (the ban applies only to top-level tool calls); verify every finding by reading the matched files.
+Use code-search MCP search_codebase from Code Mode (execute): await tools["code-search"].search_codebase({ query, repo, limit }); call only tools declared in request.tools (execute, read, glob, grep); verify every finding by reading the matched files.
 Write the entire review in English; follow your role instructions for the checklist, word budget and verdict format.`
 	if conventions != "" {
 		b += "\n\nRepository conventions & architecture:\n" + conventions

@@ -498,9 +498,10 @@ func TestAgentBriefsAreEnglish(t *testing.T) {
 
 // TestAgentBriefsMentionCodeSearch enforces that every headless brief points
 // agents at the code-search MCP tool and shows the exact Code Mode call form,
-// since the tool is not exposed as a native top-level tool. It also forbids the
-// bare search(...) hints: groq-gpt-oss models turn them into tool-call
-// validation failures ("attempted to call tool 'search'").
+// since the tool is not exposed as a native top-level tool. It also forbids any
+// mention of a bare search tool or built-in search function: groq-gpt-oss
+// models turn them into tool-call validation failures ("attempted to call tool
+// 'search'").
 func TestAgentBriefsMentionCodeSearch(t *testing.T) {
 	// Decomposition is intentionally tool-free (it reasons from the handoff
 	// context, not the broken workspace), so it is covered separately.
@@ -517,11 +518,10 @@ func TestAgentBriefsMentionCodeSearch(t *testing.T) {
 		if !strings.Contains(brief, `tools["code-search"].search_codebase`) {
 			t.Errorf("%s brief must show the Code Mode call syntax", name)
 		}
-		if strings.Contains(brief, `search({ namespace:`) || strings.Contains(brief, `search("search_codebase")`) {
-			t.Errorf("%s brief must not hint at a bare search tool", name)
-		}
-		if !strings.Contains(brief, "namespace discovery via the built-in search function is allowed") {
-			t.Errorf("%s brief must allow in-execute namespace discovery (ban applies only to top-level calls)", name)
+		for _, banned := range []string{"built-in search", "search(", "bare search"} {
+			if strings.Contains(brief, banned) {
+				t.Errorf("%s brief must not mention %q — groq models turn it into a top-level search tool call", name, banned)
+			}
 		}
 	}
 }
@@ -731,8 +731,10 @@ func TestReadOnlyRolesDenyBashAndCapSteps(t *testing.T) {
 			if !strings.Contains(content, `tools["code-search"].search_codebase`) {
 				t.Errorf("%s must keep the exact Code Mode call syntax", role.file)
 			}
-			if !strings.Contains(content, "never call `search(...)` directly") {
-				t.Errorf("%s must keep the ban on top-level search(...) calls", role.file)
+			for _, banned := range []string{"search(", "built-in search"} {
+				if strings.Contains(content, banned) {
+					t.Errorf("%s must not mention %q — groq models turn it into a top-level search tool call", role.file, banned)
+				}
 			}
 		})
 	}

@@ -237,6 +237,7 @@ type fakeGitea struct {
 	failMerge       bool                  // merge endpoint answers 409 instead of merging
 	prsCreated      int                   // POST /pulls call count
 	createdPRTitles []string              // POST /pulls titles, in creation order
+	createdPRBodies []string              // POST /pulls bodies, in creation order
 	merges          map[int64][]mergeCall // PR index -> recorded merge calls
 	reviewRequests  map[int64][]string    // PR index -> requested reviewers
 
@@ -415,9 +416,11 @@ func (fg *fakeGitea) handler() http.Handler {
 			fg.prsCreated++
 			var po struct {
 				Title string `json:"title"`
+				Body  string `json:"body"`
 			}
 			if err := json.UnmarshalRead(r.Body, &po); err == nil {
 				fg.createdPRTitles = append(fg.createdPRTitles, po.Title)
+				fg.createdPRBodies = append(fg.createdPRBodies, po.Body)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			// The SDK parses PullRequest.Index from the "number" field.
@@ -457,6 +460,12 @@ func (fg *fakeGitea) handler() http.Handler {
 			}
 			fg.reviewRequests[n] = append(fg.reviewRequests[n], opt.Reviewers...)
 			w.WriteHeader(http.StatusAccepted)
+		case len(parts) == 3 && parts[0] == "commits" && parts[2] == "status" && r.Method == http.MethodGet:
+			// Combined status for a commit SHA (SDK GetCombinedStatus): always green
+			// so pollCI/checkCIGate in the end-to-end pipeline tests resolve
+			// immediately instead of burning the CI grace period or retrying a 404.
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"state":"success","total_count":1}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -2747,5 +2756,298 @@ func TestFinalizeSubjectFallbackIsLegacy(t *testing.T) {
 	}
 	if len(fg.merges[42]) != 1 || fg.merges[42][0].title != "feat: title (#7)" {
 		t.Errorf("merge calls = %+v, want title %q", fg.merges[42], "feat: title (#7)")
+	}
+}
+
+// ---- end-to-end processIssue tests (fake opencode + pushable git server) ----
+
+// newPipelineServer serves the fake Gitea API under /api/v1 and the bare
+// repository under root through the pushable git http-backend bridge on one
+// URL, so processIssue can clone, push and call the API against it.
+func newPipelineServer(t *testing.T, fg *fakeGitea, root string) string {
+	t.Helper()
+	api := fg.handler()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			api.ServeHTTP(w, r)
+			return
+		}
+		gitCGIHandler(root).ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// seedPipelineRepo creates the bare f/r.git repository under root with one
+// commit on main and returns root.
+func seedPipelineRepo(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	ownerDir := filepath.Join(root, "f")
+	if err := os.MkdirAll(ownerDir, 0o755); err != nil {
+		t.Fatalf("mkdir owner dir: %v", err)
+	}
+	bare := filepath.Join(ownerDir, "r.git")
+	runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", bare, seed)
+	runTestGit(t, seed, "config", "user.name", "Test")
+	runTestGit(t, seed, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("X\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runTestGit(t, seed, "add", ".")
+	runTestGit(t, seed, "commit", "-m", "X")
+	runTestGit(t, seed, "push", "origin", "main")
+	return root
+}
+
+// writePipelineFakeOpencode writes a fake opencode binary for end-to-end
+// processIssue tests. scout and architect return canned text; the coder
+// commits one change on its first run and declares NO_CHANGES_REQUIRED on
+// every later run; the reviewer prints the given outputs per invocation
+// (repeating the last). Every invocation appends its agent name to calls.log
+// and dumps its brief to brief-<agent>-<n>, so tests can assert call counts
+// and retry briefs. It returns the binary path and the state directory.
+func writePipelineFakeOpencode(t *testing.T, reviewerOutputs ...string) (string, string) {
+	t.Helper()
+	if len(reviewerOutputs) == 0 {
+		t.Fatal("writePipelineFakeOpencode requires at least one reviewer output")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode-fake")
+	var cases strings.Builder
+	for i, out := range reviewerOutputs {
+		fmt.Fprintf(&cases, "          %d) printf '%%s\\n' '%s' ;;\n", i+1, out)
+	}
+	fmt.Fprintf(&cases, "          *) printf '%%s\\n' '%s' ;;\n", reviewerOutputs[len(reviewerOutputs)-1])
+	script := `#!/bin/sh
+agent=""
+brief=""
+prev=""
+for a in "$@"; do
+  [ "$prev" = "--agent" ] && agent="$a"
+  brief="$a"
+  prev="$a"
+done
+n=0
+if [ -f "` + dir + `/count-$agent" ]; then n=$(cat "` + dir + `/count-$agent"); fi
+n=$((n+1))
+printf '%s' "$n" > "` + dir + `/count-$agent"
+printf '%s\n' "$agent" >> "` + dir + `/calls.log"
+printf '%s' "$brief" > "` + dir + `/brief-$agent-$n"
+case "$agent" in
+  scout) echo "scout context" ;;
+  architect) echo "design plan" ;;
+  coder)
+    if [ "$n" = 1 ]; then
+      git config user.name Test >/dev/null 2>&1
+      git config user.email test@example.com >/dev/null 2>&1
+      printf 'change\n' > change.txt
+      git add -A
+      git commit -m "feat: change" >/dev/null 2>&1
+      echo "Implemented the requested change."
+    else
+      echo "NO_CHANGES_REQUIRED: the task is already implemented."
+    fi ;;
+  reviewer)
+    case "$n" in
+` + cases.String() + `    esac ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake opencode script: %v", err)
+	}
+	return bin, dir
+}
+
+// TestProcessIssueNoChangesAfterReviewerFeedback covers the human-review branch
+// for a stalled iteration: the coder committed on iteration 1, the reviewer
+// asked for changes, and on iteration 2 the coder answers NO_CHANGES_REQUIRED
+// without new commits. The task must not fail with ai-failed: it finalizes with
+// ready-for-human and outcomeCompleted.
+func TestProcessIssueNoChangesAfterReviewerFeedback(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	root := seedPipelineRepo(t)
+	o := newDepTestOrchestrator(t, newPipelineServer(t, fg, root))
+	o.cfg.ScoutAgent = defaultScoutAgent
+	o.cfg.ArchitectAgent = defaultArchitectAgent
+	o.cfg.ReviewerAgent = defaultReviewerAgent
+	o.cfg.MaxReviewLoops = 3
+	o.cfg.AgentTimeout = 30 * time.Second
+	bin, _ := writePipelineFakeOpencode(t, "REQUEST CHANGES: fix the error handling.")
+	o.cfg.OpenCodeBin = bin
+
+	before := counterValue(t, "ai_factory_tasks_total", map[string]string{"repo": "r", "status": "success"})
+	outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"})
+	if err != nil {
+		t.Fatalf("processIssue: %v", err)
+	}
+	if outcome != outcomeCompleted {
+		t.Errorf("outcome = %d, want outcomeCompleted", outcome)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if !slices.Contains(fg.added[7], 3) {
+		t.Errorf("ready-for-human (3) not added to issue 7; added = %v", fg.added[7])
+	}
+	if slices.Contains(fg.added[7], 4) {
+		t.Errorf("ai-failed (4) must not be added to issue 7; added = %v", fg.added[7])
+	}
+	if fg.prsCreated != 1 {
+		t.Errorf("PRs created = %d, want 1", fg.prsCreated)
+	}
+	if len(fg.createdPRBodies) != 1 || !strings.Contains(fg.createdPRBodies[0], "NO_CHANGES_REQUIRED") {
+		t.Errorf("PR body must carry the coder's NO_CHANGES_REQUIRED confirmation; bodies = %v", fg.createdPRBodies)
+	}
+	if len(fg.createdPRBodies) == 1 && !strings.Contains(fg.createdPRBodies[0], "Coder response:") {
+		t.Errorf("PR body must label the appended coder answer; body = %q", fg.createdPRBodies[0])
+	}
+	found := false
+	for _, c := range fg.comments[7] {
+		if strings.Contains(c, "NO_CHANGES_REQUIRED") && strings.Contains(c, "ручное ревью") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("no comment carries the coder report plus the human-review note; comments = %v", fg.comments[7])
+	}
+	if after := counterValue(t, "ai_factory_tasks_total", map[string]string{"repo": "r", "status": "success"}); after-before != 1 {
+		t.Errorf("tasks_total{status=success} delta = %v, want 1", after-before)
+	}
+	if _, err := os.Stat(workspaceDir(o.cfg.WorkspacesDir, "r", 7)); !os.IsNotExist(err) {
+		t.Errorf("workspace not removed after finalize (stat err = %v)", err)
+	}
+}
+
+// TestProcessIssueReviewerVerdictRetry covers the single reviewer retry when the
+// first output carries no explicit verdict marker (a step-limit cutoff): the
+// reviewer is re-run once with a brief demanding a final Verdict: line, and the
+// retry result replaces the fragment for verdict parsing — the task approves on
+// iteration 1 instead of looping back to the coder.
+func TestProcessIssueReviewerVerdictRetry(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	root := seedPipelineRepo(t)
+	o := newDepTestOrchestrator(t, newPipelineServer(t, fg, root))
+	o.cfg.ScoutAgent = defaultScoutAgent
+	o.cfg.ArchitectAgent = defaultArchitectAgent
+	o.cfg.ReviewerAgent = defaultReviewerAgent
+	o.cfg.MaxReviewLoops = 3
+	o.cfg.AgentTimeout = 30 * time.Second
+	bin, stateDir := writePipelineFakeOpencode(t,
+		"The change looks reasonable overall.", // no verdict marker: cutoff fragment
+		"Verdict: APPROVE",
+	)
+	o.cfg.OpenCodeBin = bin
+
+	outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"})
+	if err != nil {
+		t.Fatalf("processIssue: %v", err)
+	}
+	if outcome != outcomeCompleted {
+		t.Errorf("outcome = %d, want outcomeCompleted", outcome)
+	}
+
+	logBytes, err := os.ReadFile(filepath.Join(stateDir, "calls.log"))
+	if err != nil {
+		t.Fatalf("read calls.log: %v", err)
+	}
+	reviewerCalls, coderCalls := 0, 0
+	for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+		switch line {
+		case "reviewer":
+			reviewerCalls++
+		case "coder":
+			coderCalls++
+		}
+	}
+	if reviewerCalls != 2 {
+		t.Errorf("reviewer calls = %d, want 2 (one retry after the marker-less output)", reviewerCalls)
+	}
+	if coderCalls != 1 {
+		t.Errorf("coder calls = %d, want 1 (the retry verdict must replace the fragment, not loop back)", coderCalls)
+	}
+	retryBrief, err := os.ReadFile(filepath.Join(stateDir, "brief-reviewer-2"))
+	if err != nil {
+		t.Fatalf("read retry brief: %v", err)
+	}
+	for _, want := range []string{"Changes to review", "Do NOT call any tools", "Verdict: APPROVE"} {
+		if !strings.Contains(string(retryBrief), want) {
+			t.Errorf("retry brief missing %q", want)
+		}
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if fg.prsCreated != 1 {
+		t.Errorf("PRs created = %d, want 1", fg.prsCreated)
+	}
+}
+
+// TestProcessIssueReviewerEmptyRetryKeepsOriginal covers the guard on the
+// reviewer retry: when the retry answers with an empty string, it must not
+// erase the first pass's text. The fragment stays as reviewerOutput, the local
+// keyword parser reads it as REQUEST CHANGES, iteration 2 hits the
+// no-change-after-feedback branch, and the PR body carries both the original
+// fragment and the coder's confirmation.
+func TestProcessIssueReviewerEmptyRetryKeepsOriginal(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	root := seedPipelineRepo(t)
+	o := newDepTestOrchestrator(t, newPipelineServer(t, fg, root))
+	o.cfg.ScoutAgent = defaultScoutAgent
+	o.cfg.ArchitectAgent = defaultArchitectAgent
+	o.cfg.ReviewerAgent = defaultReviewerAgent
+	o.cfg.MaxReviewLoops = 3
+	o.cfg.AgentTimeout = 30 * time.Second
+	bin, stateDir := writePipelineFakeOpencode(t,
+		"The change looks reasonable overall.", // no verdict marker: cutoff fragment
+		"",                                     // empty retry answer must not replace the fragment
+	)
+	o.cfg.OpenCodeBin = bin
+
+	outcome, err := o.processIssue(context.Background(), task{key: "f/r#7", owner: "f", repo: "r", index: 7, title: "title", body: "body"})
+	if err != nil {
+		t.Fatalf("processIssue: %v", err)
+	}
+	if outcome != outcomeCompleted {
+		t.Errorf("outcome = %d, want outcomeCompleted", outcome)
+	}
+
+	logBytes, err := os.ReadFile(filepath.Join(stateDir, "calls.log"))
+	if err != nil {
+		t.Fatalf("read calls.log: %v", err)
+	}
+	reviewerCalls, coderCalls := 0, 0
+	for _, line := range strings.Split(strings.TrimSpace(string(logBytes)), "\n") {
+		switch line {
+		case "reviewer":
+			reviewerCalls++
+		case "coder":
+			coderCalls++
+		}
+	}
+	if reviewerCalls != 2 {
+		t.Errorf("reviewer calls = %d, want 2 (fragment triggers exactly one retry)", reviewerCalls)
+	}
+	if coderCalls != 2 {
+		t.Errorf("coder calls = %d, want 2 (REQUEST CHANGES loops back once)", coderCalls)
+	}
+
+	fg.mu.Lock()
+	defer fg.mu.Unlock()
+	if len(fg.createdPRBodies) != 1 {
+		t.Fatalf("PR bodies = %v, want exactly 1", fg.createdPRBodies)
+	}
+	body := fg.createdPRBodies[0]
+	if !strings.Contains(body, "The change looks reasonable overall.") {
+		t.Errorf("PR body lost the first-pass reviewer text to the empty retry: %q", body)
+	}
+	if !strings.Contains(body, "NO_CHANGES_REQUIRED") {
+		t.Errorf("PR body missing the coder confirmation: %q", body)
 	}
 }

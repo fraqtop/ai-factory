@@ -1092,7 +1092,16 @@ func TestUpstreamAPICallMasksTransportError(t *testing.T) {
 // fetch).
 func serveGitPushable(t *testing.T, root string) string {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(gitCGIHandler(root))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// gitCGIHandler bridges HTTP requests to `git http-backend` with receive-pack
+// enabled (Gitea enables it by default; plain git disables it), so a test
+// server can serve clone AND push for repositories under root.
+func gitCGIHandler(root string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cmd := exec.Command("git", "http-backend")
 		cmd.Env = append(os.Environ(),
 			"GATEWAY_INTERFACE=CGI/1.1",
@@ -1157,9 +1166,7 @@ func serveGitPushable(t *testing.T, root string) string {
 		w.WriteHeader(status)
 		_, _ = io.Copy(w, br)
 		_ = cmd.Wait()
-	}))
-	t.Cleanup(srv.Close)
-	return srv.URL
+	})
 }
 
 func TestSyncUpstreamBaseBranch(t *testing.T) {

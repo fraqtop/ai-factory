@@ -230,3 +230,30 @@ func TestStalledOnEarlierChanges(t *testing.T) {
 		}
 	})
 }
+
+// TestHasExplicitVerdict asserts the verdict-marker detection used to decide
+// whether a reviewer retry is needed: explicit markers in any case are found,
+// empty or cutoff text without a marker is not.
+func TestHasExplicitVerdict(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		out  string
+		want bool
+	}{
+		{"approve", "APPROVE", true},
+		{"approve lowercase", "verdict: approve", true},
+		{"approve with nits", "APPROVE WITH NITS", true},
+		{"request changes", "REQUEST CHANGES", true},
+		{"request changes mixed case", "Verdict: request changes", true},
+		{"embedded in prose", "The diff is clean. Verdict: APPROVE.", true},
+		{"empty", "", false},
+		{"whitespace", "   \n ", false},
+		{"cutoff fragment", "I checked the error handling and the retry logic looks", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasExplicitVerdict(tc.out); got != tc.want {
+				t.Errorf("hasExplicitVerdict(%q) = %v, want %v", tc.out, got, tc.want)
+			}
+		})
+	}
+}

@@ -39,7 +39,7 @@ You are a visual layout reviewer. You open a rendered page in Chrome DevTools, l
 
 ## Tools
 
-- Chrome DevTools tools live in Code Mode and are called from inside `execute`, e.g. `await tools["chrome-devtools"].take_screenshot({ ... })`. Call them directly; do not try to discover tools with `search` (it is not available to you).
+- Chrome DevTools tools live in Code Mode and are called from inside `execute`, e.g. `await tools["chrome-devtools"].take_screenshot({ ... })`. Call them directly.
 - Screenshots are allowed for you even though they are denied globally. They are your main instrument, and the reliable way to see the page is to save a screenshot to a file and open it with the `read` tool:
   1. `await tools["chrome-devtools"].take_screenshot({ pageId, filePath: "/tmp/opencode/layout-verifier/<name>.jpeg", format: "jpeg", quality: 80, fullPage: true })`
   2. `read({ path: "/tmp/opencode/layout-verifier/<name>.jpeg" })`

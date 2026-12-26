@@ -84,6 +84,24 @@ func parseVerdictWithFallback(ctx context.Context, gatewayURL, raw string) verdi
 	}
 }
 
+// hasExplicitVerdict reports whether the reviewer's output carries an explicit
+// verdict marker (REQUEST CHANGES / APPROVE WITH NITS / APPROVE, case-
+// insensitive). Output without one is a step-limit cutoff fragment: the local
+// keyword parser would silently read it as REQUEST CHANGES, so processIssue
+// re-runs the reviewer once instead of sending the fragment to the coder.
+func hasExplicitVerdict(out string) bool {
+	upper := strings.ToUpper(out)
+	return strings.Contains(upper, "REQUEST CHANGES") ||
+		strings.Contains(upper, "APPROVE WITH NITS") ||
+		strings.Contains(upper, "APPROVE")
+}
+
+// reviewerVerdictRetryNote is appended to the reviewer brief on the single
+// retry after an output without an explicit verdict marker: it forbids tool
+// calls and demands a final Verdict: line judged from the diff already embedded
+// in the brief.
+const reviewerVerdictRetryNote = "\n\nYour previous response did not contain an explicit verdict line. Do NOT call any tools — judge from the diff already embedded above and end your response with exactly one final line: `Verdict: APPROVE`, `Verdict: APPROVE WITH NITS` or `Verdict: REQUEST CHANGES`."
+
 // summarizeChangeForHumans asks the fast role for a short Russian bullet summary
 // of the change for a human scanning the PR, optionally incorporating the
 // reviewer's remaining nits. It is best-effort: on any failure or a disabled
