@@ -540,35 +540,47 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				}
 			}
 
-			// Auto-rebase onto fresh origin/main before auto-merge: main may have
-			// moved while the agents worked, and merging a stale branch would fail
-			// (or silently regress). On conflict the task goes back to the coder
-			// with the markers left in the working tree; a fast-gate or CI failure
-			// after the rebase also returns to the coder. Only when the loop budget
-			// is exhausted does it fall through to finalize with autoMerge=false
-			// (ready-for-human). A sync error never kills the task: finalize's
-			// merge fallback hands the PR to a human if the merge cannot proceed.
-			if autoMerge {
-				rebased, conflictFiles, serr := syncBranchWithMain(ctx, o.cfg.GiteaToken, ws, branch)
+			// Auto-rebase onto the fresh base before auto-merge / upstream
+			// delivery: the base may have moved while the agents worked, and
+			// merging a stale branch would fail (or silently regress). In pr
+			// mode the base is the synced upstream tip (refs/remotes/upstream/<base>
+			// mirrored ff-only onto Gitea main), so conflicts with fresh upstream
+			// edits surface here — not only at the merge --squash in
+			// deliverToUpstream, and a lagging origin/main can never roll back
+			// upstream commits. On conflict the task goes back to the coder
+			// with the markers left in the working tree; a fast-gate failure
+			// after the rebase also returns to the coder. Only when the loop
+			// budget is exhausted does it fall through to finalize with
+			// autoMerge=false (ready-for-human). A sync error never kills the
+			// task: finalize's merge fallback hands the PR to a human if the
+			// merge cannot proceed.
+			if autoMerge || (t.export.mode == exportPR && strings.TrimSpace(t.export.settings.URL) != "") {
+				syncBaseRef := "origin/main"
+				if t.export.mode == exportPR && !autoMerge {
+					if syncUpstreamBaseBranch(ctx, o.cfg, owner, repo, ws, t.export.settings) {
+						syncBaseRef = "refs/remotes/upstream/" + t.export.settings.baseBranch()
+					}
+				}
+				rebased, conflictFiles, serr := syncBranchWithMain(ctx, o.cfg.GiteaToken, ws, branch, syncBaseRef)
 				if serr != nil {
-					slog.Warn("sync with origin/main failed; proceeding to finalize", "branch", branch, "error", serr)
+					slog.Warn("sync with base branch failed; proceeding to finalize", "branch", branch, "base", syncBaseRef, "error", serr)
 				}
 				switch {
 				case len(conflictFiles) > 0:
 					if iteration >= o.cfg.MaxReviewLoops {
-						slog.Warn("conflict with origin/main unresolved at the last iteration; handing PR to human review",
-							"iteration", iteration, "files", conflictFiles)
+						slog.Warn("conflict with base branch unresolved at the last iteration; handing PR to human review",
+							"iteration", iteration, "base", syncBaseRef, "files", conflictFiles)
 						commentIssue(client, owner, repo, index, fmt.Sprintf(
 							"⚠️ Ветка main обновилась, конфликт в файлах (%s) не разрешён — итерации исчерпаны. Передаю PR на ручное ревью.",
 							strings.Join(conflictFiles, ", ")))
 						autoMerge = false
 					} else {
-						// Merge origin/main into the branch WITHOUT committing so the
+						// Merge the fresh base into the branch WITHOUT committing so the
 						// standard conflict markers land in the working tree for the
 						// coder. A conflict error here is expected: never abort — the
 						// markers must survive into the next iteration.
-						if _, merr := runGit(ctx, o.cfg.GiteaToken, ws, "merge", "--no-commit", "--no-ff", "origin/main"); merr != nil {
-							slog.Warn("git merge origin/main left conflicts in the working tree (expected)", "error", merr)
+						if _, merr := runGit(ctx, o.cfg.GiteaToken, ws, "merge", "--no-commit", "--no-ff", syncBaseRef); merr != nil {
+							slog.Warn("git merge left conflicts in the working tree (expected)", "base", syncBaseRef, "error", merr)
 						}
 						commentIssue(client, owner, repo, index, fmt.Sprintf(
 							"⚠️ Ветка main обновилась, возник конфликт в файлах (%s). Возвращаю кодеру для разрешения конфликта (итерация %d).",
@@ -579,7 +591,7 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 				case rebased:
 					gateFeedback, passed := runFastGate(ctx, ws)
 					if !passed {
-						slog.Warn("fast gate failed after rebase onto origin/main", "iteration", iteration)
+						slog.Warn("fast gate failed after rebase onto the fresh base", "iteration", iteration)
 						if iteration >= o.cfg.MaxReviewLoops {
 							autoMerge = false
 						} else {
@@ -589,7 +601,12 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 							continue
 						}
 					}
-					if autoMerge {
+					// Push the rebased branch so the local PR and the upstream
+					// delivery squash both sit on the fresh base. pr mode always
+					// pushes; auto-merge mode keeps its old guard — an exhausted
+					// iteration that failed the gate falls through without the
+					// push (pre-rebase branch handed to human review).
+					if autoMerge || t.export.mode == exportPR {
 						if _, err := runGit(ctx, o.cfg.GiteaToken, ws, "push", "--force-with-lease", "-u", "origin", branch); err != nil {
 							return outcomeNone, fmt.Errorf("git push after rebase: %w", err)
 						}
@@ -597,6 +614,11 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 						if err != nil {
 							return outcomeNone, fmt.Errorf("git rev-parse HEAD (after rebase): %w", err)
 						}
+					}
+					// CI polling is an auto-merge concern only: pr mode never
+					// auto-merges the local PR, the upstream MR is the review
+					// vehicle.
+					if autoMerge {
 						commentIssue(client, owner, repo, index, "🔄 Ветка автоматически обновлена поверх свежего main (rebase). Проверяю CI перед авто-мержем.")
 						if outcome != "none" {
 							rebaseFb, rebaseOut, rcErr := pollCI(ctx, client, owner, repo, headSHA, o.cfg.CITimeout)
@@ -690,16 +712,12 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 	prBody := buildPRBody(index, title, body, designPlan, coderReport, reviewerOutput, summary)
 
 	// Upstream PR delivery: the local Gitea PR stays for human review and is
-	// never auto-merged; the upstream MR is the merge vehicle instead.
+	// never auto-merged; the upstream MR is the merge vehicle instead. The
+	// delivery receives the RAW issue body: the export branch/number derive
+	// from it (directive lines included) and deliverToUpstream cleans the body
+	// itself right before the API call.
 	if export.mode == exportPR {
 		autoMerge = false
-	}
-	// The upstream MR carries the clean issue body only — no agent report
-	// sections, no Gitea-internal directives; "Closes #<ext>" is added only
-	// when the issue explicitly mentions the external issue number.
-	upBody := prBody
-	if export.mode == exportPR {
-		upBody = buildUpstreamPRBody(title, body)
 	}
 
 	if prIndex == 0 {
@@ -752,7 +770,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 				mergeMsg = fmt.Sprintf("🔁 Доработка завершена, Pull Request слит в main: %s", link)
 			}
 			commentIssue(client, owner, repo, index, mergeMsg)
-			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, upBody)
+			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, body)
 			removeWorkspace(o.cfg, repo, index)
 			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
 			return true, nil
@@ -807,7 +825,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 
 	// Deliver to the configured upstream (issue #16) before dropping the
 	// workspace: delivery runs git commands inside it.
-	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, upBody)
+	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, body)
 
 	// The task is done: drop the workspace. Best-effort — a missing directory is
 	// not an error.
@@ -820,13 +838,15 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 // deliverUpstreamAndNotify performs the upstream delivery for a finalized task
 // (issue #16): push_main pushes the single squash commit onto the upstream base
 // branch, pr opens/reuses the upstream MR and comments its link on the Gitea
-// issue plus a Telegram notification. A delivery failure is comment + warn
-// only — the local task is complete and must never fail because of it.
-func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, prBody string) {
+// issue plus a Telegram notification. issueBody is the RAW source issue text
+// (branch/number derivation and body cleaning happen inside deliverToUpstream).
+// A delivery failure is comment + warn only — the local task is complete and
+// must never fail because of it.
+func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, issueBody string) {
 	if !export.delivers() {
 		return
 	}
-	link, pushed, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, prBody)
+	link, pushed, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, issueBody)
 	if err != nil {
 		slog.Warn("upstream delivery failed", "owner", owner, "repo", repo, "issue", index, "error", err)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ Не удалось доставить задачу в апстрим: %v", err))

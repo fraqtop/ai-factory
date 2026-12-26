@@ -1206,7 +1206,7 @@ func gitCount(t *testing.T, dir string, args ...string) int {
 // has no commits missing from HEAD, nothing is rebased and no error is raised.
 func TestSyncBranchWithMainUpToDate(t *testing.T) {
 	_, ws := newSyncTestRepo(t)
-	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1")
+	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1", "")
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -1228,7 +1228,7 @@ func TestSyncBranchWithMainRebase(t *testing.T) {
 			t.Fatalf("write other file: %v", err)
 		}
 	})
-	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1")
+	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1", "")
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -1260,7 +1260,7 @@ func TestSyncBranchWithMainConflict(t *testing.T) {
 			t.Fatalf("write a.txt: %v", err)
 		}
 	})
-	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1")
+	rebased, files, err := syncBranchWithMain(t.Context(), "", ws, "ai/issue-1", "")
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -829,48 +831,251 @@ func TestUpstreamAPICallMasksToken(t *testing.T) {
 	}
 }
 
+// serveGitPushable serves repositories under root through the git
+// http-backend CGI bridge with receive-pack enabled, so tests can clone AND
+// push (the dumb file server in main_test.go's serveGitRepo only serves
+// fetch).
+func serveGitPushable(t *testing.T, root string) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cmd := exec.Command("git", "http-backend")
+		cmd.Env = append(os.Environ(),
+			"GATEWAY_INTERFACE=CGI/1.1",
+			"SERVER_NAME="+r.Host,
+			"SERVER_PROTOCOL=HTTP/1.1",
+			"REQUEST_METHOD="+r.Method,
+			"SCRIPT_NAME=",
+			"PATH_INFO="+r.URL.Path,
+			"QUERY_STRING="+r.URL.RawQuery,
+			"CONTENT_TYPE="+r.Header.Get("Content-Type"),
+			"GIT_PROJECT_ROOT="+root,
+			"GIT_HTTP_EXPORT_ALL=1",
+			// Gitea enables receive-pack by default; plain git disables it.
+			"GIT_CONFIG_COUNT=1",
+			"GIT_CONFIG_KEY_0=http.receivepack",
+			"GIT_CONFIG_VALUE_0=true",
+		)
+		if r.ContentLength >= 0 {
+			cmd.Env = append(cmd.Env, "CONTENT_LENGTH="+strconv.FormatInt(r.ContentLength, 10))
+		}
+		cmd.Stdin = r.Body
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if err := cmd.Start(); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		// Replay the CGI headers, then stream the payload through.
+		br := bufio.NewReader(stdout)
+		header := http.Header{}
+		status := http.StatusOK
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				break
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			k, v, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if strings.EqualFold(k, "Status") {
+				if code, err := strconv.Atoi(strings.Fields(v)[0]); err == nil {
+					status = code
+				}
+				continue
+			}
+			header.Add(k, v)
+		}
+		for k, vs := range header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(status)
+		_, _ = io.Copy(w, br)
+		_ = cmd.Wait()
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
 func TestSyncUpstreamBaseBranch(t *testing.T) {
-	// Success: the upstream base is ahead — the tip lands in
-	// refs/remotes/upstream/main and the Gitea origin/main ref is untouched.
+	// Pushable Gitea remote plus a local bare upstream. ws clones the Gitea
+	// remote; useed clones the same history and adds an upstream commit, so
+	// the mirror push refs/remotes/upstream/main -> refs/heads/main is a
+	// fast-forward.
 	root := t.TempDir()
+	gitea := filepath.Join(root, "f", "r.git")
+	if err := os.MkdirAll(filepath.Dir(gitea), 0o755); err != nil {
+		t.Fatalf("mkdir gitea owner dir: %v", err)
+	}
+	runTestGit(t, root, "init", "--bare", "-b", "main", gitea)
+	giteaURL := serveGitPushable(t, root)
+
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", gitea, seed)
+	runTestGit(t, seed, "commit", "--allow-empty", "-m", "base")
+	runTestGit(t, seed, "push", "origin", "main")
+	base := strings.TrimSpace(runTestGitOut(t, seed, "rev-parse", "HEAD"))
+
+	ws := filepath.Join(root, "ws")
+	runTestGit(t, root, "clone", giteaURL+"/f/r.git", ws)
+	runTestGit(t, ws, "config", "user.name", "Test")
+	runTestGit(t, ws, "config", "user.email", "test@example.com")
+
 	upstream := filepath.Join(root, "upstream.git")
 	runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
-	seed := filepath.Join(root, "seed")
-	runTestGit(t, root, "clone", upstream, seed)
-	runTestGit(t, seed, "commit", "--allow-empty", "-m", "local base")
-	base1 := strings.TrimSpace(runTestGitOut(t, seed, "rev-parse", "HEAD"))
-	runTestGit(t, seed, "push", "origin", "main")
-	ws := filepath.Join(root, "ws")
-	runTestGit(t, root, "clone", upstream, ws)
-	// A second commit on the seed pushes the upstream ahead of ws's refs.
-	runTestGit(t, seed, "commit", "--allow-empty", "-m", "upstream base")
-	runTestGit(t, seed, "push", "origin", "main")
+	useed := filepath.Join(root, "seed-upstream")
+	runTestGit(t, root, "clone", gitea, useed)
+	runTestGit(t, useed, "commit", "--allow-empty", "-m", "upstream base")
+	runTestGit(t, useed, "push", upstream, "main")
 
 	s := upstreamRepoSettings{Provider: "github", URL: upstream}
-	originBefore := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main"))
-	if !syncUpstreamBaseBranch(context.Background(), ws, s) {
-		t.Fatal("sync must report success")
+	cfg := config{GiteaURL: giteaURL}
+	up := strings.TrimSpace(runTestGitOut(t, useed, "rev-parse", "HEAD"))
+	if up == base {
+		t.Fatal("test setup: upstream tip must differ from the Gitea base")
 	}
-	up := strings.TrimSpace(runTestGitOut(t, seed, "rev-parse", "refs/remotes/origin/main"))
+
+	// Fast-forward mirror: the upstream tip lands in refs/remotes/upstream/main,
+	// is pushed onto the Gitea main and the workspace origin/main tracking ref
+	// is updated to the mirrored tip.
+	if !syncUpstreamBaseBranch(t.Context(), cfg, "f", "r", ws, s) {
+		t.Fatal("ff sync must report success")
+	}
 	if remote := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/upstream/main")); remote != up {
 		t.Errorf("upstream/main = %s, want upstream tip %s", remote, up)
 	}
-	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != originBefore {
-		t.Errorf("origin/main moved: %q, want unchanged %q", after, originBefore)
+	if mirrored := strings.TrimSpace(runTestGitOut(t, gitea, "rev-parse", "refs/heads/main")); mirrored != up {
+		t.Errorf("gitea main = %s, want mirrored upstream tip %s", mirrored, up)
+	}
+	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != up {
+		t.Errorf("origin/main = %s, want update-ref to %s", after, up)
 	}
 
-	// Divergence: the upstream rewinds below the fetched ref — the strict
-	// (no --force) fetch must refuse, report failure and leave both refs
-	// untouched.
-	runTestGit(t, seed, "push", "origin", "+"+base1+":refs/heads/main")
-	if syncUpstreamBaseBranch(context.Background(), ws, s) {
-		t.Error("divergent sync must report failure")
+	// Upstream and Gitea main now sit at the same tip: the sync short-circuits
+	// without touching anything.
+	if !syncUpstreamBaseBranch(t.Context(), cfg, "f", "r", ws, s) {
+		t.Fatal("equal-tip sync must report success")
 	}
-	if kept := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/upstream/main")); kept != up {
-		t.Errorf("upstream/main moved on divergence: %q, want unchanged %q", kept, up)
+
+	// Divergence on both sides: a second upstream commit plus a manual commit
+	// on the Gitea main make the mirror push non-fast-forward — it is refused,
+	// the Gitea main stays untouched and the sync still reports success (the
+	// refs/remotes/upstream ref is fresh either way).
+	runTestGit(t, useed, "commit", "--allow-empty", "-m", "upstream second")
+	runTestGit(t, useed, "push", upstream, "main")
+	secondTip := strings.TrimSpace(runTestGitOut(t, useed, "rev-parse", "HEAD"))
+	seed2 := filepath.Join(root, "seed2")
+	runTestGit(t, root, "clone", giteaURL+"/f/r.git", seed2)
+	runTestGit(t, seed2, "config", "user.name", "Test")
+	runTestGit(t, seed2, "config", "user.email", "test@example.com")
+	runTestGit(t, seed2, "commit", "--allow-empty", "-m", "manual main commit")
+	runTestGit(t, seed2, "push", "origin", "main")
+	manual := strings.TrimSpace(runTestGitOut(t, seed2, "rev-parse", "HEAD"))
+	if !syncUpstreamBaseBranch(t.Context(), cfg, "f", "r", ws, s) {
+		t.Fatal("rejected mirror push must still report success")
 	}
-	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != originBefore {
-		t.Errorf("origin/main moved on divergence: %q, want unchanged %q", after, originBefore)
+	if kept := strings.TrimSpace(runTestGitOut(t, gitea, "rev-parse", "refs/heads/main")); kept != manual {
+		t.Errorf("gitea main moved on rejected push: %s, want unchanged %s", kept, manual)
+	}
+	if after := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/origin/main")); after != up {
+		t.Errorf("origin/main moved on rejected push: %s, want unchanged %s", after, up)
+	}
+
+	// Unreachable upstream: the strict fetch fails, nothing is touched.
+	broken := upstreamRepoSettings{Provider: "github", URL: filepath.Join(root, "missing.git")}
+	if syncUpstreamBaseBranch(t.Context(), cfg, "f", "r", ws, broken) {
+		t.Error("failed fetch must report failure")
+	}
+	if kept := strings.TrimSpace(runTestGitOut(t, ws, "rev-parse", "refs/remotes/upstream/main")); kept != secondTip {
+		t.Errorf("upstream/main moved on fetch failure: %q, want unchanged %q", kept, secondTip)
+	}
+}
+
+// TestLookupUpstreamPRGitHubMergedAt asserts the GitHub lookup carries
+// server-side head/base filters and reads merged_at — the list endpoint has
+// no boolean "merged" field — to tell merged from closed.
+func TestLookupUpstreamPRGitHubMergedAt(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantState string
+		wantNum   int64
+	}{
+		{"merged via merged_at, no merged bool",
+			`[{"number": 7, "html_url": "https://github.com/o/r/pull/7", "state": "closed", "merged_at": "2026-12-26T10:00:00Z", "head": {"ref": "export/issue-7"}}]`,
+			"merged", 7},
+		{"closed without merged_at",
+			`[{"number": 8, "html_url": "https://github.com/o/r/pull/8", "state": "closed", "head": {"ref": "export/issue-7"}}]`,
+			"closed", 8},
+		{"open",
+			`[{"number": 9, "html_url": "https://github.com/o/r/pull/9", "state": "open", "head": {"ref": "export/issue-7"}}]`,
+			"open", 9},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotHead, gotBase string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				gotHead, gotBase = q.Get("head"), q.Get("base")
+				if q.Get("state") != "all" || q.Get("per_page") != "100" {
+					t.Errorf("query = %v, want state=all and per_page=100", q)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+
+			info, err := lookupUpstreamPR(t.Context(), srv.Client(),
+				upstreamRepoSettings{Provider: "github", APIBase: srv.URL}, "o", "r", "export/issue-7", "main")
+			if err != nil {
+				t.Fatalf("lookup: %v", err)
+			}
+			if info.state != tt.wantState || info.number != tt.wantNum {
+				t.Errorf("info = %+v, want state %q number %d", info, tt.wantState, tt.wantNum)
+			}
+			if gotHead != "o:export/issue-7" || gotBase != "main" {
+				t.Errorf("head/base query = %q/%q, want o:export/issue-7/main", gotHead, gotBase)
+			}
+		})
+	}
+}
+
+// TestLookupUpstreamPRGitLabTargetFilter asserts the GitLab lookup sends
+// source_branch and target_branch server-side and only accepts MRs whose
+// target_branch matches, mapping merged through gitLabPRState.
+func TestLookupUpstreamPRGitLabTargetFilter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("source_branch") != "feat/x" || q.Get("target_branch") != "main" {
+			t.Errorf("query = %v, want source/target filters", q)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// First MR shares the source branch but targets release: the
+		// client-side pair match must skip it for the second one.
+		_, _ = w.Write([]byte(`[
+			{"iid": 1, "web_url": "https://gitlab.com/o/r/-/merge_requests/1", "state": "opened", "source_branch": "feat/x", "target_branch": "release"},
+			{"iid": 2, "web_url": "https://gitlab.com/o/r/-/merge_requests/2", "state": "merged", "source_branch": "feat/x", "target_branch": "main"}
+		]`))
+	}))
+	defer srv.Close()
+
+	info, err := lookupUpstreamPR(t.Context(), srv.Client(),
+		upstreamRepoSettings{Provider: "gitlab", APIBase: srv.URL}, "o", "r", "feat/x", "main")
+	if err != nil {
+		t.Fatalf("lookup: %v", err)
+	}
+	if info.state != "merged" || info.number != 2 || info.link != "https://gitlab.com/o/r/-/merge_requests/2" {
+		t.Errorf("info = %+v, want the target-matched merged MR #2", info)
 	}
 }
 

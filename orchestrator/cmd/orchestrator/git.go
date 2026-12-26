@@ -135,13 +135,13 @@ func prepareWorkspace(ctx context.Context, cfg config, owner, repo string, index
 	}
 
 	// Upstream PR delivery (issue #16): fetch the upstream base into
-	// refs/remotes/upstream/<base> (strictly, never --force; the Gitea
-	// origin/main ref is never touched). A divergence warns and the task
-	// continues on the local main, so a broken upstream never blocks the
-	// pipeline.
+	// refs/remotes/upstream/<base> (strictly, never --force) and mirror it
+	// ff-only onto Gitea main (a rejected push warns and leaves main untouched).
+	// A divergence warns and the task continues on the local main, so a broken
+	// upstream never blocks the pipeline.
 	upstreamSynced := false
 	if export.mode == exportPR && strings.TrimSpace(export.settings.URL) != "" {
-		upstreamSynced = syncUpstreamBaseBranch(ctx, ws, export.settings)
+		upstreamSynced = syncUpstreamBaseBranch(ctx, cfg, owner, repo, ws, export.settings)
 	}
 
 	// Check out the task branch without losing its accumulated commits: prefer
@@ -304,13 +304,18 @@ func maskSecret(s, token string) string {
 	return strings.ReplaceAll(s, token, "***")
 }
 
-// syncBranchWithMain fetches origin and, when origin/main carries commits that
-// HEAD does not have, rebases the current branch onto it. It reports whether a
-// rebase happened and — when the rebase stopped on conflicts — the conflicting
-// files, with the rebase state cleanly aborted so the workspace stays usable.
-// A rebase failure that is not a conflict (e.g. a dirty tree) is returned as
-// err; behind==0 short-circuits without touching the branch.
-func syncBranchWithMain(ctx context.Context, token, ws, branch string) (rebased bool, conflictFiles []string, err error) {
+// syncBranchWithMain fetches origin and, when baseRef carries commits that
+// HEAD does not have, rebases the current branch onto it. baseRef selects the
+// base ("origin/main" by default; pr mode passes the synced upstream tip, e.g.
+// refs/remotes/upstream/main). It reports whether a rebase happened and — when
+// the rebase stopped on conflicts — the conflicting files, with the rebase state
+// cleanly aborted so the workspace stays usable. A rebase failure that is not a
+// conflict (e.g. a dirty tree) is returned as err; behind==0 short-circuits
+// without touching the branch.
+func syncBranchWithMain(ctx context.Context, token, ws, branch, baseRef string) (rebased bool, conflictFiles []string, err error) {
+	if strings.TrimSpace(baseRef) == "" {
+		baseRef = "origin/main"
+	}
 	// Safety abort: a previous iteration may have left an unfinished
 	// merge --no-commit (MERGE_HEAD) in the workspace for the coder to resolve;
 	// git rebase refuses to run while MERGE_HEAD exists. The error is ignored
@@ -319,14 +324,14 @@ func syncBranchWithMain(ctx context.Context, token, ws, branch string) (rebased 
 	if _, ferr := runGit(ctx, token, ws, "fetch", "--prune", "origin"); ferr != nil {
 		return false, nil, fmt.Errorf("git fetch: %w", ferr)
 	}
-	behindStr, err := runGit(ctx, token, ws, "rev-list", "--count", "HEAD..origin/main")
+	behindStr, err := runGit(ctx, token, ws, "rev-list", "--count", "HEAD.."+baseRef)
 	if err != nil {
-		return false, nil, fmt.Errorf("git rev-list HEAD..origin/main: %w", err)
+		return false, nil, fmt.Errorf("git rev-list HEAD..%s: %w", baseRef, err)
 	}
 	if strings.TrimSpace(behindStr) == "0" {
 		return false, nil, nil
 	}
-	if _, rebaseErr := runGit(ctx, token, ws, "rebase", "origin/main"); rebaseErr != nil {
+	if _, rebaseErr := runGit(ctx, token, ws, "rebase", baseRef); rebaseErr != nil {
 		unmerged, _ := runGit(ctx, token, ws, "diff", "--name-only", "--diff-filter=U")
 		for line := range strings.SplitSeq(unmerged, "\n") {
 			if f := strings.TrimSpace(line); f != "" {

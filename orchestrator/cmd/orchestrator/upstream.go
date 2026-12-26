@@ -204,12 +204,16 @@ func defaultUpstreamsFilePath() string {
 var upstreamDeliveryTimeout = 2 * time.Minute
 
 // syncUpstreamBaseBranch fetches the upstream base branch into its own
-// refs/remotes/upstream/<base> ref — strictly, never with --force: a divergence
-// between the Gitea origin and the upstream warns and is skipped so the task
-// continues on the local main. The Gitea origin/main ref is never touched.
-// Returns true when the fetch succeeded. Called from prepareWorkspace in pr
-// mode, which seeds a new task branch from the synced ref.
-func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettings) bool {
+// refs/remotes/upstream/<base> ref — strictly, never with --force — and mirrors
+// it fast-forward-only onto Gitea's refs/heads/main (a plain push, no --force
+// or --force-with-lease) so a stale local main can never roll back fresh
+// upstream edits. A rejected push (divergence, e.g. a manual commit on local
+// main) warns and leaves Gitea main untouched; a divergent fetch warns and
+// touches nothing. Returns true when refs/remotes/upstream/<base> is fresh and
+// usable (fetch succeeded). Called from prepareWorkspace and the pre-finalize
+// rebase step in pr mode, which seed the task branch / rebase onto the synced
+// ref.
+func syncUpstreamBaseBranch(ctx context.Context, cfg config, owner, repo, ws string, s upstreamRepoSettings) bool {
 	token := s.token()
 	base := s.baseBranch()
 	ref := fmt.Sprintf("refs/heads/%s:refs/remotes/upstream/%s", base, base)
@@ -218,6 +222,34 @@ func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettin
 			"branch", base, "error", err)
 		return false
 	}
+	upRef := "refs/remotes/upstream/" + base
+	originRef := "refs/remotes/origin/main"
+	upSHA, err1 := runGit(ctx, token, ws, "rev-parse", upRef)
+	originSHA, err2 := runGit(ctx, token, ws, "rev-parse", originRef)
+	if err1 == nil && err2 == nil && strings.TrimSpace(upSHA) == strings.TrimSpace(originSHA) {
+		return true // Gitea main already sits at the upstream tip: nothing to push
+	}
+	giteaURL, err := cloneRepoURL(cfg, owner, repo)
+	if err != nil {
+		slog.Warn("upstream base mirror: build Gitea clone URL", "error", err)
+		return true
+	}
+	// Fast-forward-only push: a rejection (non-ff, e.g. a manual commit on local
+	// main) leaves Gitea main untouched — refs/remotes/upstream/<base> is already
+	// fresh either way, so the sync itself succeeded.
+	if _, err := runGit(ctx, token, ws, "push", giteaURL, upRef+":refs/heads/main"); err != nil {
+		slog.Warn("upstream base mirror push rejected (not a fast-forward); Gitea main left untouched",
+			"owner", owner, "repo", repo, "branch", base, "error", err)
+		return true
+	}
+	// Keep the workspace's origin/main tracking ref at the mirrored tip so
+	// indexWorkspaceIfNeeded and collectReviewDiff rely on the fresh base right
+	// away. update-ref is safe with HEAD on the task branch.
+	if _, err := runGit(ctx, token, ws, "update-ref", originRef, upRef); err != nil {
+		slog.Warn("upstream base mirror: update origin/main tracking ref", "error", err)
+	}
+	slog.Info("mirrored upstream base branch onto Gitea main (fast-forward)",
+		"owner", owner, "repo", repo, "branch", base)
 	return true
 }
 
@@ -225,11 +257,14 @@ func syncUpstreamBaseBranch(ctx context.Context, ws string, s upstreamRepoSettin
 // single squash commit ("feat: <title> (#<N>)"). push_main pushes it straight
 // onto the upstream base branch; pr pushes an export/issue-<N> branch and
 // opens (or reuses) an upstream pull/merge request, returning its web link.
-// pushed is true when something was delivered; (false, nil) means the upstream
-// base already carried the work and there was nothing to push. The workspace
-// is left on the task branch. Errors are reported to the caller, which
-// comments and warns without failing the task.
-func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarget, owner, repo string, index int64, branch, title, prBody string) (link string, pushed bool, err error) {
+// issueBody is the RAW source issue text: the export branch and number derive
+// from it exactly like syncOneUpstreamPR (directive lines must survive here),
+// while the PR/MR body sent to the API is the cleaned buildUpstreamPRBody
+// output. pushed is true when something was delivered; (false, nil) means the
+// upstream base already carried the work and there was nothing to push. The
+// workspace is left on the task branch. Errors are reported to the caller,
+// which comments and warns without failing the task.
+func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarget, owner, repo string, index int64, branch, title, issueBody string) (link string, pushed bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, upstreamDeliveryTimeout)
 	defer cancel()
 	s := export.settings
@@ -238,10 +273,12 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 	cloneURL := s.gitURL(token)
 	base := s.baseBranch()
 	// The export branch and the commit reference the external issue number when
-	// one is explicitly mentioned, else the Gitea index. The ai/ prefix is
-	// Gitea-internal and never leaks upstream.
-	num := upstreamIssueNumber(extractExternalIssueNumber(title, prBody), index)
-	exportBranch := upstreamExportBranch(title, prBody, index)
+	// one is explicitly mentioned, else the Gitea index — computed from the raw
+	// issue body so a directive-line reference (e.g. "Closes https://…/issues/1")
+	// is never cut before the lookup. The ai/ prefix is Gitea-internal and never
+	// leaks upstream.
+	num := upstreamIssueNumber(extractExternalIssueNumber(title, issueBody), index)
+	exportBranch := upstreamExportBranch(title, issueBody, index)
 	msg := fmt.Sprintf("feat: %s (#%s)", title, num)
 
 	// Fresh base from the upstream, then the export branch off it. The local
@@ -299,7 +336,10 @@ func (o *orchestrator) deliverToUpstream(ctx context.Context, export exportTarge
 	if _, err := runGit(ctx, token, ws, "push", lease, cloneURL, "HEAD:refs/heads/"+exportBranch); err != nil {
 		return "", false, fmt.Errorf("push %s: %w", exportBranch, err)
 	}
-	link, err = createOrFindUpstreamPullRequest(ctx, s, owner, repo, exportBranch, base, msg, prBody)
+	// The upstream MR carries the clean issue body only — no agent report
+	// sections, no Gitea-internal directives.
+	bodyForAPI := buildUpstreamPRBody(title, issueBody)
+	link, err = createOrFindUpstreamPullRequest(ctx, s, owner, repo, exportBranch, base, msg, bodyForAPI)
 	if err != nil {
 		return "", false, fmt.Errorf("create upstream pull request: %w", err)
 	}
@@ -830,15 +870,18 @@ type upstreamPRInfo struct {
 }
 
 // lookupUpstreamPR finds the upstream PR/MR for the export branch in any state
-// (GitHub state=all, GitLab state=all) and reports its fate. Branch matching is
-// client-side (a head branch may exist for several PRs over time); pages are
-// 100 entries and a short page ends the scan.
+// (GitHub state=all, GitLab state=all) and reports its fate. The lookup is
+// server-filtered (GitHub head=<owner>:<branch>&base=<base>, GitLab
+// source_branch=<head>&target_branch=<base>) and paginated 100 at a time; the
+// final branch-pair match is client-side (a head branch may exist for several
+// PRs over time). GitHub's list endpoint has no boolean "merged" field — merged
+// PRs carry merged_at — so both fields are decoded to tell merged from closed.
 func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, head, base string) (upstreamPRInfo, error) {
 	if s.Provider == "gitlab" {
 		project := gitLabProject(s, owner, repo)
 		for page := 1; ; page++ {
-			apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=all&source_branch=%s&per_page=100&page=%d",
-				s.apiBase(), project, url.QueryEscape(head), page)
+			apiURL := fmt.Sprintf("%s/projects/%s/merge_requests?state=all&source_branch=%s&target_branch=%s&per_page=100&page=%d",
+				s.apiBase(), project, url.QueryEscape(head), url.QueryEscape(base), page)
 			data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
 			if err != nil {
 				return upstreamPRInfo{}, err
@@ -848,12 +891,13 @@ func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSe
 				Link   string `json:"web_url"`
 				State  string `json:"state"`
 				Source string `json:"source_branch"`
+				Target string `json:"target_branch"`
 			}
 			if err := json.UnmarshalRead(bytes.NewReader(data), &mrs); err != nil {
 				return upstreamPRInfo{}, fmt.Errorf("decode merge requests: %w", err)
 			}
 			for _, mr := range mrs {
-				if mr.Source == head && mr.Link != "" {
+				if mr.Source == head && mr.Target == base && mr.Link != "" {
 					return upstreamPRInfo{state: gitLabPRState(mr.State), number: int64(mr.IID), link: mr.Link}, nil
 				}
 			}
@@ -864,18 +908,20 @@ func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSe
 	}
 	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
 	for page := 1; ; page++ {
-		apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&per_page=100&page=%d",
-			s.apiBase(), apiOwner, apiRepo, page)
+		apiURL := fmt.Sprintf("%s/repos/%s/%s/pulls?state=all&head=%s&base=%s&per_page=100&page=%d",
+			s.apiBase(), apiOwner, apiRepo,
+			url.QueryEscape(apiOwner+":"+head), url.QueryEscape(base), page)
 		data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
 		if err != nil {
 			return upstreamPRInfo{}, err
 		}
 		var pulls []struct {
-			Number int    `json:"number"`
-			Link   string `json:"html_url"`
-			State  string `json:"state"`
-			Merged bool   `json:"merged"`
-			Head   struct {
+			Number   int     `json:"number"`
+			Link     string  `json:"html_url"`
+			State    string  `json:"state"`
+			Merged   bool    `json:"merged"`
+			MergedAt *string `json:"merged_at"`
+			Head     struct {
 				Ref string `json:"ref"`
 			} `json:"head"`
 		}
@@ -885,7 +931,7 @@ func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSe
 		for _, p := range pulls {
 			if p.Head.Ref == head && p.Link != "" {
 				state := "open"
-				if p.State == "closed" && p.Merged {
+				if p.State == "closed" && (p.Merged || (p.MergedAt != nil && strings.TrimSpace(*p.MergedAt) != "")) {
 					state = "merged"
 				} else if p.State == "closed" {
 					state = "closed"
@@ -1130,7 +1176,7 @@ func (o *orchestrator) syncOneUpstreamPR(ctx context.Context, gitea *codegitea.C
 	case "closed":
 		o.finishUpstreamPR(ctx, gitea, owner, repo, pr, idx, info.link, false)
 	case "open":
-		o.reviseFromUpstream(ctx, gitea, api, s, owner, repo, pr, idx, info, target)
+		o.reviseFromUpstream(ctx, gitea, api, s, owner, repo, pr, idx, issue, info, target)
 	}
 }
 
@@ -1183,8 +1229,11 @@ func (o *orchestrator) finishUpstreamPR(ctx context.Context, gitea *codegitea.Cl
 // reviseFromUpstream queues an automatic revision when an open upstream PR
 // carries new human comments: collect strictly-above-cursor comments, filter
 // the token owner and orchestrator chatter, hand the feedback to the coder via
-// task.externalFeedback and advance the cursors + round counter atomically.
-func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.Client, api *http.Client, s upstreamRepoSettings, owner, repo string, pr *codegitea.PullRequest, idx int64, info upstreamPRInfo, target exportTarget) {
+// task.externalFeedback and advance the cursors + round counter atomically. The
+// already-fetched source issue rides along so the queued task carries its
+// title/body (GET /status shows the heading and processIssue skips a second
+// GetIssue).
+func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.Client, api *http.Client, s upstreamRepoSettings, owner, repo string, pr *codegitea.PullRequest, idx int64, issue *codegitea.Issue, info upstreamPRInfo, target exportTarget) {
 	stateKey := fmt.Sprintf("%s/%s#%d", owner, repo, idx)
 	st := o.upstreamStateGet(stateKey)
 	if st.AutoRounds >= maxUpstreamAutoRounds {
@@ -1231,6 +1280,8 @@ func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.
 		owner:            owner,
 		repo:             repo,
 		index:            idx,
+		title:            issue.Title,
+		body:             issue.Body,
 		skipArchitect:    true,
 		isRevision:       true,
 		autoMerge:        false,
