@@ -80,8 +80,9 @@ const (
 	// which is the whole point of PLAN-7 (avoid overloading the 8 GB / GPU box).
 	defaultMaxConcurrentTasks = 1
 
-	// taskQueueBuffer is the capacity of the in-memory FIFO task queue. When it
-	// fills, the webhook returns 503 until a worker drains a slot.
+	// taskQueueBuffer is the capacity shared by both lanes of the in-memory
+	// priority task queue (revisions + new tasks). When it fills, the webhook
+	// returns 503 until a worker drains a slot.
 	taskQueueBuffer = 100
 
 	webhookMaxBytes = 10 << 20 // 10 MiB
@@ -462,11 +463,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Wire the global task queue: a buffered FIFO channel plus one worker
-	// goroutine per configured slot. Workers pick tasks until shutdown; the
-	// channel is never closed (send-on-closed panic risk), so workers exit via
+	// Wire the global task queue: a two-lane priority queue (revisions before
+	// new tasks, FIFO within each lane, shared taskQueueBuffer cap) plus one
+	// worker goroutine per configured slot. Workers pick tasks until shutdown;
+	// the queue is never closed (send-on-closed panic risk), so workers exit via
 	// ctx.Done() and leftovers are dropped after Wait().
-	srv.taskQueue = make(chan task, taskQueueBuffer)
+	srv.taskQueue = newPriorityTaskQueue(taskQueueBuffer)
 	srv.processTask = srv.runTask
 	srv.reindexFn = srv.reindexMain
 	// reindexCtx drives the background re-index goroutines (push-triggered and
@@ -589,10 +591,11 @@ type orchestrator struct {
 	// rejects "poster of pr can't be reviewer").
 	botUser string
 
-	// taskQueue is the global FIFO queue of issue tasks waiting for a free
-	// worker. It is never closed; on shutdown the workers exit via ctx.Done()
-	// and any remaining tasks are dropped (see dropQueuedTasks).
-	taskQueue chan task
+	// taskQueue is the global two-lane priority queue of issue tasks waiting for
+	// a free worker: revisions (isRevision) are served before new tasks, FIFO
+	// within each lane. It is never closed; on shutdown the workers exit via
+	// ctx.Done() and any remaining tasks are dropped (see dropQueuedTasks).
+	taskQueue *priorityTaskQueue
 	// workersWg tracks the pipeline worker goroutines so shutdown can wait for
 	// the in-flight task to finish.
 	workersWg sync.WaitGroup

@@ -127,8 +127,8 @@ func TestHandleStatusSorted(t *testing.T) {
 // flag surface in the response.
 func TestHandleStatusQueuedAndDraining(t *testing.T) {
 	o := newTestOrchestrator(t)
-	o.taskQueue <- task{key: "f/r#1", owner: "f", repo: "r", index: 1}
-	o.taskQueue <- task{key: "f/r#2", owner: "f", repo: "r", index: 2}
+	o.taskQueue.tryEnqueue(task{key: "f/r#1", owner: "f", repo: "r", index: 1})
+	o.taskQueue.tryEnqueue(task{key: "f/r#2", owner: "f", repo: "r", index: 2})
 	o.draining.Store(true)
 
 	resp := decodeStatus(t, getStatus(o))

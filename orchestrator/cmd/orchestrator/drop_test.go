@@ -45,8 +45,8 @@ func TestDropQueuedTasksPostsComments(t *testing.T) {
 
 	o := newTestOrchestratorWithGitea(t, fake.URL)
 	// Two tasks waiting in the queue at shutdown.
-	o.taskQueue <- task{key: "fraq/demo#8", owner: "fraq", repo: "demo", index: 8}
-	o.taskQueue <- task{key: "fraq/demo#9", owner: "fraq", repo: "demo", index: 9}
+	o.taskQueue.tryEnqueue(task{key: "fraq/demo#8", owner: "fraq", repo: "demo", index: 8})
+	o.taskQueue.tryEnqueue(task{key: "fraq/demo#9", owner: "fraq", repo: "demo", index: 9})
 
 	var wg sync.WaitGroup
 	done := make(chan struct{})
@@ -64,8 +64,8 @@ func TestDropQueuedTasksPostsComments(t *testing.T) {
 	}
 	wg.Wait()
 
-	if len(o.taskQueue) != 0 {
-		t.Errorf("queue not drained: %d remaining", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Errorf("queue not drained: %d remaining", o.taskQueue.len())
 	}
 	got := map[int64]bool{}
 	deadline := time.After(5 * time.Second)
@@ -87,8 +87,8 @@ func TestDropQueuedTasksPostsComments(t *testing.T) {
 // the bounded deadline (the per-client timeout, not an unbounded block).
 func TestDropQueuedTasksBoundedWhenUnreachable(t *testing.T) {
 	o := newTestOrchestrator(t) // GiteaURL is unreachable on purpose
-	o.taskQueue <- task{key: "fraq/demo#8", owner: "fraq", repo: "demo", index: 8}
-	o.taskQueue <- task{key: "fraq/demo#9", owner: "fraq", repo: "demo", index: 9}
+	o.taskQueue.tryEnqueue(task{key: "fraq/demo#8", owner: "fraq", repo: "demo", index: 8})
+	o.taskQueue.tryEnqueue(task{key: "fraq/demo#9", owner: "fraq", repo: "demo", index: 9})
 
 	var wg sync.WaitGroup
 	done := make(chan struct{})
@@ -107,7 +107,7 @@ func TestDropQueuedTasksBoundedWhenUnreachable(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Errorf("dropQueuedTasks took %v; must be bounded well under the 10s shutdown deadline", elapsed)
 	}
-	if len(o.taskQueue) != 0 {
-		t.Errorf("queue not drained: %d remaining", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Errorf("queue not drained: %d remaining", o.taskQueue.len())
 	}
 }

@@ -203,6 +203,99 @@ type task struct {
 	coderStartLevel string
 }
 
+// priorityTaskQueue is the thread-safe two-lane task queue (issue #47).
+// Revision tasks (t.isRevision) go into the high lane, new tasks into the low
+// lane; pop always takes the high lane first so a revision beats any backlog
+// of new issues. Each lane is strict FIFO and the combined depth is capped at
+// cap (taskQueueBuffer). notify is a buffered-1 wakeup channel that is never
+// closed — like the old channel-based queue, shutdown exits workers via
+// ctx.Done() rather than closing notify (send-on-closed panic risk).
+type priorityTaskQueue struct {
+	mu     sync.Mutex
+	high   []task
+	low    []task
+	cap    int
+	notify chan struct{}
+}
+
+func newPriorityTaskQueue(capacity int) *priorityTaskQueue {
+	return &priorityTaskQueue{cap: capacity, notify: make(chan struct{}, 1)}
+}
+
+// signal wakes one waiting worker without blocking; the buffered channel
+// collapses concurrent signals into a single token.
+func (q *priorityTaskQueue) signal() {
+	select {
+	case q.notify <- struct{}{}:
+	default:
+	}
+}
+
+// tryEnqueue appends t to its lane (high for revisions, low otherwise) and
+// reports false when the combined queue is at capacity.
+func (q *priorityTaskQueue) tryEnqueue(t task) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.high)+len(q.low) >= q.cap {
+		return false
+	}
+	if t.isRevision {
+		q.high = append(q.high, t)
+	} else {
+		q.low = append(q.low, t)
+	}
+	q.signal()
+	return true
+}
+
+// pop returns the next task: head of the high lane first, else the low lane;
+// (task{}, false) when both lanes are empty. When items remain after the
+// extraction it signals again, so a wakeup token consumed by an earlier pop
+// cannot leave the remaining tasks unattended.
+func (q *priorityTaskQueue) pop() (task, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.high) > 0 {
+		t := q.high[0]
+		q.high = q.high[1:]
+		if len(q.high)+len(q.low) > 0 {
+			q.signal()
+		}
+		return t, true
+	}
+	if len(q.low) > 0 {
+		t := q.low[0]
+		q.low = q.low[1:]
+		if len(q.high)+len(q.low) > 0 {
+			q.signal()
+		}
+		return t, true
+	}
+	return task{}, false
+}
+
+// drain atomically removes and returns all pending tasks in dequeue order
+// (high lane first, then low). The queue is left empty, so no wakeup is needed.
+func (q *priorityTaskQueue) drain() []task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := append(append([]task{}, q.high...), q.low...)
+	q.high, q.low = nil, nil
+	return out
+}
+
+// len returns the combined queue depth of both lanes.
+func (q *priorityTaskQueue) len() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return len(q.high) + len(q.low)
+}
+
+// notifyCh exposes the wakeup channel for workers to select on.
+func (q *priorityTaskQueue) notifyCh() <-chan struct{} {
+	return q.notify
+}
+
 // taskTriggerLabel maps the trigger labels present on an issue to the exact
 // trigger-label name that launched it. ai-revise is a revision of an existing
 // PR, so for subtask creation (new issues) it maps to ai-auto when autoMerge,
@@ -435,7 +528,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	slog.Info("queuing issue", "owner", owner, "repo", repo, "number", index, "title", payload.Issue.Title)
-	busy := o.activeWorkers.Load() >= int64(o.cfg.MaxConcurrentTasks) || len(o.taskQueue) > 0
+	busy := o.activeWorkers.Load() >= int64(o.cfg.MaxConcurrentTasks) || o.taskQueue.len() > 0
 	t := task{
 		key:             key,
 		owner:           owner,
@@ -451,9 +544,7 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		export:          resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
 		coderStartLevel: coderStartFromLabels(hasCoderMid, hasCoderHeavy),
 	}
-	select {
-	case o.taskQueue <- t:
-	default:
+	if !o.taskQueue.tryEnqueue(t) {
 		// Queue is full: release dedup so the task can be retried later and
 		// signal backpressure with 503.
 		o.store.release(key)
@@ -468,59 +559,61 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 
 // runWorker pulls tasks from the queue until shutdown. A task that is already
 // running when shutdown lands runs to completion (no context cancellation);
-// once ctx is done the worker stops taking new tasks. The channel is never
+// once ctx is done the worker stops taking new tasks. The queue is never
 // closed, so the worker exits via ctx.Done(). The worker owns its slot
 // accounting (activeWorkers) so that overriding processTask never desynchronizes
 // the busy signal used by the webhook.
 func (o *orchestrator) runWorker(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
+		if ctx.Err() != nil {
 			return
-		default:
 		}
-		select {
-		case t := <-o.taskQueue:
-			// ctx may have been cancelled between the outer guard and this
-			// receive; drop the task instead of starting it post-signal.
-			// Release its dedup key so a later webhook can pick it up, and let
-			// the ctx.Done() branch below exit the worker on the next iteration.
-			if ctx.Err() != nil {
-				o.store.release(t.key)
-				slog.Info("dropped task after shutdown signal", "key", t.key)
+		t, ok := o.taskQueue.pop()
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return
+			case <-o.taskQueue.notifyCh():
 				continue
 			}
-			// A human may have paused this task while it was still queued: drop
-			// it without starting the pipeline. runTask re-checks the marker
-			// after registering its cancel function to close the start race.
-			if o.takePaused(t.key) {
-				slog.Info("dropped paused task", "key", t.key)
-				// Normalize the issue before releasing the dedup key: removing
-				// the preserved trigger label keeps a later unrelated label
-				// update from looking like a resume, and the pause comment
-				// matches the running-task pause path.
-				if client, cerr := giteaNotifyClient(o); cerr == nil {
-					pauseIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index)
-				}
-				o.store.release(t.key)
-				continue
+		}
+		// ctx may have been cancelled between the guard above and this pop;
+		// drop the task instead of starting it post-signal. Release its dedup
+		// key so a later webhook can pick it up, and let the ctx.Err() check
+		// exit the worker on the next iteration.
+		if ctx.Err() != nil {
+			o.store.release(t.key)
+			slog.Info("dropped task after shutdown signal", "key", t.key)
+			continue
+		}
+		// A human may have paused this task while it was still queued: drop
+		// it without starting the pipeline. runTask re-checks the marker
+		// after registering its cancel function to close the start race.
+		if o.takePaused(t.key) {
+			slog.Info("dropped paused task", "key", t.key)
+			// Normalize the issue before releasing the dedup key: removing
+			// the preserved trigger label keeps a later unrelated label
+			// update from looking like a resume, and the pause comment
+			// matches the running-task pause path.
+			if client, cerr := giteaNotifyClient(o); cerr == nil {
+				pauseIssue(context.Background(), client, o.cfg, t.owner, t.repo, t.index)
 			}
-			o.activeWorkers.Add(1)
-			o.beginSession(t)
-			var outcome taskOutcome
-			func() {
-				defer func() {
-					// Decrement first so finishTask's idle check (activeWorkers == 0
-					// && queue empty) sees this worker gone; see finishTask for the
-					// concurrent-finish reasoning.
-					o.activeWorkers.Add(-1)
-					o.finishTask(outcome)
-				}()
-				outcome = o.processTask(t)
+			o.store.release(t.key)
+			continue
+		}
+		o.activeWorkers.Add(1)
+		o.beginSession(t)
+		var outcome taskOutcome
+		func() {
+			defer func() {
+				// Decrement first so finishTask's idle check (activeWorkers == 0
+				// && queue empty) sees this worker gone; see finishTask for the
+				// concurrent-finish reasoning.
+				o.activeWorkers.Add(-1)
+				o.finishTask(outcome)
 			}()
-		case <-ctx.Done():
-			return
-		}
+			outcome = o.processTask(t)
+		}()
 	}
 }
 
@@ -618,19 +711,14 @@ func (o *orchestrator) notifyQueued(owner, repo string, index int64) {
 
 // dropQueuedTasks releases the dedup keys for any tasks still waiting in the
 // queue at shutdown and posts a best-effort comment on each so the author knows
-// the task was dropped. It drains the queue non-blockingly and posts each
-// comment in its own goroutine tracked by wg, so the whole set of notifications
-// is bounded by the caller's deadline rather than by Gitea's latency.
+// the task was dropped. It drains the queue atomically and posts each comment
+// in its own goroutine tracked by wg, so the whole set of notifications is
+// bounded by the caller's deadline rather than by Gitea's latency.
 func (o *orchestrator) dropQueuedTasks(wg *sync.WaitGroup) {
-	for {
-		select {
-		case t := <-o.taskQueue:
-			o.store.release(t.key)
-			slog.Info("dropped queued task at shutdown", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
-			wg.Go(func() { o.notifyDropped(t.owner, t.repo, t.index) })
-		default:
-			return
-		}
+	for _, t := range o.taskQueue.drain() {
+		o.store.release(t.key)
+		slog.Info("dropped queued task at shutdown", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
+		wg.Go(func() { o.notifyDropped(t.owner, t.repo, t.index) })
 	}
 }
 
@@ -970,9 +1058,7 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 		export:          resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR),
 		coderStartLevel: coderStartFromLabels(hasCoderMid, hasCoderHeavy),
 	}
-	select {
-	case o.taskQueue <- t:
-	default:
+	if !o.taskQueue.tryEnqueue(t) {
 		// Queue is full: release dedup so the task can be retried later and
 		// signal backpressure with 503.
 		o.store.release(key)

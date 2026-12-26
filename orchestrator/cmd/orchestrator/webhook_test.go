@@ -40,7 +40,7 @@ func newTestOrchestrator(t *testing.T) *orchestrator {
 		WorkspacesDir:      t.TempDir(),
 	}}
 	// Tests override processTask to observe queue behavior without a live Gitea.
-	o.taskQueue = make(chan task, taskQueueBuffer)
+	o.taskQueue = newPriorityTaskQueue(taskQueueBuffer)
 	o.processTask = o.runTask
 	// No-op re-index seam: the merge-path re-index must run cleanly rather than
 	// call a nil func (which would panic and be recovered by the goroutine guard).
@@ -61,7 +61,7 @@ func newTestOrchestratorWithGitea(t *testing.T, giteaURL string) *orchestrator {
 		GiteaToken:         "dummy-token",
 		WorkspacesDir:      t.TempDir(),
 	}}
-	o.taskQueue = make(chan task, taskQueueBuffer)
+	o.taskQueue = newPriorityTaskQueue(taskQueueBuffer)
 	o.processTask = o.runTask
 	// No-op re-index seam so the merge-path re-index runs cleanly instead of
 	// calling a nil func (which would panic and be recovered by the guard).
@@ -492,7 +492,7 @@ func TestWebhookIgnoresBlockedIssue(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("blocked issue: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 }
@@ -507,7 +507,7 @@ func TestWebhookIgnoresBlockedIssueWithAuto(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("blocked ai-auto issue: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 }
@@ -570,7 +570,7 @@ func TestWebhookPausedWithoutTriggerAborts(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("pause without trigger: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 }
@@ -601,10 +601,10 @@ func TestWebhookPauseQueuedTaskIsDropped(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
-	for len(o.taskQueue) > 0 && time.Now().Before(deadline) {
+	for o.taskQueue.len() > 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Fatalf("len(taskQueue) = %d, want 0 (worker must drain the paused task)", n)
 	}
 	select {
@@ -645,10 +645,10 @@ func TestWebhookPauseQueuedTaskWithTriggerIsDropped(t *testing.T) {
 	}()
 
 	deadline := time.Now().Add(5 * time.Second)
-	for len(o.taskQueue) > 0 && time.Now().Before(deadline) {
+	for o.taskQueue.len() > 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Fatalf("len(taskQueue) = %d, want 0 (worker must drain the paused task)", n)
 	}
 	select {
@@ -988,7 +988,7 @@ func TestPRLabelUpdatedIgnored(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("got %d, want 200 (ignored)", rec.Code)
 			}
-			if n := len(o.taskQueue); n != 0 {
+			if n := o.taskQueue.len(); n != 0 {
 				t.Errorf("len(taskQueue) = %d, want 0", n)
 			}
 		})
@@ -1004,7 +1004,7 @@ func TestPRLabelUpdatedClosedIgnored(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ai-revise on closed PR: got %d, want 200 (body %q)", rec.Code, rec.Body.String())
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 }

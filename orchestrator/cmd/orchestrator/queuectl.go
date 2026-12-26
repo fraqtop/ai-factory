@@ -193,20 +193,6 @@ func mergeStoppedTasks(prev, drained []task) []task {
 	return out
 }
 
-// drainTaskQueue empties the queue channel non-blockingly and returns the
-// captured tasks (same receive pattern as dropQueuedTasks).
-func drainTaskQueue(q chan task) []task {
-	var out []task
-	for {
-		select {
-		case t := <-q:
-			out = append(out, t)
-		default:
-			return out
-		}
-	}
-}
-
 // handleQueueStop implements aistop (GET|POST /queue/stop): drain the queue,
 // pause every drained issue on Gitea via pauseIssue (ai-paused on; trigger
 // labels and ai-in-progress off), release their dedup keys and remember the
@@ -219,7 +205,7 @@ func (o *orchestrator) handleQueueStop(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
 		return
 	}
-	drained := drainTaskQueue(o.taskQueue)
+	drained := o.taskQueue.drain()
 
 	var wg sync.WaitGroup
 	if len(drained) > 0 {
@@ -318,21 +304,20 @@ func (o *orchestrator) handleQueueResume(w http.ResponseWriter, _ *http.Request)
 			restoreLabels(t, "")
 			continue
 		}
-		select {
-		case o.taskQueue <- t:
-			resumed++
-			consumed = append(consumed, t)
-			// Only after the task is safely queued: posting the trigger label
-			// while the dedup key is already released would let an echo webhook
-			// re-queue a degraded payload-built task.
-			restoreLabels(t, t.triggerLabel)
-			slog.Info("queue resumed task", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
-		default:
+		if !o.taskQueue.tryEnqueue(t) {
 			o.store.release(t.key)
 			skipped++
 			remaining = append(remaining, t)
 			slog.Warn("queue full during resume", "key", t.key)
+			continue
 		}
+		resumed++
+		consumed = append(consumed, t)
+		// Only after the task is safely queued: posting the trigger label
+		// while the dedup key is already released would let an echo webhook
+		// re-queue a degraded payload-built task.
+		restoreLabels(t, t.triggerLabel)
+		slog.Info("queue resumed task", "key", t.key, "owner", t.owner, "repo", t.repo, "number", t.index)
 	}
 	// Drop the consumed tasks from the file before wg.Wait(): a parallel
 	// handleQueueStop must merge its drained batch into the updated file, not

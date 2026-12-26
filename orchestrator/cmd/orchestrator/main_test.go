@@ -500,7 +500,7 @@ func newDepTestOrchestrator(t *testing.T, giteaURL string) *orchestrator {
 		GiteaToken:         "dummy-token",
 		WorkspacesDir:      t.TempDir(),
 	}}
-	o.taskQueue = make(chan task, taskQueueBuffer)
+	o.taskQueue = newPriorityTaskQueue(taskQueueBuffer)
 	o.processTask = o.runTask
 	o.reindexFn = func(context.Context, string, string) {}
 	o.reindexCtx, o.reindexCancel = context.WithCancel(context.Background())

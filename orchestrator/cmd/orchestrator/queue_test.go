@@ -39,16 +39,20 @@ func issueLabelsPayload(owner, repo string, index int64, labels string) string {
 	}`, index, index, labels, repo, owner)
 }
 
-// drainTask reads the single queued task from o.taskQueue, failing on timeout.
+// drainTask pops the single queued task from o.taskQueue, failing on timeout.
 func drainTask(t *testing.T, o *orchestrator) task {
 	t.Helper()
-	select {
-	case task := <-o.taskQueue:
-		return task
-	case <-time.After(5 * time.Second):
-		t.Fatal("no task queued")
+	deadline := time.After(5 * time.Second)
+	for {
+		if tk, ok := o.taskQueue.pop(); ok {
+			return tk
+		}
+		select {
+		case <-o.taskQueue.notifyCh():
+		case <-deadline:
+			t.Fatal("no task queued")
+		}
 	}
-	return task{}
 }
 
 func postIssue(t *testing.T, o *orchestrator, owner, repo string, index int64, withSimple bool) int {
@@ -215,7 +219,7 @@ func TestDedupWhileQueued(t *testing.T) {
 		t.Fatalf("second post (duplicate): got %d, want 202", code)
 	}
 
-	if n := len(o.taskQueue); n != 1 {
+	if n := o.taskQueue.len(); n != 1 {
 		t.Errorf("len(taskQueue) = %d, want 1 (dedup while queued)", n)
 	}
 	if o.store.try("fraq/demo#7") {
@@ -348,7 +352,7 @@ func TestQueueFullReturns503(t *testing.T) {
 			t.Fatalf("issue #%d: got %d, want 202", idx, code)
 		}
 	}
-	if n := len(o.taskQueue); n != taskQueueBuffer {
+	if n := o.taskQueue.len(); n != taskQueueBuffer {
 		t.Fatalf("len(taskQueue) = %d, want %d", n, taskQueueBuffer)
 	}
 
@@ -398,7 +402,7 @@ func TestShutdownDrainsAndRejects(t *testing.T) {
 			t.Fatalf("issue #%d: got %d, want 202", idx, code)
 		}
 	}
-	if n := len(o.taskQueue); n != 2 {
+	if n := o.taskQueue.len(); n != 2 {
 		t.Fatalf("len(taskQueue) = %d, want 2 (tasks #8,#9 queued)", n)
 	}
 
@@ -423,13 +427,13 @@ func TestShutdownDrainsAndRejects(t *testing.T) {
 	}
 
 	// Queue still holds #8/#9; drop them and release their dedup keys.
-	if n := len(o.taskQueue); n != 2 {
+	if n := o.taskQueue.len(); n != 2 {
 		t.Fatalf("len(taskQueue) before drop = %d, want 2", n)
 	}
 	var wg sync.WaitGroup
 	o.dropQueuedTasks(&wg)
 	wg.Wait() // let the notifyDropped goroutines finish before the test ends
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) after drop = %d, want 0", n)
 	}
 	if !o.store.try("fraq/demo#8") || !o.store.try("fraq/demo#9") {
@@ -447,7 +451,7 @@ func TestAiSimpleTriggersPipeline(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("ai-simple only: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
 	}
-	if n := len(o.taskQueue); n != 1 {
+	if n := o.taskQueue.len(); n != 1 {
 		t.Fatalf("len(taskQueue) = %d, want 1", n)
 	}
 	// The dedup key must be held while the task sits in the queue.
@@ -461,7 +465,7 @@ func TestAiSimpleTriggersPipeline(t *testing.T) {
 	if task.index != 7 {
 		t.Errorf("task.index = %d, want 7", task.index)
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) after drain = %d, want 0", n)
 	}
 }
@@ -476,7 +480,7 @@ func TestNoTriggerLabelDropped(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("no trigger label: got %d, want 200 (dropped)", rec.Code)
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 	if !o.store.try("fraq/demo#7") {
@@ -494,7 +498,7 @@ func TestAiSimpleWithInProgressDropped(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ai-simple + ai-in-progress: got %d, want 200 (dropped)", rec.Code)
 	}
-	if n := len(o.taskQueue); n != 0 {
+	if n := o.taskQueue.len(); n != 0 {
 		t.Errorf("len(taskQueue) = %d, want 0", n)
 	}
 	// The task was dropped before queuing, so no dedup key is held.
@@ -524,4 +528,84 @@ func TestSkipArchitectFlag(t *testing.T) {
 			t.Error("skipArchitect should be true for ai-ready + ai-simple")
 		}
 	})
+}
+
+// TestPriorityRevisionsRunBeforeNewTasks asserts that with a single worker,
+// revision tasks (isRevision) run ahead of any backlog of new tasks while each
+// lane stays strict FIFO (issue #47).
+func TestPriorityRevisionsRunBeforeNewTasks(t *testing.T) {
+	o := newTestOrchestrator(t)
+	o.cfg.MaxConcurrentTasks = 1
+
+	// #1, #2 new; #3, #4 revisions; #5 new — enqueued in that order.
+	for _, tk := range []task{
+		{key: "fraq/demo#1", owner: "fraq", repo: "demo", index: 1},
+		{key: "fraq/demo#2", owner: "fraq", repo: "demo", index: 2},
+		{key: "fraq/demo#3", owner: "fraq", repo: "demo", index: 3, isRevision: true},
+		{key: "fraq/demo#4", owner: "fraq", repo: "demo", index: 4, isRevision: true},
+		{key: "fraq/demo#5", owner: "fraq", repo: "demo", index: 5},
+	} {
+		if !o.taskQueue.tryEnqueue(tk) {
+			t.Fatalf("enqueue %s: queue rejected the task", tk.key)
+		}
+	}
+
+	order := make(chan string, 5)
+	o.processTask = func(tk task) taskOutcome {
+		order <- tk.key
+		return outcomeNone
+	}
+	cancel := startWorker(o)
+	defer func() {
+		cancel()
+		o.workersWg.Wait()
+	}()
+
+	want := []string{"fraq/demo#3", "fraq/demo#4", "fraq/demo#1", "fraq/demo#2", "fraq/demo#5"}
+	got := make([]string, 0, len(want))
+	for len(got) < len(want) {
+		select {
+		case k := <-order:
+			got = append(got, k)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for tasks; got %v, want %v", got, want)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("priority order = %v, want %v", got, want)
+	}
+}
+
+// TestPriorityQueueCapacityMixed asserts the taskQueueBuffer cap is shared
+// across both lanes: a mixed fill of new tasks and revisions rejects the
+// (taskQueueBuffer+1)-th task of either class, and the webhook path returns
+// 503 while releasing the dedup key.
+func TestPriorityQueueCapacityMixed(t *testing.T) {
+	o := newTestOrchestrator(t)
+
+	// Fill with an odd mix: even indices are revisions, odd ones are new tasks.
+	for i := range taskQueueBuffer {
+		tk := task{key: fmt.Sprintf("fraq/demo#%d", i), owner: "fraq", repo: "demo", index: int64(i), isRevision: i%2 == 0}
+		if !o.taskQueue.tryEnqueue(tk) {
+			t.Fatalf("fill task #%d rejected before capacity", i)
+		}
+	}
+	if n := o.taskQueue.len(); n != taskQueueBuffer {
+		t.Fatalf("len(taskQueue) = %d, want %d", n, taskQueueBuffer)
+	}
+	// One more task of either class must be rejected.
+	if o.taskQueue.tryEnqueue(task{key: "fraq/demo#rev", isRevision: true}) {
+		t.Error("revision accepted into a full queue")
+	}
+	if o.taskQueue.tryEnqueue(task{key: "fraq/demo#new"}) {
+		t.Error("new task accepted into a full queue")
+	}
+
+	// Webhook path on the full queue: 503 and the dedup key released.
+	if code := postIssue(t, o, "fraq", "demo", 9999, false); code != http.StatusServiceUnavailable {
+		t.Fatalf("issue #9999 on full queue: got %d, want 503", code)
+	}
+	if !o.store.try("fraq/demo#9999") {
+		t.Error("dedup key for 503'd task should have been released")
+	}
 }

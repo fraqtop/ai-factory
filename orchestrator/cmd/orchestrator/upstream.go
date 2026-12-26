@@ -1462,9 +1462,7 @@ func (o *orchestrator) reviseFromUpstream(ctx context.Context, gitea *codegitea.
 		export:           target,
 		externalFeedback: feedback,
 	}
-	select {
-	case o.taskQueue <- t:
-	default:
+	if !o.taskQueue.tryEnqueue(t) {
 		// Queue full: release the dedup key and leave the cursors unadvanced so
 		// the comments are picked up on the next pass.
 		o.store.release(stateKey)

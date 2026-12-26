@@ -1889,10 +1889,13 @@ func TestSyncUpstreamPRsOpen(t *testing.T) {
 	o.syncUpstreamPRs(context.Background())
 
 	// One revision task carries the human feedback (token-owner remark out).
-	if len(o.taskQueue) != 1 {
-		t.Fatalf("queued tasks = %d, want 1", len(o.taskQueue))
+	if o.taskQueue.len() != 1 {
+		t.Fatalf("queued tasks = %d, want 1", o.taskQueue.len())
 	}
-	task1 := <-o.taskQueue
+	task1, ok := o.taskQueue.pop()
+	if !ok {
+		t.Fatal("task queue empty despite len check")
+	}
 	if !task1.isRevision || task1.prIndex != 5 || !task1.skipArchitect || task1.autoMerge {
 		t.Errorf("task = %+v, want revision on PR 5, skipArchitect, no autoMerge", task1)
 	}
@@ -1930,8 +1933,8 @@ func TestSyncUpstreamPRsOpen(t *testing.T) {
 	// Second pass: cursors on disk keep the comments from being re-sent.
 	o.store.release("o/r#42")
 	o.syncUpstreamPRs(context.Background())
-	if len(o.taskQueue) != 0 {
-		t.Fatalf("second pass must not duplicate the revision, queued = %d", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Fatalf("second pass must not duplicate the revision, queued = %d", o.taskQueue.len())
 	}
 }
 
@@ -1947,8 +1950,8 @@ func TestSyncUpstreamPRsOwnerOnlyAdvancesCursors(t *testing.T) {
 	})
 	o.syncUpstreamPRs(context.Background())
 
-	if len(o.taskQueue) != 0 {
-		t.Fatalf("owner-only comments must not queue a revision, queued = %d", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Fatalf("owner-only comments must not queue a revision, queued = %d", o.taskQueue.len())
 	}
 	if rec.commentedWith("доработку") {
 		t.Errorf("no revision notice must be posted, comments = %v", rec.comments)
@@ -1980,8 +1983,8 @@ func TestSyncUpstreamPRsAutoRoundsCap(t *testing.T) {
 	})
 	o.syncUpstreamPRs(context.Background())
 
-	if len(o.taskQueue) != 0 {
-		t.Fatalf("auto rounds exhausted: queued = %d, want 0", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Fatalf("auto rounds exhausted: queued = %d, want 0", o.taskQueue.len())
 	}
 	st, err := loadUpstreamState(statePath)
 	if err != nil {
@@ -2001,13 +2004,13 @@ func TestSyncUpstreamPRsQueueFull(t *testing.T) {
 	}
 	o, _, statePath := newSyncHarness(t, openPullList, comments, nil)
 	for i := 0; i < taskQueueBuffer; i++ {
-		o.taskQueue <- task{key: "filler"}
+		o.taskQueue.tryEnqueue(task{key: "filler"})
 	}
 
 	o.syncUpstreamPRs(context.Background())
 
-	if len(o.taskQueue) != taskQueueBuffer {
-		t.Errorf("queue must stay full, len = %d, want %d", len(o.taskQueue), taskQueueBuffer)
+	if o.taskQueue.len() != taskQueueBuffer {
+		t.Errorf("queue must stay full, len = %d, want %d", o.taskQueue.len(), taskQueueBuffer)
 	}
 	if o.store.contains("o/r#42") {
 		t.Error("dedup key must be released when the queue is full")
@@ -2034,8 +2037,8 @@ func TestSyncUpstreamPRsCursorsNeverGoBack(t *testing.T) {
 	})
 	o.syncUpstreamPRs(context.Background())
 
-	if len(o.taskQueue) != 1 {
-		t.Fatalf("queued tasks = %d, want 1", len(o.taskQueue))
+	if o.taskQueue.len() != 1 {
+		t.Fatalf("queued tasks = %d, want 1", o.taskQueue.len())
 	}
 	st, err := loadUpstreamState(statePath)
 	if err != nil {
@@ -2063,8 +2066,8 @@ func TestSyncUpstreamPRsOwnerOnlyCursorsNeverGoBack(t *testing.T) {
 	})
 	o.syncUpstreamPRs(context.Background())
 
-	if len(o.taskQueue) != 0 {
-		t.Fatalf("owner-only comments must not queue a revision, queued = %d", len(o.taskQueue))
+	if o.taskQueue.len() != 0 {
+		t.Fatalf("owner-only comments must not queue a revision, queued = %d", o.taskQueue.len())
 	}
 	st, err := loadUpstreamState(statePath)
 	if err != nil {
