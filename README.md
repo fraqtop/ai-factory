@@ -344,3 +344,5 @@ curl http://127.0.0.1:11434/api/version      # Ollama жив
 - Данные контейнеров лежат в `pgdata/`, `gitea-data/`, `grafana-data/`, `prom-data/`,
   `runner-data/` (в git не попадают). Для полного сброса: `sudo docker compose down -v`
   и удалить эти каталоги.
+
+  тестовая строка для мусорного коммита
