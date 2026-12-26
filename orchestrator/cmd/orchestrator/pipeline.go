@@ -181,6 +181,12 @@ func (o *orchestrator) processIssue(ctx context.Context, t task) (outcome taskOu
 		o.setRunningStage(t.key, "collecting human feedback", "")
 		var n int
 		humanFeedback, n = o.collectHumanFeedback(client, owner, repo, index, prIndex)
+		// Sync-loop feedback (issue #37) collected from the upstream PR rides
+		// with the task: prepend it so it always reaches the coder even though
+		// the loop's local summary comment is bot-filtered here.
+		if t.externalFeedback != "" {
+			humanFeedback = t.externalFeedback + "\n\n" + humanFeedback
+		}
 		humanFeedback = strings.TrimSpace(humanFeedback)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🔁 Доработка по метке ai-revise: подхвачено %d замечаний/ревью человека (PR #%d). Запускаю кодера.", n, prIndex))
 	}
@@ -688,6 +694,13 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 	if export.mode == exportPR {
 		autoMerge = false
 	}
+	// The upstream MR carries the clean issue body only — no agent report
+	// sections, no Gitea-internal directives; "Closes #<ext>" is added only
+	// when the issue explicitly mentions the external issue number.
+	upBody := prBody
+	if export.mode == exportPR {
+		upBody = buildUpstreamPRBody(title, body)
+	}
 
 	if prIndex == 0 {
 		if found, ferr := findOpenPullRequest(client, owner, repo, branch); ferr == nil && found > 0 {
@@ -739,7 +752,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 				mergeMsg = fmt.Sprintf("🔁 Доработка завершена, Pull Request слит в main: %s", link)
 			}
 			commentIssue(client, owner, repo, index, mergeMsg)
-			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, prBody)
+			o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, upBody)
 			removeWorkspace(o.cfg, repo, index)
 			slog.Info("pipeline complete (auto-merged)", "owner", owner, "repo", repo, "issue", index, "pr", prIndex)
 			return true, nil
@@ -794,7 +807,7 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 
 	// Deliver to the configured upstream (issue #16) before dropping the
 	// workspace: delivery runs git commands inside it.
-	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, prBody)
+	o.deliverUpstreamAndNotify(ctx, client, export, owner, repo, index, branch, title, upBody)
 
 	// The task is done: drop the workspace. Best-effort — a missing directory is
 	// not an error.
