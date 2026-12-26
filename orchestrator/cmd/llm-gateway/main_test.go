@@ -1863,6 +1863,16 @@ func TestLoadConfigExampleCanonical(t *testing.T) {
 			t.Errorf("role %s missing cf-glm-4-7-flash", role)
 		}
 	}
+	var revNames []string
+	for _, tgt := range cfg.Roles["reviewer"] {
+		revNames = append(revNames, tgt.Name)
+	}
+	if len(revNames) == 0 || revNames[0] != "cf-glm-4-7-flash" {
+		t.Errorf("roles.reviewer must lead with cf-glm-4-7-flash, got %v", revNames)
+	}
+	if len(revNames) < 2 || revNames[len(revNames)-2] != "omlx-node1" || revNames[len(revNames)-1] != "rtx-scout" {
+		t.Errorf("roles.reviewer must keep omlx-node1 immediately before rtx-scout, got %v", revNames)
+	}
 	for _, name := range []string{"groq-qwen3-8-27b", "groq-gpt-oss-120b", "groq-gpt-oss-20b"} {
 		if got := cfg.Targets[name].MaxBodyBytes; got != 34000 {
 			t.Errorf("%s max_body_bytes = %d, want 34000", name, got)

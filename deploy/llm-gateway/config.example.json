@@ -129,15 +129,16 @@
       "rtx-scout"
     ],
     "reviewer": [
+      "cf-glm-4-7-flash",
       "gemini-3-5-flash-lite",
       "gemini-4-hydrogen",
       "groq-qwen3-8-27b",
       "groq-gpt-oss-120b",
-      "cf-glm-4-7-flash",
       "zai-glm-4-5-flash",
       "groq-gpt-oss-20b",
       "gemini-gemma-4-31b",
-      "omlx-node1"
+      "omlx-node1",
+      "rtx-scout"
     ],
     "reviewer-fallback": ["rtx-coder-mid"],
     "architect-fallback": ["rtx-coder-mid"]
