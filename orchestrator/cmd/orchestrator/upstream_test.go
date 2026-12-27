@@ -2209,3 +2209,378 @@ func TestBuildUpstreamPRBodyStripsDetailsTags(t *testing.T) {
 		t.Errorf("clean body must keep the original issue text:\n%s", got)
 	}
 }
+
+// ---- upstream issue import (issue #50) ----
+
+// issuePollRecorder captures what the issue-import poller did against the fake
+// upstream API and the fake Gitea.
+type issuePollRecorder struct {
+	mu       sync.Mutex
+	created  []pollCreatedIssue
+	upstream []string
+	gitea    []string
+}
+
+type pollCreatedIssue struct {
+	Title  string
+	Body   string
+	Labels []int64
+	Index  int64
+}
+
+func (r *issuePollRecorder) addCreated(c pollCreatedIssue) {
+	r.mu.Lock()
+	r.created = append(r.created, c)
+	r.mu.Unlock()
+}
+func (r *issuePollRecorder) addUpstreamReq(s string) {
+	r.mu.Lock()
+	r.upstream = append(r.upstream, s)
+	r.mu.Unlock()
+}
+func (r *issuePollRecorder) addGiteaReq(s string) {
+	r.mu.Lock()
+	r.gitea = append(r.gitea, s)
+	r.mu.Unlock()
+}
+func (r *issuePollRecorder) createdCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.created)
+}
+func (r *issuePollRecorder) createdList() []pollCreatedIssue {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.created)
+}
+func (r *issuePollRecorder) upstreamReqs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.upstream)
+}
+func (r *issuePollRecorder) giteaReqs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.gitea)
+}
+
+// newIssuePollHarness wires an orchestrator to a fake Gitea (labels, issue
+// list, issue create) and a fake upstream API (/user and the issues endpoint)
+// for a single "o/r" entry. extra carries additional entry JSON fields (e.g.
+// `, "import_assigned": true`); issuesJSON is what the upstream issues
+// endpoint returns; localIssuesJSON is what the Gitea issue list returns (the
+// dedup scan); seedState pre-populates upstream-state.json.
+func newIssuePollHarness(t *testing.T, provider, extra, issuesJSON, localIssuesJSON string, seedState map[string]upstreamSyncState) (*orchestrator, *issuePollRecorder, string) {
+	t.Helper()
+	rec := &issuePollRecorder{}
+
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		rec.addGiteaReq(r.Method + " " + r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/labels":
+			_, _ = w.Write([]byte(`[{"id": 101, "name": "` + labelAIAuto + `"}, {"id": 102, "name": "` + labelAIUpstreamPR + `"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues":
+			_, _ = w.Write([]byte(localIssuesJSON))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/issues":
+			var opt struct {
+				Title  string  `json:"title"`
+				Body   string  `json:"body"`
+				Labels []int64 `json:"labels"`
+			}
+			_ = json.UnmarshalRead(r.Body, &opt)
+			rec.addCreated(pollCreatedIssue{Title: opt.Title, Body: opt.Body, Labels: opt.Labels, Index: 7})
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id": 7, "index": 7, "number": 7}`))
+		default:
+			t.Errorf("unexpected gitea request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gitea.Close)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.addUpstreamReq(r.Method + " " + r.URL.Path + "?" + r.URL.RawQuery)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/user":
+			_, _ = w.Write([]byte(`{"login": "bot-owner"}`))
+		case strings.HasSuffix(r.URL.Path, "/issues"):
+			_, _ = w.Write([]byte(issuesJSON))
+		default:
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	entry := fmt.Sprintf(`{"o/r": {"provider": %q, "url": "https://example.com/upstream.git", "api_base": %q, "token_env": "IMPORT_TEST_TOKEN"%s}}`,
+		provider, upstream.URL, extra)
+	upstreams := writeUpstreamsFile(t, entry)
+	statePath := filepath.Join(t.TempDir(), "upstream-state.json")
+	if len(seedState) > 0 {
+		if err := saveUpstreamState(statePath, seedState); err != nil {
+			t.Fatalf("seed sync state: %v", err)
+		}
+	}
+	t.Setenv("IMPORT_TEST_TOKEN", "tok")
+
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.UpstreamsFile = upstreams
+	o.cfg.UpstreamsStateFile = statePath
+	return o, rec, statePath
+}
+
+const oneExternalIssue = `[{"number": 37, "title": "feat: X", "body": "ext body", "html_url": "https://github.com/o/r/issues/37"}]`
+
+// TestPollUpstreamIssuesDisabledByDefault: without "import_assigned": true the
+// repo is skipped entirely — no upstream and no Gitea request at all.
+func TestPollUpstreamIssuesDisabledByDefault(t *testing.T) {
+	for _, extra := range []string{"", `, "import_assigned": false`} {
+		o, rec, _ := newIssuePollHarness(t, "github", extra, oneExternalIssue, `[]`, nil)
+		o.pollUpstreamIssues(context.Background())
+		if n := rec.createdCount(); n != 0 {
+			t.Errorf("%q: created issues = %d, want 0", extra, n)
+		}
+		if reqs := rec.upstreamReqs(); len(reqs) != 0 {
+			t.Errorf("%q: upstream requests = %v, want none", extra, reqs)
+		}
+		if reqs := rec.giteaReqs(); len(reqs) != 0 {
+			t.Errorf("%q: gitea requests = %v, want none", extra, reqs)
+		}
+	}
+}
+
+// TestPollUpstreamIssuesGitHub: the poller queries /user and the assigned
+// issues endpoint with the token owner login, skips PR entries (pull_request
+// non-null) and creates the Gitea issue with both labels and the marker body
+// in one request, recording the import in the state file.
+func TestPollUpstreamIssuesGitHub(t *testing.T) {
+	issues := `[
+		{"number": 37, "title": "feat: X", "body": "ext body", "html_url": "https://github.com/o/r/issues/37"},
+		{"number": 38, "title": "feat: PR", "html_url": "https://github.com/o/r/pull/38", "pull_request": {"url": "https://api.github.com/repos/o/r/pulls/38"}}
+	]`
+	o, rec, statePath := newIssuePollHarness(t, "github", `, "import_assigned": true`, issues, `[]`, nil)
+	o.pollUpstreamIssues(context.Background())
+
+	reqs := rec.upstreamReqs()
+	if len(reqs) == 0 || !strings.Contains(reqs[0], "/user") {
+		t.Errorf("first upstream request must be /user, got %v", reqs)
+	}
+	var listReq string
+	for _, rq := range reqs {
+		if strings.Contains(rq, "/repos/o/r/issues") {
+			listReq = rq
+		}
+	}
+	if !strings.Contains(listReq, "state=open") || !strings.Contains(listReq, "assignee=bot-owner") ||
+		!strings.Contains(listReq, "per_page=100") || !strings.Contains(listReq, "page=1") {
+		t.Errorf("issues list request must carry state=open&assignee=bot-owner&per_page=100&page=1, got %q", listReq)
+	}
+
+	created := rec.createdList()
+	if len(created) != 1 {
+		t.Fatalf("created issues = %d, want exactly 1 (PR entry must be skipped): %v", len(created), created)
+	}
+	if created[0].Title != "feat: X" {
+		t.Errorf("created title = %q, want %q", created[0].Title, "feat: X")
+	}
+	for _, want := range []string{"Upstream issue: #37", "https://github.com/o/r/issues/37", "ext body"} {
+		if !strings.Contains(created[0].Body, want) {
+			t.Errorf("created body must contain %q:\n%s", want, created[0].Body)
+		}
+	}
+	if !slices.Equal(created[0].Labels, []int64{101, 102}) {
+		t.Errorf("created labels = %v, want [101 102] (ai-auto + ai-upstream-pr in one request)", created[0].Labels)
+	}
+
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st["import:o/r#37"].ImportedGiteaIssue != 7 {
+		t.Errorf("state import:o/r#37 = %+v, want ImportedGiteaIssue 7", st["import:o/r#37"])
+	}
+	if _, ok := st["import:o/r#38"]; ok {
+		t.Error("PR entry must not be imported")
+	}
+}
+
+// TestPollUpstreamIssuesDedup: a second tick, a fresh orchestrator sharing the
+// state file, and a lost state file with the marker already present in Gitea
+// must never create a duplicate; the marker scan restores the state entry.
+func TestPollUpstreamIssuesDedup(t *testing.T) {
+	// 1. Second tick on the same orchestrator: the state key short-circuits.
+	o, rec, statePath := newIssuePollHarness(t, "github", `, "import_assigned": true`, oneExternalIssue, `[]`, nil)
+	o.pollUpstreamIssues(context.Background())
+	o.pollUpstreamIssues(context.Background())
+	if n := rec.createdCount(); n != 1 {
+		t.Errorf("second tick: created issues = %d, want 1", n)
+	}
+
+	// 2. Fresh orchestrator with the same state file: no duplicate.
+	o2, rec2, _ := newIssuePollHarness(t, "github", `, "import_assigned": true`, oneExternalIssue, `[]`, nil)
+	data, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	o2.cfg.UpstreamsStateFile = filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(o2.cfg.UpstreamsStateFile, data, 0o644); err != nil {
+		t.Fatalf("copy state: %v", err)
+	}
+	o2.pollUpstreamIssues(context.Background())
+	if n := rec2.createdCount(); n != 0 {
+		t.Errorf("restarted orchestrator: created issues = %d, want 0", n)
+	}
+
+	// 3. Empty state file but the local issue already carries the marker: no
+	// duplicate, and the state entry is restored.
+	o3, rec3, statePath3 := newIssuePollHarness(t, "github", `, "import_assigned": true`, oneExternalIssue,
+		`[{"index": 9, "number": 9, "title": "feat: X", "body": "Upstream issue: #37\nhttps://github.com/o/r/issues/37\n\next body"}]`, nil)
+	o3.pollUpstreamIssues(context.Background())
+	if n := rec3.createdCount(); n != 0 {
+		t.Errorf("marker present: created issues = %d, want 0", n)
+	}
+	st, err := loadUpstreamState(statePath3)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st["import:o/r#37"].ImportedGiteaIssue != 9 {
+		t.Errorf("marker scan must restore state, got %+v, want ImportedGiteaIssue 9", st["import:o/r#37"])
+	}
+}
+
+// TestPollUpstreamIssuesGitLab: the GitLab branch queries the project issues
+// endpoint with state=opened and assignee_username, and uses iid as the
+// external number and web_url as the link.
+func TestPollUpstreamIssuesGitLab(t *testing.T) {
+	issues := `[{"iid": 55, "title": "feat: G", "description": "gl body", "web_url": "https://gitlab.com/o/r/-/issues/55"}]`
+	o, rec, statePath := newIssuePollHarness(t, "gitlab", `, "import_assigned": true`, issues, `[]`, nil)
+	o.pollUpstreamIssues(context.Background())
+
+	var listReq string
+	for _, rq := range rec.upstreamReqs() {
+		if strings.HasSuffix(strings.Split(rq, "?")[0], "/issues") {
+			listReq = rq
+		}
+	}
+	if !strings.Contains(listReq, "/projects/") || !strings.Contains(listReq, "state=opened") ||
+		!strings.Contains(listReq, "assignee_username=bot-owner") ||
+		!strings.Contains(listReq, "per_page=100") || !strings.Contains(listReq, "page=1") {
+		t.Errorf("gitlab issues request must carry state=opened&assignee_username=bot-owner&per_page=100&page=1 on /projects/<p>/issues, got %q", listReq)
+	}
+
+	created := rec.createdList()
+	if len(created) != 1 {
+		t.Fatalf("created issues = %d, want 1: %v", len(created), created)
+	}
+	for _, want := range []string{"Upstream issue: #55", "https://gitlab.com/o/r/-/issues/55", "gl body"} {
+		if !strings.Contains(created[0].Body, want) {
+			t.Errorf("created body must contain %q:\n%s", want, created[0].Body)
+		}
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st["import:o/r#55"].ImportedGiteaIssue != 7 {
+		t.Errorf("state import:o/r#55 = %+v, want ImportedGiteaIssue 7", st["import:o/r#55"])
+	}
+}
+
+// TestPollUpstreamIssuesKeepsSyncStateEntries: writing import marks must leave
+// pre-existing "owner/repo#N" sync entries untouched.
+func TestPollUpstreamIssuesKeepsSyncStateEntries(t *testing.T) {
+	seed := map[string]upstreamSyncState{
+		"o/r#42": {AutoRounds: 2, LastIssueCommentID: 50, LastReviewCommentID: 11, LastReviewID: 3},
+	}
+	o, _, statePath := newIssuePollHarness(t, "github", `, "import_assigned": true`, oneExternalIssue, `[]`, seed)
+	o.pollUpstreamIssues(context.Background())
+
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if got := st["o/r#42"]; got != seed["o/r#42"] {
+		t.Errorf("sync entry o/r#42 = %+v, want %+v", got, seed["o/r#42"])
+	}
+	if st["import:o/r#37"].ImportedGiteaIssue != 7 {
+		t.Errorf("import entry missing: %+v", st)
+	}
+}
+
+// TestFetchAssignedUpstreamIssuesPagination: a full 100-item page continues to
+// page=2 until a short page; GitHub PR entries are dropped.
+func TestFetchAssignedUpstreamIssuesPagination(t *testing.T) {
+	var page1 strings.Builder
+	page1.WriteString("[")
+	for i := 1; i <= 100; i++ {
+		if i > 1 {
+			page1.WriteString(",")
+		}
+		fmt.Fprintf(&page1, `{"number": %d, "title": "feat %d", "body": "b", "html_url": "https://github.com/o/r/issues/%d"`, i, i, i)
+		if i == 50 {
+			page1.WriteString(`, "pull_request": {"url": "https://api.github.com/repos/o/r/pulls/50"}`)
+		}
+		page1.WriteString("}")
+	}
+	page1.WriteString("]")
+
+	var reqQueries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqQueries = append(reqQueries, r.URL.Query().Get("page"))
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Query().Get("page") == "1" {
+			_, _ = w.Write([]byte(page1.String()))
+			return
+		}
+		_, _ = w.Write([]byte(`[{"number": 101, "title": "feat 101", "body": "b", "html_url": "https://github.com/o/r/issues/101"}]`))
+	}))
+	t.Cleanup(srv.Close)
+
+	s := upstreamRepoSettings{Provider: "github", URL: "https://example.com/upstream.git", APIBase: srv.URL}
+	got, err := fetchAssignedUpstreamIssues(context.Background(), srv.Client(), s, "o", "r", "bot-owner")
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if len(got) != 100 {
+		t.Errorf("fetched %d issues, want 100 (100 + 1 minus the PR)", len(got))
+	}
+	for _, it := range got {
+		if it.Number == 50 {
+			t.Error("PR entry (number 50) must be dropped")
+		}
+	}
+	if len(reqQueries) != 2 || reqQueries[1] != "2" {
+		t.Errorf("pagination must stop after the short page 2, got pages %v", reqQueries)
+	}
+}
+
+// TestLoadConfigUpstreamIssuePollMinutes: UPSTREAM_ISSUE_POLL_MINUTES defaults
+// to 5 and passes 0/negative values through (<= 0 disables the poller).
+func TestLoadConfigUpstreamIssuePollMinutes(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		t.Setenv("UPSTREAM_ISSUE_POLL_MINUTES", "")
+		if got := loadConfig().UpstreamIssuePollMinutes; got != 5 {
+			t.Errorf("default = %d, want 5", got)
+		}
+	})
+	t.Run("explicit", func(t *testing.T) {
+		t.Setenv("UPSTREAM_ISSUE_POLL_MINUTES", "12")
+		if got := loadConfig().UpstreamIssuePollMinutes; got != 12 {
+			t.Errorf("explicit = %d, want 12", got)
+		}
+	})
+	t.Run("zero disables", func(t *testing.T) {
+		t.Setenv("UPSTREAM_ISSUE_POLL_MINUTES", "0")
+		if got := loadConfig().UpstreamIssuePollMinutes; got != 0 {
+			t.Errorf("zero = %d, want 0", got)
+		}
+	})
+	t.Run("negative disables", func(t *testing.T) {
+		t.Setenv("UPSTREAM_ISSUE_POLL_MINUTES", "-3")
+		if got := loadConfig().UpstreamIssuePollMinutes; got != -3 {
+			t.Errorf("negative = %d, want -3", got)
+		}
+	})
+}

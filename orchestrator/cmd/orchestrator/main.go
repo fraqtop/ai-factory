@@ -270,6 +270,11 @@ type config struct {
 	// loop; <= 0 disables the loop entirely.
 	UpstreamPRSyncMinutes int
 
+	// UpstreamIssuePollMinutes is the tick of the background import of open
+	// external issues assigned to the token owner (per-repo import_assigned
+	// opt-in); <= 0 disables the poller entirely.
+	UpstreamIssuePollMinutes int
+
 	WorkspacesDir      string
 	MaxReviewLoops     int
 	MaxConcurrentTasks int
@@ -349,6 +354,8 @@ func loadConfig() config {
 
 		UpstreamsStateFile:    getEnv("UPSTREAM_STATE_FILE", defaultUpstreamStateFilePath()),
 		UpstreamPRSyncMinutes: getEnvInt("UPSTREAM_PR_SYNC_MINUTES", 3),
+
+		UpstreamIssuePollMinutes: getEnvInt("UPSTREAM_ISSUE_POLL_MINUTES", 5),
 
 		WorkspacesDir:      workspacesDir,
 		MaxReviewLoops:     maxLoops,
@@ -520,6 +527,21 @@ func main() {
 				}
 			}()
 			srv.runUpstreamPRSync(srv.reindexCtx)
+		})
+	}
+
+	// Background upstream issue import (issue #50): open external issues
+	// assigned to the token owner are imported into local Gitea per repo
+	// opt-in (import_assigned). Disabled when UPSTREAM_ISSUE_POLL_MINUTES <= 0;
+	// runs on reindexWg so shutdown cancels and joins it.
+	if cfg.UpstreamIssuePollMinutes > 0 {
+		srv.reindexWg.Go(func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					slog.Error("recovered panic in upstream issue poll", "error", fmt.Errorf("panic: %v", rec))
+				}
+			}()
+			srv.runUpstreamIssuePoll(srv.reindexCtx)
 		})
 	}
 

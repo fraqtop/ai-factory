@@ -194,7 +194,13 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 - `base_branch` — дефолт `main`;
 - `token_env` — имя env-переменной с токеном; саму переменную впишите в
   `orchestrator.env` и перезапустите `systemctl --user restart ai-orchestrator`;
-- `default_export` — режим доставки по умолчанию: `none` | `push_main` | `pr`.
+- `default_export` — режим доставки по умолчанию: `none` | `push_main` | `pr`;
+- `import_assigned` — по умолчанию `false`. `"import_assigned": true` включает
+  фоновый импорт открытых задач внешнего репозитория, назначенных владельцу
+  токена (`token_env`), в локальную Gitea: создаётся issue с метками `ai-auto`
+  и `ai-upstream-pr` и строкой `Upstream issue: #<N>` в теле (по ней внешний
+  PR/MR и `Closes #<N>` привязываются к исходной внешней задаче). Файл
+  перечитывается на каждом тике — включение/выключение без рестарта.
 
 Режим для конкретной задачи можно переопределить меткой issue (приоритет):
 `ai-local-only` > `ai-upstream-pr` > `ai-push-main` > `default_export` > `none`.
@@ -221,6 +227,13 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 ревьюеров уходят в авто-доработку (не более 3 раундов на PR, счётчик сбрасывает
 метка `ai-revise`). Курсоры комментариев и счётчики атомарно сохраняются в
 `UPSTREAM_STATE_FILE` (дефолт `~/.local/share/ai-factory/upstream-state.json`).
+
+Импорт назначенных внешних задач (`import_assigned`) выполняется фоновым
+поллером (`UPSTREAM_ISSUE_POLL_MINUTES`, дефолт 5 минут, `<= 0` отключает
+поллер): открытые задачи, назначенные владельцу токена репозитория,
+импортируются в Gitea с метками `ai-auto` + `ai-upstream-pr`; повторный импорт
+исключён отметками `import:owner/repo#<N>` в `UPSTREAM_STATE_FILE` и маркером
+`Upstream issue: #<N>` в теле уже существующих issue.
 
 Файл перечитывается перед каждым вебхуком — правки применяются без рестарта
 (рестарт нужен только если меняли сам путь через `UPSTREAM_REPOS_FILE` в

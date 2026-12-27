@@ -47,6 +47,10 @@ type upstreamRepoSettings struct {
 	BaseBranch    string `json:"base_branch"`
 	TokenEnv      string `json:"token_env"` // env var holding the API/git token
 	DefaultExport string `json:"default_export"`
+	// ImportAssigned opts this repo into the background import of its open
+	// external issues assigned to the token owner into local Gitea. Off unless
+	// explicitly set to true in upstreams.json (hot-reloaded, no restart).
+	ImportAssigned bool `json:"import_assigned"`
 }
 
 // token reads the API token from the environment variable named by TokenEnv.
@@ -811,6 +815,11 @@ type upstreamSyncState struct {
 	LastReviewCommentID int64 `json:"last_review_comment_id"`
 	LastReviewID        int64 `json:"last_review_id"`
 	AutoRounds          int   `json:"auto_rounds"`
+	// ImportedGiteaIssue is the local Gitea issue index an "import:owner/repo#N"
+	// entry points at; informational — dedup never depends on it (the local
+	// issue's "Upstream issue: #N" marker is the source of truth). Omitted when
+	// zero so old sync entries decode and re-save unchanged.
+	ImportedGiteaIssue int64 `json:"imported_gitea_issue,omitempty"`
 }
 
 // defaultUpstreamStateFilePath is ~/.local/share/ai-factory/upstream-state.json.
@@ -1490,4 +1499,228 @@ func (o *orchestrator) upstreamIssueComments(ctx context.Context, api *http.Clie
 	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
 	return fetchUpstreamComments(ctx, api, s,
 		fmt.Sprintf("%s/repos/%s/%s/issues/%d/comments", s.apiBase(), apiOwner, apiRepo, number), st.LastIssueCommentID, ownerLogin)
+}
+
+// ---- upstream issue import (issue #50) ----
+
+// upstreamIssuePollInterval is the default tick of the import poller, a package
+// variable so tests can shorten it.
+var upstreamIssuePollInterval = 5 * time.Minute
+
+// upstreamIssueRef is one open external issue assigned to the token owner:
+// Number is the external issue number (GitHub "number", GitLab "iid"), Link the
+// web URL to embed in the imported Gitea issue body.
+type upstreamIssueRef struct {
+	Number int64
+	Title  string
+	Body   string
+	Link   string
+}
+
+// fetchAssignedUpstreamIssues pages through the open issues of the upstream
+// repo assigned to login (100 per page until a short page). GitHub surfaces PRs
+// through its issues endpoint, so entries with a non-null pull_request are
+// dropped. The API repo path comes from githubAPIRepo (GitHub) or the project
+// override (GitLab); errors propagate for the caller to warn and skip the repo.
+func fetchAssignedUpstreamIssues(ctx context.Context, client *http.Client, s upstreamRepoSettings, owner, repo, login string) ([]upstreamIssueRef, error) {
+	if s.Provider == "gitlab" {
+		project := gitLabProject(s, owner, repo)
+		var out []upstreamIssueRef
+		for page := 1; ; page++ {
+			apiURL := fmt.Sprintf("%s/projects/%s/issues?state=opened&assignee_username=%s&per_page=100&page=%d",
+				s.apiBase(), project, url.QueryEscape(login), page)
+			data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+			if err != nil {
+				return nil, err
+			}
+			var items []struct {
+				IID   int64  `json:"iid"`
+				Title string `json:"title"`
+				Body  string `json:"description"`
+				Link  string `json:"web_url"`
+			}
+			if err := json.UnmarshalRead(bytes.NewReader(data), &items); err != nil {
+				return nil, fmt.Errorf("decode issues: %w", err)
+			}
+			for _, it := range items {
+				out = append(out, upstreamIssueRef{Number: it.IID, Title: it.Title, Body: it.Body, Link: it.Link})
+			}
+			if len(items) < 100 {
+				return out, nil
+			}
+		}
+	}
+	apiOwner, apiRepo := githubAPIRepo(s, owner, repo)
+	var out []upstreamIssueRef
+	for page := 1; ; page++ {
+		apiURL := fmt.Sprintf("%s/repos/%s/%s/issues?state=open&assignee=%s&per_page=100&page=%d",
+			s.apiBase(), apiOwner, apiRepo, url.QueryEscape(login), page)
+		data, err := upstreamAPICall(ctx, client, s, http.MethodGet, apiURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		var items []struct {
+			Number      int64     `json:"number"`
+			Title       string    `json:"title"`
+			Body        string    `json:"body"`
+			Link        string    `json:"html_url"`
+			PullRequest *struct{} `json:"pull_request"`
+		}
+		if err := json.UnmarshalRead(bytes.NewReader(data), &items); err != nil {
+			return nil, fmt.Errorf("decode issues: %w", err)
+		}
+		for _, it := range items {
+			if it.PullRequest != nil {
+				continue // GitHub returns PRs through the issues endpoint too
+			}
+			out = append(out, upstreamIssueRef{Number: it.Number, Title: it.Title, Body: it.Body, Link: it.Link})
+		}
+		if len(items) < 100 {
+			return out, nil
+		}
+	}
+}
+
+// runUpstreamIssuePoll is the background loop importing open external issues
+// assigned to the token owner into local Gitea. It runs on reindexCtx (cancelled
+// at shutdown) and ticks on cfg.UpstreamIssuePollMinutes (the package variable
+// upstreamIssuePollInterval is the fallback used by tests).
+func (o *orchestrator) runUpstreamIssuePoll(ctx context.Context) {
+	interval := upstreamIssuePollInterval
+	if o.cfg.UpstreamIssuePollMinutes > 0 {
+		interval = time.Duration(o.cfg.UpstreamIssuePollMinutes) * time.Minute
+	}
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		o.pollUpstreamIssues(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// pollUpstreamIssues performs one pass over every configured upstream repo with
+// import_assigned opted in and a URL: fetch the open issues assigned to the
+// token owner and import the not-yet-imported ones into Gitea. A repo whose
+// owner login or issue list cannot be resolved is warned about and skipped; one
+// failed repo never aborts the pass.
+func (o *orchestrator) pollUpstreamIssues(ctx context.Context) {
+	repos, err := loadUpstreamReposFile(o.cfg.UpstreamsFile)
+	if err != nil {
+		slog.Warn("upstream issue poll: upstreams file ignored", "error", err)
+		return
+	}
+	api := &http.Client{Timeout: dependencyCheckTimeout}
+	for key, s := range repos {
+		owner, repo, _ := strings.Cut(key, "/")
+		if owner == "" || repo == "" || !s.ImportAssigned || strings.TrimSpace(s.URL) == "" {
+			continue
+		}
+		o.pollUpstreamRepoIssues(ctx, api, key, owner, repo, s)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// pollUpstreamRepoIssues imports the open external issues of one repo assigned
+// to the token owner into local Gitea. The Gitea client is created per repo pass
+// exactly like the PR sync loop does.
+func (o *orchestrator) pollUpstreamRepoIssues(ctx context.Context, api *http.Client, key, owner, repo string, s upstreamRepoSettings) {
+	gitea, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
+		codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
+	if err != nil {
+		slog.Warn("upstream issue poll: gitea client", "repo", key, "error", err)
+		return
+	}
+	login := o.tokenOwnerLogin(ctx, api, s)
+	if strings.TrimSpace(login) == "" {
+		slog.Warn("upstream issue poll: token owner login unavailable, skipping repo",
+			"repo", key, "token", maskSecret(cmp.Or(s.token(), "<empty>"), s.token()))
+		return
+	}
+	exts, err := fetchAssignedUpstreamIssues(ctx, api, s, owner, repo, login)
+	if err != nil {
+		slog.Warn("upstream issue poll: fetch assigned issues", "repo", key, "error", err)
+		return
+	}
+	for _, ext := range exts {
+		if ext.Number <= 0 {
+			continue
+		}
+		o.importUpstreamIssue(ctx, gitea, owner, repo, ext)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// importUpstreamIssue creates the local Gitea issue for one external issue:
+// both pipeline labels in a single request (no label_updated race), the
+// "Upstream issue: #<N>" marker in the body so extractExternalIssueNumber,
+// upstreamExportBranch and buildUpstreamPRBody bind the external PR back to it,
+// and the import recorded atomically in the state file under "import:owner/repo#N".
+// Dedup is state-key based, and even with a lost state file the local issue scan
+// for the marker prevents a duplicate and restores the entry.
+func (o *orchestrator) importUpstreamIssue(ctx context.Context, gitea *codegitea.Client, owner, repo string, ext upstreamIssueRef) {
+	key := fmt.Sprintf("import:%s/%s#%d", owner, repo, ext.Number)
+	if o.upstreamStateGet(key).ImportedGiteaIssue > 0 {
+		return
+	}
+	extNum := strconv.FormatInt(ext.Number, 10)
+	for page := 1; ; page++ {
+		issues, _, err := gitea.ListRepoIssues(owner, repo, codegitea.ListIssueOption{
+			State:       codegitea.StateType("all"),
+			ListOptions: codegitea.ListOptions{Page: page, PageSize: 50},
+		})
+		if err != nil {
+			slog.Warn("upstream issue import: list local issues", "owner", owner, "repo", repo, "error", err)
+			return
+		}
+		for _, issue := range issues {
+			if issue == nil || extractExternalIssueNumber(issue.Title, issue.Body) != extNum {
+				continue
+			}
+			// Already imported (the state file may have been deleted): restore
+			// the entry instead of creating a duplicate.
+			o.upstreamStateSet(key, upstreamSyncState{ImportedGiteaIssue: issue.Index})
+			return
+		}
+		if len(issues) < 50 {
+			break
+		}
+	}
+	autoID, err := ensureLabel(ctx, gitea, owner, repo, labelAIAuto, colorAIAuto, descAIAuto)
+	if err != nil {
+		slog.Warn("upstream issue import: ensure ai-auto label", "owner", owner, "repo", repo, "error", err)
+		return
+	}
+	upstreamPRID, err := ensureLabel(ctx, gitea, owner, repo, labelAIUpstreamPR, colorAIUpstreamPR, descAIUpstreamPR)
+	if err != nil {
+		slog.Warn("upstream issue import: ensure ai-upstream-pr label", "owner", owner, "repo", repo, "error", err)
+		return
+	}
+	var body strings.Builder
+	fmt.Fprintf(&body, "Upstream issue: #%s\n", extNum)
+	if link := strings.TrimSpace(ext.Link); link != "" {
+		fmt.Fprintf(&body, "%s\n", link)
+	}
+	fmt.Fprintf(&body, "\n%s", ext.Body)
+	issue, _, err := gitea.CreateIssue(owner, repo, codegitea.CreateIssueOption{
+		Title:  ext.Title,
+		Body:   body.String(),
+		Labels: []int64{autoID, upstreamPRID},
+	})
+	if err != nil {
+		slog.Warn("upstream issue import: create gitea issue", "owner", owner, "repo", repo, "upstream_issue", ext.Number, "error", err)
+		return
+	}
+	o.upstreamStateSet(key, upstreamSyncState{ImportedGiteaIssue: issue.Index})
+	slog.Info("upstream issue imported", "owner", owner, "repo", repo, "upstream_issue", ext.Number, "gitea_issue", issue.Index)
 }
