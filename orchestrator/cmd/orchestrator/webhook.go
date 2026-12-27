@@ -495,6 +495,45 @@ func (o *orchestrator) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Deferred upstream delivery (issue #49): ai-upstream-pr alone on the issue
+	// (no trigger label, not in progress) approves the already-reviewed local
+	// PR for external delivery. The open-PR lookup runs in the background — the
+	// webhook never waits on Gitea; without an open PR this is a no-op and the
+	// label still applies at task start.
+	if !hasTrigger && !hasInProgress && hasUpstreamPR {
+		exportKey, ok := o.beginDeferredExport(w, owner, repo, index)
+		if !ok {
+			return
+		}
+		slog.Info("deferred export queued (issue label)", "owner", owner, "repo", repo, "issue", index)
+		w.WriteHeader(http.StatusAccepted)
+		o.reindexWg.Go(func() {
+			defer func() {
+				o.store.release(exportKey)
+				if rec := recover(); rec != nil {
+					slog.Error("recovered panic in deferred export", "owner", owner, "repo", repo, "issue", index, "error", fmt.Errorf("panic: %v", rec))
+				}
+			}()
+			client, cerr := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
+				codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
+			if cerr != nil {
+				slog.Warn("deferred export: gitea client", "owner", owner, "repo", repo, "issue", index, "error", cerr)
+				return
+			}
+			prIndex, ferr := findOpenPullRequest(client, owner, repo, fmt.Sprintf("ai/issue-%d", index))
+			if ferr != nil {
+				slog.Warn("deferred export: find open PR", "owner", owner, "repo", repo, "issue", index, "error", ferr)
+				return
+			}
+			if prIndex == 0 {
+				slog.Info("deferred export: no open PR yet, label will apply at task start", "owner", owner, "repo", repo, "issue", index)
+				return
+			}
+			o.deliverReadyPRToUpstream(o.reindexCtx, owner, repo, index, prIndex)
+		})
+		return
+	}
+
 	if !hasReady && !hasSimple && !hasAuto && !hasSimpleAuto && !hasRevise {
 		slog.Info("webhook ignored: no trigger label (ai-ready/ai-simple/ai-auto/ai-simple-auto/ai-revise) on issue", "issue", payload.Issue.Number)
 		w.WriteHeader(http.StatusOK)
@@ -909,6 +948,43 @@ func (o *orchestrator) handlePullRequest(ctx context.Context, w http.ResponseWri
 	})
 }
 
+// beginDeferredExport runs the shared gate for a deferred ai-upstream-pr
+// delivery (issue #49) and, when it passes, takes the per-issue export dedup
+// key. It writes the response itself when it rejects: missing owner/repo (400),
+// orchestrator draining (503), an already-tracked task owner/repo#N (200 — the
+// running task's refreshTaskExport picks the label up on its own), or a
+// duplicate in-flight export (202). ok=true means the caller has answered
+// nothing yet, owns exportKey and must release it when its background delivery
+// finishes.
+func (o *orchestrator) beginDeferredExport(w http.ResponseWriter, owner, repo string, issueIndex int64) (exportKey string, ok bool) {
+	key := fmt.Sprintf("%s/%s#%d", owner, repo, issueIndex)
+	if owner == "" || repo == "" {
+		slog.Warn("deferred export missing repository/owner", "owner", owner, "repo", repo)
+		http.Error(w, "missing repository", http.StatusBadRequest)
+		return "", false
+	}
+	if o.draining.Load() {
+		slog.Info("rejecting deferred export: orchestrator shutting down", "key", key)
+		http.Error(w, "orchestrator shutting down", http.StatusServiceUnavailable)
+		return "", false
+	}
+	if o.store.contains(key) {
+		// A task for this issue is queued/running: its refreshTaskExport reads
+		// the issue labels itself, so the ai-upstream-pr click needs no separate
+		// delivery.
+		slog.Info("deferred export skipped: task already tracked, label refresh will pick it up", "key", key)
+		w.WriteHeader(http.StatusOK)
+		return "", false
+	}
+	exportKey = fmt.Sprintf("export:%s/%s#%d", owner, repo, issueIndex)
+	if !o.store.try(exportKey) {
+		slog.Info("deferred export already running", "key", exportKey)
+		w.WriteHeader(http.StatusAccepted)
+		return "", false
+	}
+	return exportKey, true
+}
+
 // handlePRLabelUpdated queues a revision task when the ai-revise label lands on
 // an open ai/issue-N pull request: a human left review comments and wants the PR
 // sent back to the coder. The task keeps the existing branch (index parsed from
@@ -916,7 +992,9 @@ func (o *orchestrator) handlePullRequest(ctx context.Context, w http.ResponseWri
 // auto-merges when ai-auto/ai-simple-auto sits on the PR alongside ai-revise.
 // It also checks best-effort whether the source issue already carries
 // ai-decomposed, so a coder timeout during the revision does not re-trigger
-// auto-decomposition. Everything else is acknowledged with 200 and ignored.
+// auto-decomposition. A bare ai-upstream-pr (issue #49, no ai-revise) instead
+// approves the reviewed local PR for deferred upstream delivery without any
+// agent/CI re-run. Everything else is acknowledged with 200 and ignored.
 func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.ResponseWriter, payload pullRequestPayload, owner, repo string) {
 	issueIndex, ok, perr := parseAiIssueBranch(payload.PullRequest.Head.Ref)
 	if perr != nil || !ok {
@@ -951,8 +1029,36 @@ func (o *orchestrator) handlePRLabelUpdated(ctx context.Context, w http.Response
 			hasCoderHeavy = true
 		}
 	}
+	if !hasRevise && hasUpstreamPR && !hasInProgress {
+		// Deferred upstream delivery (issue #49): ai-upstream-pr without
+		// ai-revise on an open ai/issue-N PR — a human approved the reviewed
+		// local branch for external delivery. Only an open PR (or a payload
+		// without a state) can be delivered; the background job runs on
+		// reindexWg so the webhook never waits on Gitea or git.
+		if payload.PullRequest.State != "" && payload.PullRequest.State != "open" {
+			slog.Info("pull_request label webhook ignored: PR not open", "pr", payload.PullRequest.Number, "state", payload.PullRequest.State)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		exportKey, ok := o.beginDeferredExport(w, owner, repo, issueIndex)
+		if !ok {
+			return
+		}
+		slog.Info("deferred export queued", "owner", owner, "repo", repo, "issue", issueIndex, "pr", payload.PullRequest.Number)
+		w.WriteHeader(http.StatusAccepted)
+		o.reindexWg.Go(func() {
+			defer func() {
+				o.store.release(exportKey)
+				if rec := recover(); rec != nil {
+					slog.Error("recovered panic in deferred export", "owner", owner, "repo", repo, "issue", issueIndex, "error", fmt.Errorf("panic: %v", rec))
+				}
+			}()
+			o.deliverReadyPRToUpstream(o.reindexCtx, owner, repo, issueIndex, int64(payload.PullRequest.Number))
+		})
+		return
+	}
 	if !hasRevise || hasInProgress {
-		slog.Info("pull_request label webhook ignored: ai-revise not set (or PR in progress)", "pr", payload.PullRequest.Number, "ref", payload.PullRequest.Head.Ref)
+		slog.Info("pull_request label webhook ignored: ai-revise/ai-upstream-pr not set (or PR in progress)", "pr", payload.PullRequest.Number, "ref", payload.PullRequest.Head.Ref)
 		w.WriteHeader(http.StatusOK)
 		return
 	}

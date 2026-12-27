@@ -1009,6 +1009,116 @@ func TestPRLabelUpdatedClosedIgnored(t *testing.T) {
 	}
 }
 
+// TestPRLabelUpdatedUpstreamPRTriggersDeferredDelivery asserts the deferred
+// upstream delivery gate (issue #49): a bare ai-upstream-pr on an open
+// ai/issue-N PR returns 202 without queueing a task (agents must not re-run),
+// runs one deduplicated background delivery keyed export:owner/repo#N and
+// releases the key; a duplicate webhook while the key is held is a no-op 202;
+// a webhook while the task itself is tracked is a 200 (the running task's
+// refreshTaskExport picks the label up). Boundaries: ai-revise alongside
+// ai-upstream-pr still queues a revision, a closed PR and a missing owner are
+// rejected without delivery.
+func TestPRLabelUpdatedUpstreamPRTriggersDeferredDelivery(t *testing.T) {
+	fg := newFakeGitea()
+	fg.labelsJSON = allLabelsJSON
+	fg.issueJSON[7] = `{"number":7,"title":"feat: the thing","body":"body","labels":[{"id":13,"name":"ai-upstream-pr"}]}`
+	var issueFetches atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/repos/f/r/issues/7" {
+			issueFetches.Add(1)
+		}
+		fg.handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	// No UpstreamsFile: resolveTaskExport finds no entry, delivery stops at the
+	// "no PR delivery configured" check — enough to observe one issue fetch.
+	o := newTestOrchestratorWithGitea(t, srv.URL)
+	body := `{
+		"action": "label_updated",
+		"pull_request": {"number": 42, "state": "open", "labels": [{"id": 13, "name": "ai-upstream-pr"}], "head": {"ref": "ai/issue-7"}},
+		"repository": {"name": "r", "owner": {"login": "f"}}
+	}`
+	rec := postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("ai-upstream-pr on open PR: got %d, want 202 (body %q)", rec.Code, rec.Body.String())
+	}
+	if n := o.taskQueue.len(); n != 0 {
+		t.Errorf("len(taskQueue) = %d, want 0 (agents must not re-run)", n)
+	}
+	o.reindexWg.Wait()
+	if n := issueFetches.Load(); n != 1 {
+		t.Errorf("issue fetches = %d, want 1 (delivery ran once)", n)
+	}
+	if o.store.contains("export:f/r#7") {
+		t.Error("export dedup key not released after delivery")
+	}
+
+	// Duplicate webhook while the export key is held: 202, no second delivery.
+	if !o.store.try("export:f/r#7") {
+		t.Fatal("pre-seeding export key failed")
+	}
+	rec = postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusAccepted {
+		t.Errorf("duplicate deferred export: got %d, want 202", rec.Code)
+	}
+	o.reindexWg.Wait()
+	if n := issueFetches.Load(); n != 1 {
+		t.Errorf("issue fetches = %d, want 1 (duplicate must not deliver again)", n)
+	}
+	o.store.release("export:f/r#7")
+
+	// Task already tracked for owner/repo#7: refreshTaskExport picks the label
+	// up — 200, no export key taken, no delivery.
+	if !o.store.try("f/r#7") {
+		t.Fatal("pre-seeding task key failed")
+	}
+	rec = postWebhook(o, "pull_request", signPayload([]byte(body)), body)
+	if rec.Code != http.StatusOK {
+		t.Errorf("deferred export during tracked task: got %d, want 200", rec.Code)
+	}
+	if o.store.contains("export:f/r#7") {
+		t.Error("export key must not be taken while a task is tracked")
+	}
+	o.store.release("f/r#7")
+	if n := issueFetches.Load(); n != 1 {
+		t.Errorf("issue fetches = %d, want 1 (tracked task must not trigger delivery)", n)
+	}
+
+	// Boundaries.
+	t.Run("revise plus upstream still queues revision", func(t *testing.T) {
+		revBody := prLabelUpdatedPayload(42, "ai/issue-7", `[{"id": 11, "name": "ai-revise"}, {"id": 13, "name": "ai-upstream-pr"}]`)
+		rec := postWebhook(o, "pull_request", signPayload([]byte(revBody)), revBody)
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("ai-revise+ai-upstream-pr: got %d, want 202", rec.Code)
+		}
+		task := drainTask(t, o)
+		if !task.isRevision {
+			t.Error("isRevision = false, want true (ai-revise wins over deferred delivery)")
+		}
+	})
+	t.Run("closed PR ignored", func(t *testing.T) {
+		closed := strings.Replace(body, `"state": "open"`, `"state": "closed"`, 1)
+		rec := postWebhook(o, "pull_request", signPayload([]byte(closed)), closed)
+		if rec.Code != http.StatusOK {
+			t.Errorf("ai-upstream-pr on closed PR: got %d, want 200 (ignored)", rec.Code)
+		}
+		if n := o.taskQueue.len(); n != 0 {
+			t.Errorf("len(taskQueue) = %d, want 0", n)
+		}
+	})
+	t.Run("missing owner rejected", func(t *testing.T) {
+		noOwner := strings.Replace(body, `"owner": {"login": "f"}`, `"owner": {"login": ""}`, 1)
+		rec := postWebhook(o, "pull_request", signPayload([]byte(noOwner)), noOwner)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("ai-upstream-pr without owner: got %d, want 400", rec.Code)
+		}
+	})
+	if n := issueFetches.Load(); n != 1 {
+		t.Errorf("issue fetches = %d, want 1 (boundaries must not deliver)", n)
+	}
+}
+
 // TestWebhookRepositoryEventSyncsLabels asserts a signed "repository" webhook
 // (created/migrated repo) syncs the pipeline labels for that repo once, and that
 // a repeat webhook hits the per-repo cache and issues no further label requests.

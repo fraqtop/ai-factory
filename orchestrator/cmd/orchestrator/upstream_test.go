@@ -364,6 +364,150 @@ func TestDeliverToUpstreamPRGitHub(t *testing.T) {
 	}
 }
 
+// TestDeliverReadyPRToUpstream covers the deferred delivery scenario (issue
+// #49): the repo default is "none", a human clicked ai-upstream-pr on the open
+// local PR, and the ready branch ai/issue-42 must land in the external bare
+// repo as a single squash commit over the fresh upstream base, with a clean PR
+// body (no agent sections), the PR link commented on the Gitea issue and the
+// temporary workspace removed. An issue-level ai-local-only blocks delivery.
+func TestDeliverReadyPRToUpstream(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		issueLabels  string
+		wantDelivery bool
+	}{
+		{"delivers", `[{"id":13,"name":"ai-upstream-pr"}]`, true},
+		{"ai-local-only blocks", `[{"id":14,"name":"ai-local-only"}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+
+			// Gitea origin: main plus the pushed ai/issue-42 branch with one
+			// feature commit.
+			ownerDir := filepath.Join(root, "f")
+			if err := os.MkdirAll(ownerDir, 0o755); err != nil {
+				t.Fatalf("mkdir owner dir: %v", err)
+			}
+			bare := filepath.Join(ownerDir, "r.git")
+			runTestGit(t, root, "init", "--bare", "-b", "main", bare)
+			seed := filepath.Join(root, "seed")
+			runTestGit(t, root, "clone", bare, seed)
+			runTestGit(t, seed, "config", "user.name", "Test")
+			runTestGit(t, seed, "config", "user.email", "test@example.com")
+			if err := os.WriteFile(filepath.Join(seed, "a.txt"), []byte("base\n"), 0o644); err != nil {
+				t.Fatalf("write a.txt: %v", err)
+			}
+			runTestGit(t, seed, "add", ".")
+			runTestGit(t, seed, "commit", "-m", "base")
+			runTestGit(t, seed, "push", "origin", "main")
+			runTestGit(t, seed, "checkout", "-b", "ai/issue-42")
+			if err := os.WriteFile(filepath.Join(seed, "feature.txt"), []byte("work\n"), 0o644); err != nil {
+				t.Fatalf("write feature.txt: %v", err)
+			}
+			runTestGit(t, seed, "add", ".")
+			runTestGit(t, seed, "commit", "-m", "work")
+			runTestGit(t, seed, "push", "origin", "ai/issue-42")
+			runTestGit(t, bare, "update-server-info")
+
+			// External upstream: the same base commit, nothing else.
+			upstream := filepath.Join(root, "upstream.git")
+			runTestGit(t, root, "init", "--bare", "-b", "main", upstream)
+			useed := filepath.Join(root, "seed-upstream")
+			runTestGit(t, root, "clone", "--single-branch", "-b", "main", bare, useed)
+			runTestGit(t, useed, "push", upstream, "refs/heads/main:refs/heads/main")
+
+			t.Setenv("UPSTREAM_TEST_TOKEN", "gh-secret-token")
+			var prBodies []string
+			gh := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls"):
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`[]`))
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+					var po struct {
+						Body string `json:"body"`
+					}
+					_ = json.UnmarshalRead(r.Body, &po)
+					prBodies = append(prBodies, po.Body)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_, _ = w.Write([]byte(`{"number": 7, "html_url": "https://github.com/o/r/pull/7"}`))
+				default:
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer gh.Close()
+
+			// Fake Gitea API and the git dumb protocol on one server: /api/v1/*
+			// is the fake, everything else serves the file tree.
+			fg := newFakeGitea()
+			fg.labelsJSON = allLabelsJSON
+			fg.issueJSON[42] = `{"number":42,"title":"the thing","body":"plain body text","labels":` + tc.issueLabels + `}`
+			mux := http.NewServeMux()
+			mux.Handle("/api/v1/", fg.handler())
+			mux.Handle("/", http.FileServer(http.Dir(root)))
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+
+			workspaces := filepath.Join(root, "ws")
+			if err := os.MkdirAll(workspaces, 0o755); err != nil {
+				t.Fatalf("mkdir workspaces: %v", err)
+			}
+			o := &orchestrator{cfg: config{
+				GiteaURL:      srv.URL,
+				WorkspacesDir: workspaces,
+				UpstreamsFile: writeUpstreamsFile(t, fmt.Sprintf(
+					`{"f/r": {"provider": "github", "url": %q, "default_export": "none", "api_base": %q, "token_env": "UPSTREAM_TEST_TOKEN"}}`,
+					upstream, gh.URL)),
+			}}
+
+			o.deliverReadyPRToUpstream(context.Background(), "f", "r", 42, 7)
+
+			exportExists := testGitOK(t, upstream, "rev-parse", "--verify", "refs/heads/export/issue-42")
+			if tc.wantDelivery {
+				if !exportExists {
+					t.Fatal("export branch missing: delivery did not run")
+				}
+				if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/export/issue-42"); n != 2 {
+					t.Errorf("export branch commits = %d, want 2 (base + single squash)", n)
+				}
+				if n := gitCount(t, upstream, "rev-list", "--count", "refs/heads/main"); n != 1 {
+					t.Errorf("upstream main commits = %d, want 1 (PR mode must not push main)", n)
+				}
+				if subject := strings.TrimSpace(runTestGitOut(t, upstream, "log", "-1", "--format=%s", "refs/heads/export/issue-42")); subject != "feat: the thing (#42)" {
+					t.Errorf("squash subject = %q, want %q", subject, "feat: the thing (#42)")
+				}
+				if len(prBodies) != 1 {
+					t.Fatalf("PR creations = %d, want 1", len(prBodies))
+				}
+				if strings.Contains(prBodies[0], "## ") || strings.Contains(prBodies[0], "Closes #42") {
+					t.Errorf("PR body is not clean: %q", prBodies[0])
+				}
+				var commented bool
+				for _, c := range fg.comments[42] {
+					if strings.Contains(c, "https://github.com/o/r/pull/7") {
+						commented = true
+					}
+				}
+				if !commented {
+					t.Errorf("issue comments = %v, want the PR link", fg.comments[42])
+				}
+			} else {
+				if exportExists {
+					t.Error("export branch must not exist: ai-local-only blocks delivery")
+				}
+				if len(prBodies) != 0 {
+					t.Errorf("PR creations = %d, want 0 (ai-local-only blocks delivery)", len(prBodies))
+				}
+			}
+			if _, err := os.Stat(workspaceDir(o.cfg.WorkspacesDir, "r", 42)); !os.IsNotExist(err) {
+				t.Errorf("workspace dir still present: %v", err)
+			}
+		})
+	}
+}
+
 // TestFindGitHubPullRequestPaginates asserts the lookup is server-filtered
 // (state/head/base/per_page) and walks pages: a full first page of non-matching
 // PRs must not hide the match on page two.

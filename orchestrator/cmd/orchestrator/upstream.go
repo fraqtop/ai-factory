@@ -166,6 +166,57 @@ func (o *orchestrator) refreshTaskExport(client *codegitea.Client, owner, repo s
 	return resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, hasLocalOnly, hasPushMain, hasUpstreamPR)
 }
 
+// deliverReadyPRToUpstream performs the deferred upstream delivery (issue #49):
+// a human reviewed the local ai/issue-N PR and clicked ai-upstream-pr on it (or
+// on its source issue), so the existing branch goes to the external repository
+// right away — no agent/CI re-run. An issue-level ai-local-only still wins (the
+// explicit ban blocks delivery; the human removes the label themselves), while
+// ai-local-only on the PR itself is ignored — the click IS the approval. The
+// export is resolved with hasUpstreamPR=true so the click overrides the repo
+// default ("none" in the deferred scenario). A temporary workspace is prepared
+// by prepareWorkspace (it pulls the pushed ai/issue-N branch and syncs
+// refs/remotes/upstream/<base>) and always removed; delivery itself runs through
+// deliverUpstreamAndNotify (single squash commit over the fresh upstream base,
+// clean buildUpstreamPRBody, export/issue-<N> branch, issue comment + Telegram).
+// ai-upstream-pr is deliberately left in place: runUpstreamPRSync keeps
+// tracking the external PR/MR afterwards. prIndex is logging-only. Failures are
+// warn-only: the local task is complete and must never fail because of delivery.
+func (o *orchestrator) deliverReadyPRToUpstream(ctx context.Context, owner, repo string, issueIndex, prIndex int64) {
+	client, err := codegitea.NewClient(o.cfg.GiteaURL, codegitea.SetToken(o.cfg.GiteaToken),
+		codegitea.SetHTTPClient(&http.Client{Timeout: dependencyCheckTimeout}))
+	if err != nil {
+		slog.Warn("deferred export: gitea client", "owner", owner, "repo", repo, "issue", issueIndex, "error", err)
+		return
+	}
+	issue, _, err := client.GetIssue(owner, repo, issueIndex)
+	if err != nil {
+		slog.Warn("deferred export: fetch source issue", "owner", owner, "repo", repo, "issue", issueIndex, "error", err)
+		return
+	}
+	for _, l := range issue.Labels {
+		if l.Name == labelAILocalOnly {
+			slog.Info("deferred export skipped: issue carries ai-local-only", "owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex)
+			return
+		}
+	}
+	target := resolveTaskExport(o.cfg.UpstreamsFile, owner+"/"+repo, false, false, true)
+	if !target.delivers() || target.mode != exportPR {
+		slog.Warn("deferred export skipped: repo has no PR delivery configured",
+			"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "mode", target.mode)
+		return
+	}
+	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, issueIndex, target)
+	if err != nil {
+		slog.Warn("deferred export: prepare workspace", "owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "error", err)
+		return
+	}
+	defer removeWorkspace(o.cfg, repo, issueIndex)
+	slog.Info("deferred export: delivering ready PR to upstream",
+		"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "branch", fmt.Sprintf("ai/issue-%d", issueIndex), "workspace", ws)
+	o.deliverUpstreamAndNotify(ctx, client, target, owner, repo, issueIndex,
+		fmt.Sprintf("ai/issue-%d", issueIndex), issue.Title, issue.Body)
+}
+
 // loadUpstreamReposFile reads the upstreams JSON file ({"owner/repo":{...}},
 // partial fields allowed; base_branch defaults to "main", default_export to
 // "none"). A missing file is inert (nil, nil); malformed JSON, entries with an
