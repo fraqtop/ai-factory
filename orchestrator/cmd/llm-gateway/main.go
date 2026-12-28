@@ -860,15 +860,6 @@ func compactErrorSnippet(buf []byte) string {
 	return s
 }
 
-// stripExtraContent удаляет ключ extra_content (thought_signature от Google)
-// из каждого элемента массива messages — другие OpenAI-совместимые провайдеры
-// (например, Groq) отвергают его с HTTP 400 при переключении посреди сессии.
-// Возвращает true, если удалён хотя бы один ключ; если "messages" отсутствует,
-// имеет иной формат или ключ не встречался — ничего не меняет.
-func stripExtraContent(m map[string]json.RawMessage) bool {
-	return stripProviderFields(m, true, false)
-}
-
 // stripProviderFields удаляет провайдер-специфичные поля из каждого элемента
 // массива messages: extra_content — если stripExtra, reasoning_content и
 // reasoning — если stripReasoning. Возвращает true, если удалён хотя бы один

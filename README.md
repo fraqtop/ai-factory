@@ -208,7 +208,7 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 
 - `none` — только локально;
 - `push_main` — пуш одного squash-коммита `feat: <title> (#N)` прямо в base-ветку апстрима;
-- `pr` — пулится ветка `export/issue-<N>` (сеется от base-ветки апстрима), создаётся
+- `pr` — пушится ветка `export/issue-<N>` (сеется от base-ветки апстрима), создаётся
   или переиспользуется Pull/Merge Request; ссылка комментится в issue Gitea и
   приходит в Telegram.
 
@@ -366,5 +366,3 @@ curl http://127.0.0.1:11434/api/version      # Ollama жив
 - Данные контейнеров лежат в `pgdata/`, `gitea-data/`, `grafana-data/`, `prom-data/`,
   `runner-data/` (в git не попадают). Для полного сброса: `sudo docker compose down -v`
   и удалить эти каталоги.
-
-  тестовая строка для мусорного коммита
