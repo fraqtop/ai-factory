@@ -49,13 +49,19 @@ log()  { printf '\n=== %s ===\n' "$*"; }
 warn() { printf 'ПРЕДУПРЕЖДЕНИЕ: %s\n' "$*" >&2; }
 die()  { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
 
+# sed_escape <text>: экранирует \, & и | для подстановки в sed-выражения
+# с "|" как разделителем (сначала обратные слэши).
+sed_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/[&|]/\\&/g'; }
+
 # upsert_env <file> <key> <value> — обновляет значение ключа в env-файле
-# (sed с "|" как разделителем), дописывает ключ, если его нет. Остальные
-# строки файла (секреты, комментарии) не трогаются — идемпотентно.
+# (sed с "|" как разделителем, значение экранируется), дописывает ключ, если
+# его нет. Остальные строки файла (секреты, комментарии) не трогаются —
+# идемпотентно.
 upsert_env() {
   local file="$1" key="$2" value="$3"
+  local esc_value; esc_value="$(sed_escape "$value")"
   if grep -q "^${key}=" "$file" 2>/dev/null; then
-    sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+    sed -i "s|^${key}=.*|${key}=${esc_value}|" "$file"
   else
     printf '%s=%s\n' "$key" "$value" >> "$file"
   fi
@@ -322,7 +328,9 @@ EnvironmentFile=${ROOT}/orchestrator.env
 # service's PATH explicitly: deploy.sh only exports it for this shell and for
 # login shells (/etc/profile.d/go.sh), which a systemd unit never sources, and
 # the PATH inherited from the user manager at boot (linger) lacks it.
-Environment="PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin"
+# opencode (~/.opencode/bin) and user-local tools (~/.local/bin) are absent
+# from that PATH as well.
+Environment="PATH=/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin:${HOME}/.opencode/bin:${HOME}/.local/bin"
 ExecStart=${ROOT}/bin/orchestrator
 Restart=always
 RestartSec=5
@@ -347,18 +355,23 @@ log "shell-команды: ailogs, aires-orc, aires-mcp, aires-ind, aires-all"
 touch "$HOME/.bashrc"
 if grep -qE '^source .*ai-factory\.sh' "$HOME/.bashrc"; then
   # Перенос репозитория: обновляем путь (мог остаться от старой машины/копии).
-  sed -i -E "s|^source .*ai-factory\.sh|source ${ROOT}/ai-factory.sh|" "$HOME/.bashrc"
+  esc_root="$(sed_escape "$ROOT")"
+  sed -i -E "s|^source .*ai-factory\.sh|source ${esc_root}/ai-factory.sh|" "$HOME/.bashrc"
   echo "~/.bashrc: строка source обновлена на ${ROOT}/ai-factory.sh."
 else
   printf '\n# ai-factory commands (ailogs, aires-orc, aires-mcp, aires-ind, aires-all)\nsource %s/ai-factory.sh\n' "$ROOT" >> "$HOME/.bashrc"
   echo "Команды добавлены в ~/.bashrc — в новом терминале доступны сразу (или: source ~/.bashrc)."
 fi
 
-# --- 14. Минимальный opencode.json (только если отсутствует) ---------------------------------------
+# --- 14. Минимальный opencode.json (существующий — обновляем путь к mcp-search) ---------------------
 log "opencode config"
 OPENCODE_DIR="$HOME/.config/opencode"
 if [ -f "$OPENCODE_DIR/opencode.json" ]; then
-  echo "opencode.json уже существует — не трогаю."
+  # Перенос репозитория: обновляем только путь, оканчивающийся на
+  # /bin/mcp-search; провайдеры и остальные поля конфига не трогаем.
+  esc_root="$(sed_escape "$ROOT")"
+  sed -i "s|\"[^\"]*/bin/mcp-search\"|\"${esc_root}/bin/mcp-search\"|g" "$OPENCODE_DIR/opencode.json"
+  echo "opencode.json: путь к bin/mcp-search обновлён на ${ROOT}/bin/mcp-search."
 else
   mkdir -p "$OPENCODE_DIR"
   cat > "$OPENCODE_DIR/opencode.json" <<EOF

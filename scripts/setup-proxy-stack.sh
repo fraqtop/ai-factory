@@ -41,7 +41,9 @@ install_sing_box() {
 install_sing_box
 
 if [[ -n "${SUDO_USER:-}" ]]; then
-  su - "$SUDO_USER" -c "cd '$REPO_ROOT/orchestrator' && go build -o ../bin/llm-gateway ./cmd/llm-gateway"
+  # su - запускает login shell со своим окружением, поэтому /usr/local/go/bin
+  # нужно добавить внутри команды, а не префиксом к su.
+  su - "$SUDO_USER" -c "export PATH=\"\$PATH:/usr/local/go/bin\"; cd '$REPO_ROOT/orchestrator' && go build -o ../bin/llm-gateway ./cmd/llm-gateway"
 else
   (cd "$REPO_ROOT/orchestrator" && go build -o ../bin/llm-gateway ./cmd/llm-gateway)
 fi
@@ -70,9 +72,13 @@ if [[ ! -f /etc/llm-gateway/env ]]; then
   echo "Fill API keys in /etc/llm-gateway/env and restart llm-gateway"
 fi
 
-# Юнеты с путями к репозиторию содержат плейсхолдер __REPO_ROOT__ — рендерим
+# sed_escape <text>: экранирует \, & и | для подстановки в sed-выражения
+# с "|" как разделителем (сначала обратные слэши).
+sed_escape() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/[&|]/\\&/g'; }
+
+# Юниты с путями к репозиторию содержат плейсхолдер __REPO_ROOT__ — рендерим
 # его в актуальный путь репозитория перед установкой.
-render_unit() { sed "s|__REPO_ROOT__|$REPO_ROOT|" "$1"; }
+render_unit() { local root; root="$(sed_escape "$REPO_ROOT")"; sed "s|__REPO_ROOT__|${root}|" "$1"; }
 for unit in "$REPO_ROOT/deploy/sing-box/sing-box.service" \
             "$REPO_ROOT/deploy/sing-box/sing-box-update.service" \
             "$REPO_ROOT/deploy/sing-box/sing-box-update.timer" \

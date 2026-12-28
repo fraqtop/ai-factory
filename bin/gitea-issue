@@ -11,9 +11,9 @@ Arbitrary labels: --label NAME (repeatable) or --labels a,b,c.
 
 Configuration (GITEA_URL, GITEA_TOKEN) is resolved in this order:
   1. environment variables;
-  2. /home/fraq/projects/ai-factory/.env;
+  2. <repo root>/.env (repo root resolved relative to this script);
   3. EnvironmentFile of ai-orchestrator.service (if readable).
-Default GITEA_URL: http://192.168.137.2:3000
+Default GITEA_URL: http://127.0.0.1:3000
 """
 
 import argparse
@@ -24,8 +24,8 @@ import sys
 import urllib.error
 import urllib.request
 
-DEFAULT_GITEA_URL = "http://192.168.137.2:3000"
-PROJECT_DIR = "/home/fraq/projects/ai-factory"
+DEFAULT_GITEA_URL = "http://127.0.0.1:3000"
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENV_FILE = os.path.join(PROJECT_DIR, ".env")
 SERVICE_UNIT = os.path.expanduser("~/.config/systemd/user/ai-orchestrator.service")
 
@@ -150,8 +150,8 @@ def main():
     )
     parser.add_argument(
         "--owner",
-        default=resolve_setting("GITEA_OWNER", "fraq"),
-        help="repository owner (default: GITEA_OWNER or fraq)",
+        default=resolve_setting("GITEA_OWNER", os.environ.get("USER", "")),
+        help="repository owner (default: GITEA_OWNER or $USER)",
     )
     args = parser.parse_args()
 

@@ -30,7 +30,7 @@ import (
 
 const (
 	defaultListenAddr     = ":8090"
-	defaultHumanReviewer  = "fraq"
+	defaultHumanReviewer  = ""
 	defaultMaxReviewLoops = 4
 
 	// defaultGatewayURL is the LLM_GATEWAY_URL default: the local gateway that
