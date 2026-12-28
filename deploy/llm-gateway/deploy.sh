@@ -43,6 +43,9 @@ jq -e . "$SRC_CONFIG" >/dev/null || die "$SRC_CONFIG не валиден JSON."
 if grep -q '<ACCOUNT_ID>' "$SRC_CONFIG"; then
 	echo "  WARNING: в $SRC_CONFIG остался плейсхолдер <ACCOUNT_ID> (base_url cloudflare accounts/.../ai/v1) — подставьте реальный account ID, иначе цель не будет работать."
 fi
+if grep -q 'REPLACE_ME' "$SRC_CONFIG"; then
+	echo "  WARNING: в $SRC_CONFIG остались плейсхолдеры REPLACE_ME (host llama-swap/omlx) — подставьте реальные адреса, иначе цели не будут работать."
+fi
 
 # 3. Дифф, бэкап и установка конфига.
 if [ -f "$LIVE_CONFIG" ]; then
@@ -88,11 +91,15 @@ else
 	done < "$SRC_ENV"
 fi
 
-# 5. Юнит и перезапуск.
-if ! cmp -s "$UNIT_SRC" "$UNIT_DST" 2>/dev/null; then
+# 5. Юнит и перезапуск. В трекаемом юните путь к бинарнику — плейсхолдер
+# __REPO_ROOT__; рендерим его в $ROOT перед установкой.
+UNIT_RENDERED="$(mktemp)"
+sed "s|__REPO_ROOT__|$ROOT|" "$UNIT_SRC" > "$UNIT_RENDERED"
+if ! cmp -s "$UNIT_RENDERED" "$UNIT_DST" 2>/dev/null; then
 	echo "==> install unit"
-	sudo install -m 644 "$UNIT_SRC" "$UNIT_DST"
+	sudo install -m 644 "$UNIT_RENDERED" "$UNIT_DST"
 fi
+rm -f "$UNIT_RENDERED"
 sudo systemctl daemon-reload
 echo "==> restart llm-gateway"
 sudo systemctl enable llm-gateway >/dev/null 2>&1 || true

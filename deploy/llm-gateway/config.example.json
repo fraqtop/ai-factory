@@ -55,22 +55,22 @@
       "use_proxy": true
     },
     "rtx-scout": {
-      "base_url": "http://192.168.137.1:8080/v1",
+      "base_url": "http://REPLACE_ME_RTX_HOST:8080/v1",
       "model": "swift-qwen4-35b-a3b-gsq-rco-iq3_s",
       "use_proxy": false
     },
     "rtx-coder-mid": {
-      "base_url": "http://192.168.137.1:8080/v1",
+      "base_url": "http://REPLACE_ME_RTX_HOST:8080/v1",
       "model": "tiel-coder-35b-a3b-ud-q4_k_xl",
       "use_proxy": false
     },
     "rtx-coder-heavy": {
-      "base_url": "http://192.168.137.1:8080/v1",
+      "base_url": "http://REPLACE_ME_RTX_HOST:8080/v1",
       "model": "qwen4-35b-a3b-ud-q4_k_xl",
       "use_proxy": false
     },
     "omlx-node1": {
-      "base_url": "http://192.168.3.7:8000/v1",
+      "base_url": "http://REPLACE_ME_OMLX_HOST:8000/v1",
       "model": "Qwen4-35B-A3B-oQ4e-mtp",
       "api_key_env": "OMLX_API_KEY",
       "use_proxy": false

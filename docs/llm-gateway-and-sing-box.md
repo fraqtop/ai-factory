@@ -11,7 +11,7 @@ cd orchestrator
 go build -o ../bin/llm-gateway ./cmd/llm-gateway
 ```
 
-Бинарник: `/home/fraq/projects/ai-factory/bin/llm-gateway`. Только стандартная
+Бинарник: `<repo>/bin/llm-gateway`. Только стандартная
 библиотека Go, внешних зависимостей нет.
 
 ## Конфигурация llm-gateway (Node 3)
@@ -21,13 +21,15 @@ llm-gateway? [y/N]»): bootstrap'ит `config.local.json`/`.env` из шабло
 вызывает `deploy/llm-gateway/deploy.sh`. Ручная установка:
 
 1. `deploy/llm-gateway/config.example.json` → `/etc/llm-gateway/config.json`
-   (реальные порты llama-swap 8080 и omlx 8000 уже прописаны в шаблоне).
+   (в шаблоне плейсхолдеры `REPLACE_ME_RTX_HOST`/`REPLACE_ME_OMLX_HOST` — подставьте
+   реальные адреса llama-swap и omlx).
 2. `deploy/llm-gateway/env.example` → `/etc/llm-gateway/env`, подставить реальные
    ключи (`GROQ_API_KEY`, `GEMINI_API_KEY`, `ZAI_API_KEY`, `OMLX_API_KEY`).
-3. Установить юнит и запустить:
+3. Установить юнит и запустить (в юните путь к бинарнику — плейсхолдер
+   `__REPO_ROOT__`, рендерим его в корень репозитория):
 
 ```bash
-sudo cp deploy/llm-gateway/llm-gateway.service /etc/systemd/system/
+sudo bash -c 'sed "s|__REPO_ROOT__|$PWD|" deploy/llm-gateway/llm-gateway.service > /etc/systemd/system/llm-gateway.service'
 sudo systemctl daemon-reload
 sudo systemctl enable --now llm-gateway
 curl -s http://127.0.0.1:8318/healthz   # ok
@@ -86,8 +88,9 @@ scripts/update-sing-box-sub.sh            # или: sudo ./scripts/update-sing-b
 sing-box check -c /etc/sing-box/config.json
 sudo cp deploy/sing-box/sing-box.service /etc/systemd/system/
 sudo systemctl enable --now sing-box
-# суточное обновление подписки:
-sudo cp deploy/sing-box/sing-box-update.{service,timer} /etc/systemd/system/
+# суточное обновление подписки (в юните путь к скрипту — плейсхолдер __REPO_ROOT__):
+sudo bash -c 'sed "s|__REPO_ROOT__|$PWD|" deploy/sing-box/sing-box-update.service > /etc/systemd/system/sing-box-update.service'
+sudo cp deploy/sing-box/sing-box-update.timer /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now sing-box-update.timer
 ```
 
@@ -97,7 +100,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now sing-box-update.time
 # облако через прокси sing-box:
 curl -x http://127.0.0.1:12334 -sS https://api.groq.com/openai/v1/models | head -c 200
 # локальная нода напрямую (без прокси):
-curl -s http://192.168.137.1:8080/v1/models | head -c 200
+curl -s http://REPLACE_ME_RTX_HOST:8080/v1/models | head -c 200
 ```
 
 ## OpenCode

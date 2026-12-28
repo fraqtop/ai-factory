@@ -2,9 +2,11 @@ global:
   scrape_interval: 5s
 
 scrape_configs:
+  # host.docker.internal — адрес хоста из контейнера (extra_hosts: host-gateway),
+  # не зависит от IP машины.
   - job_name: 'ai-factory-orchestrator'
     static_configs:
-      - targets: ['192.168.137.2:8090']
+      - targets: ['host.docker.internal:8090']
   - job_name: 'ai-factory-llm-gateway'
     static_configs:
-      - targets: ['192.168.137.2:8318']
+      - targets: ['host.docker.internal:8318']

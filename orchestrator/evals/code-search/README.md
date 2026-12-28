@@ -37,7 +37,7 @@ Harness использует тот же Go-пакет `internal/codesearch`, ч
 Запускать из директории `orchestrator`:
 
 ```sh
-cd /home/fraq/projects/ai-factory/orchestrator
+cd <repo>/orchestrator
 
 # Основной датасет с англоязычными запросами по описаниям issues
 go run ./cmd/eval-search -dataset evals/code-search/demo-issues.json
@@ -55,7 +55,7 @@ go run ./cmd/eval-search -dataset evals/code-search/demo-issues.json -format jso
 Собрать отдельный бинарник:
 
 ```sh
-cd /home/fraq/projects/ai-factory/orchestrator
+cd <repo>/orchestrator
 go build -o ../bin/eval-search ./cmd/eval-search
 
 # пример запуска собранного бинарника из orchestrator/
@@ -667,7 +667,7 @@ orchestrator/
 Тесты:
 
 ```sh
-cd /home/fraq/projects/ai-factory/orchestrator
+cd <repo>/orchestrator
 go test ./internal/codesearch ./cmd/eval-search
 go test -timeout 60s ./...
 go vet ./...

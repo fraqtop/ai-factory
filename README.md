@@ -82,7 +82,8 @@ cd ai-factory
 1. Gitea → **Site Administration → Actions → Runners → Create Registration Token**.
 2. Вписать токен в `.env`: `GITEA_RUNNER_REGISTRATION_TOKEN=<токен>`.
 3. Поднять runner: `sudo docker compose up -d runner`.
-4. Проверить: в списке Runners появился `node3-ubuntu-runner` (online).
+4. Проверить: в списке Runners появился `factory-runner` (или значение
+   `GITEA_RUNNER_NAME` из `.env`) (online).
 
 ### 3. API-токен оркестратора (GITEA_TOKEN)
 
@@ -188,7 +189,7 @@ coder/coder-mid/coder-heavy — и fallback), `architect=0.4:0.9:20`, `reviewer=
 - `url` — git clone URL; для http(s) токен автоматически встраивается в URL,
   чтобы git аутентифицировался по HTTPS. Путь репозитория для GitHub API
   (`owner/repo`) выводится из этого URL — ключ Gitea может отличаться от
-  владельца GitHub (например, `fraq/ai-factory` → `fraqtop/ai-factory`);
+  владельца GitHub (например, `alice/ai-factory` → `alice-fork/ai-factory`);
 - `api_base` — REST API (дефолты `https://api.github.com` / `https://gitlab.com/api/v4`);
 - `project` — только GitLab: путь проекта (дефолт `owner/repo`);
 - `base_branch` — дефолт `main`;
@@ -358,11 +359,16 @@ curl http://127.0.0.1:11434/api/version      # Ollama жив
   `mcp-search` зашиты в коде, оркестратор не передаёт `--database-url`. Смена пароля
   требует правки дефолтов в `orchestrator/cmd/indexer/main.go` и
   `orchestrator/internal/codesearch/codesearch.go`.
-- **IP хоста** подставляется в `docker-compose.yml` (runner, `ALLOWED_HOST_LIST`) и
-  `prometheus.yml` при деплое. `ALLOWED_HOST_LIST` перезаписывается списком
-  `172.17.0.0/16,192.168.0.0/16,<HOST_IP>/32` — без этого Gitea 1.28+ блокирует
-  webhook на LAN-адреса вида `10.x`. Если IP машины изменится — перезапустите
-  `./deploy.sh` (замены идемпотентны) или поправьте файлы вручную.
+- **Хост-специфичные значения** (IP хоста, имя runner, пути) живут только в
+  gitignored `.env` и `orchestrator.env`: `docker-compose.yml`/`prometheus.yml`
+  читают их через `${VAR:-default}` и `host.docker.internal`, трекаемые файлы
+  при деплое не меняются. `./deploy.sh` идемпотентно upsert'ит в `.env`
+  `GITEA_ROOT_URL`, `GITEA_INSTANCE_URL`, `GITEA_ALLOWED_HOST_LIST`
+  (`172.17.0.0/16,192.168.0.0/16,<HOST_IP>/32` — без конкретного IP хоста
+  Gitea 1.28+ блокирует webhook на LAN-адреса вида `10.x`) и пути в
+  `orchestrator.env`. Если IP машины изменится — перезапустите `./deploy.sh`.
+  Мониторинг удалённого оркестратора (multi-node) через `host.docker.internal`
+  не работает — для него targets в `prometheus.yml` правятся вручную.
 - Данные контейнеров лежат в `pgdata/`, `gitea-data/`, `grafana-data/`, `prom-data/`,
   `runner-data/` (в git не попадают). Для полного сброса: `sudo docker compose down -v`
   и удалить эти каталоги.
