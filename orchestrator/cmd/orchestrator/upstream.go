@@ -196,6 +196,9 @@ func (o *orchestrator) deliverReadyPRToUpstream(ctx context.Context, owner, repo
 	for _, l := range issue.Labels {
 		if l.Name == labelAILocalOnly {
 			slog.Info("deferred export skipped: issue carries ai-local-only", "owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex)
+			commentIssue(client, owner, repo, issueIndex, fmt.Sprintf(
+				"⏭️ Доставка во внешний репозиторий пропущена: на исходной задаче стоит метка `%s`. Снимите её с задачи и перепоставьте `%s` на PR или на саму задачу, чтобы отправить ветку `%s`.",
+				labelAILocalOnly, labelAIUpstreamPR, fmt.Sprintf("ai/issue-%d", issueIndex)))
 			return
 		}
 	}
@@ -203,6 +206,9 @@ func (o *orchestrator) deliverReadyPRToUpstream(ctx context.Context, owner, repo
 	if !target.delivers() || target.mode != exportPR {
 		slog.Warn("deferred export skipped: repo has no PR delivery configured",
 			"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "mode", target.mode)
+		commentIssue(client, owner, repo, issueIndex, fmt.Sprintf(
+			"⚠️ Доставка во внешний репозиторий невозможна: для репозитория `%s/%s` не настроена PR-доставка — проверьте запись и поле `url` в `upstreams.json`.",
+			owner, repo))
 		return
 	}
 	ws, err := prepareWorkspace(ctx, o.cfg, owner, repo, issueIndex, target)
@@ -211,10 +217,24 @@ func (o *orchestrator) deliverReadyPRToUpstream(ctx context.Context, owner, repo
 		return
 	}
 	defer removeWorkspace(o.cfg, repo, issueIndex)
+
+	// The branch must still exist on origin: prepareWorkspace silently seeds a
+	// fresh ai/issue-N from the upstream base when it is gone, which would push
+	// an empty PR nobody asked for. Tell the human instead.
+	branch := fmt.Sprintf("ai/issue-%d", issueIndex)
+	if _, err := runGit(ctx, o.cfg.GiteaToken, ws, "rev-parse", "--verify", "origin/"+branch); err != nil {
+		slog.Warn("deferred export skipped: task branch missing on origin",
+			"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "branch", branch, "error", err)
+		commentIssue(client, owner, repo, issueIndex, fmt.Sprintf(
+			"⚠️ Доставка во внешний репозиторий невозможна: ветка `%s` не найдена в `origin` — она уже удалена, задача не доставлена.",
+			branch))
+		return
+	}
+
 	slog.Info("deferred export: delivering ready PR to upstream",
-		"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "branch", fmt.Sprintf("ai/issue-%d", issueIndex), "workspace", ws)
+		"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "branch", branch, "workspace", ws)
 	o.deliverUpstreamAndNotify(ctx, client, target, owner, repo, issueIndex,
-		fmt.Sprintf("ai/issue-%d", issueIndex), issue.Title, issue.Body)
+		branch, issue.Title, issue.Body)
 }
 
 // loadUpstreamReposFile reads the upstreams JSON file ({"owner/repo":{...}},
@@ -761,6 +781,11 @@ var (
 	upstreamIssueMentionRe = regexp.MustCompile(`(?i)\b(?:upstream|external)[ _]+issue\s*[:=]?\s*#?(\d+)`)
 	// upstreamIssueURLRe matches issue links, including GitLab's "/-/issues/N".
 	upstreamIssueURLRe = regexp.MustCompile(`(?i)/(?:-/)?issues/(\d+)`)
+	// importMarkerLineRe matches the exact "Upstream issue: #<N>" line the
+	// importer writes into the body of an imported issue. Unlike
+	// upstreamIssueMentionRe it is anchored to a whole line, so a stray link or
+	// prose mention of another repository's issue never blocks an import.
+	importMarkerLineRe = regexp.MustCompile(`(?i)^\s*upstream\s+issue\s*:\s*#?(\d+)\s*$`)
 	// upstreamDirectiveLineRe matches issue-directive lines stripped from the
 	// clean upstream body: they reference Gitea-internal numbers the upstream
 	// cannot resolve ("Parent issue:", "Closes #N", "Fixes", "Resolves #N").
@@ -795,6 +820,22 @@ func extractExternalIssueNumber(title, body string) string {
 		}
 	}
 	return ""
+}
+
+// hasImportedUpstreamIssueMarker reports whether body carries the importer's own
+// "Upstream issue: #<extNum>" marker line. Only a whole-line match counts, so an
+// unrelated link to another repository's issue (or a prose mention) never blocks
+// the import of the real external task.
+func hasImportedUpstreamIssueMarker(body, extNum string) bool {
+	if strings.TrimSpace(extNum) == "" {
+		return false
+	}
+	for _, line := range strings.Split(body, "\n") {
+		if m := importMarkerLineRe.FindStringSubmatch(line); m != nil && m[1] == extNum {
+			return true
+		}
+	}
+	return false
 }
 
 // upstreamIssueNumber resolves the issue number used for the export branch and
@@ -1003,15 +1044,18 @@ func (o *orchestrator) resetUpstreamAutoRounds(key string) {
 }
 
 // tokenOwnerLogin returns the login of the upstream API token's owner (GitHub
-// "login", GitLab "username"), cached per API base so the sync loop can filter
-// the token's own comments out of human feedback without re-querying.
+// "login", GitLab "username"), cached per API base and token env so the sync
+// loop can filter the token's own comments out of human feedback without
+// re-querying. Two entries sharing one api_base but using different token_env
+// are different accounts: their logins must not collide in the cache.
 func (o *orchestrator) tokenOwnerLogin(ctx context.Context, client *http.Client, s upstreamRepoSettings) string {
 	base := s.apiBase()
+	cacheKey := base + "|" + strings.TrimSpace(s.TokenEnv)
 	o.upstreamOwnerMu.Lock()
 	if o.upstreamOwnerCache == nil {
 		o.upstreamOwnerCache = map[string]string{}
 	}
-	login := o.upstreamOwnerCache[base]
+	login := o.upstreamOwnerCache[cacheKey]
 	o.upstreamOwnerMu.Unlock()
 	if login != "" {
 		return login
@@ -1032,7 +1076,7 @@ func (o *orchestrator) tokenOwnerLogin(ctx context.Context, client *http.Client,
 	login = cmp.Or(u.Login, u.Username)
 	if login != "" {
 		o.upstreamOwnerMu.Lock()
-		o.upstreamOwnerCache[base] = login
+		o.upstreamOwnerCache[cacheKey] = login
 		o.upstreamOwnerMu.Unlock()
 	}
 	return login
@@ -1718,7 +1762,7 @@ func (o *orchestrator) pollUpstreamRepoIssues(ctx context.Context, api *http.Cli
 // upstreamExportBranch and buildUpstreamPRBody bind the external PR back to it,
 // and the import recorded atomically in the state file under "import:owner/repo#N".
 // Dedup is state-key based, and even with a lost state file the local issue scan
-// for the marker prevents a duplicate and restores the entry.
+// for the marker line prevents a duplicate and restores the entry.
 func (o *orchestrator) importUpstreamIssue(ctx context.Context, gitea *codegitea.Client, owner, repo string, ext upstreamIssueRef) {
 	key := fmt.Sprintf("import:%s/%s#%d", owner, repo, ext.Number)
 	if o.upstreamStateGet(key).ImportedGiteaIssue > 0 {
@@ -1728,6 +1772,7 @@ func (o *orchestrator) importUpstreamIssue(ctx context.Context, gitea *codegitea
 	for page := 1; ; page++ {
 		issues, _, err := gitea.ListRepoIssues(owner, repo, codegitea.ListIssueOption{
 			State:       codegitea.StateType("all"),
+			Type:        codegitea.IssueTypeIssue,
 			ListOptions: codegitea.ListOptions{Page: page, PageSize: 50},
 		})
 		if err != nil {
@@ -1735,7 +1780,7 @@ func (o *orchestrator) importUpstreamIssue(ctx context.Context, gitea *codegitea
 			return
 		}
 		for _, issue := range issues {
-			if issue == nil || extractExternalIssueNumber(issue.Title, issue.Body) != extNum {
+			if issue == nil || !hasImportedUpstreamIssueMarker(issue.Body, extNum) {
 				continue
 			}
 			// Already imported (the state file may have been deleted): restore

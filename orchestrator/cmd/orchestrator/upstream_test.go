@@ -375,9 +375,11 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 		name         string
 		issueLabels  string
 		wantDelivery bool
+		noBranch     bool // the ai/issue-42 branch was deleted on origin
 	}{
-		{"delivers", `[{"id":13,"name":"ai-upstream-pr"}]`, true},
-		{"ai-local-only blocks", `[{"id":14,"name":"ai-local-only"}]`, false},
+		{"delivers", `[{"id":13,"name":"ai-upstream-pr"}]`, true, false},
+		{"ai-local-only blocks", `[{"id":14,"name":"ai-local-only"}]`, false, false},
+		{"missing branch blocks", `[{"id":13,"name":"ai-upstream-pr"}]`, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -407,6 +409,11 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 			runTestGit(t, seed, "add", ".")
 			runTestGit(t, seed, "commit", "-m", "work")
 			runTestGit(t, seed, "push", "origin", "ai/issue-42")
+			if tc.noBranch {
+				// The human deleted the task branch on origin: prepareWorkspace
+				// would silently seed a fresh one from the upstream base.
+				runTestGit(t, bare, "branch", "-D", "ai/issue-42")
+			}
 			runTestGit(t, bare, "update-server-info")
 
 			// External upstream: the same base commit, nothing else.
@@ -495,16 +502,113 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 				}
 			} else {
 				if exportExists {
-					t.Error("export branch must not exist: ai-local-only blocks delivery")
+					t.Error("export branch must not exist: delivery was blocked")
 				}
 				if len(prBodies) != 0 {
-					t.Errorf("PR creations = %d, want 0 (ai-local-only blocks delivery)", len(prBodies))
+					t.Errorf("PR creations = %d, want 0 (delivery blocked)", len(prBodies))
+				}
+				var skipComment string
+				for _, c := range fg.comments[42] {
+					skipComment += c + "\n"
+				}
+				switch {
+				case tc.noBranch:
+					if !strings.Contains(skipComment, "ai/issue-42") || !strings.Contains(skipComment, "origin") {
+						t.Errorf("comments = %q, want a note about the missing origin/ai/issue-42 branch", skipComment)
+					}
+				default:
+					if !strings.Contains(skipComment, labelAILocalOnly) {
+						t.Errorf("comments = %q, want a note that %s blocked the delivery", skipComment, labelAILocalOnly)
+					}
 				}
 			}
 			if _, err := os.Stat(workspaceDir(o.cfg.WorkspacesDir, "r", 42)); !os.IsNotExist(err) {
 				t.Errorf("workspace dir still present: %v", err)
 			}
 		})
+	}
+}
+
+// TestDeliverReadyPRToUpstreamNoConfigComments: a repo without an upstreams.json
+// entry (or with an empty url) must not fail silently — the human who clicked
+// ai-upstream-pr gets an issue comment pointing at upstreams.json.
+func TestDeliverReadyPRToUpstreamNoConfigComments(t *testing.T) {
+	for _, tc := range []struct{ name, upstreams string }{
+		{"no entry", `{}`},
+		{"empty url", `{"f/r": {"provider": "github"}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := newFakeGitea()
+			fg.issueJSON[42] = `{"number":42,"title":"the thing","body":"plain body text","labels":[{"id":13,"name":"ai-upstream-pr"}]}`
+			srv := httptest.NewServer(fg.handler())
+			t.Cleanup(srv.Close)
+
+			o := &orchestrator{cfg: config{
+				GiteaURL:      srv.URL,
+				UpstreamsFile: writeUpstreamsFile(t, tc.upstreams),
+			}}
+			o.deliverReadyPRToUpstream(context.Background(), "f", "r", 42, 7)
+
+			var joined string
+			for _, c := range fg.comments[42] {
+				joined += c + "\n"
+			}
+			if !strings.Contains(joined, "upstreams.json") {
+				t.Errorf("comments = %q, want a note pointing at upstreams.json", joined)
+			}
+		})
+	}
+}
+
+// TestTokenOwnerLoginKeyedByTokenEnv: two upstreams.json entries sharing one
+// api_base but using different token_env are different accounts — each gets its
+// own GET /user lookup and its own cached login, never the other's.
+func TestTokenOwnerLoginKeyedByTokenEnv(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		userCalls = map[string]int{}
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/user" {
+			t.Errorf("unexpected upstream request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		mu.Lock()
+		userCalls[auth]++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch auth {
+		case "Bearer tok-a":
+			_, _ = w.Write([]byte(`{"login": "alice"}`))
+		case "Bearer tok-b":
+			_, _ = w.Write([]byte(`{"login": "bob"}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	t.Setenv("OWNER_TOKEN_A", "tok-a")
+	t.Setenv("OWNER_TOKEN_B", "tok-b")
+	sa := upstreamRepoSettings{Provider: "github", APIBase: upstream.URL, TokenEnv: "OWNER_TOKEN_A"}
+	sb := upstreamRepoSettings{Provider: "github", APIBase: upstream.URL, TokenEnv: "OWNER_TOKEN_B"}
+
+	o := &orchestrator{}
+	for range 2 { // second round must hit the cache, not re-query
+		if got := o.tokenOwnerLogin(context.Background(), upstream.Client(), sa); got != "alice" {
+			t.Errorf("token A login = %q, want alice", got)
+		}
+		if got := o.tokenOwnerLogin(context.Background(), upstream.Client(), sb); got != "bob" {
+			t.Errorf("token B login = %q, want bob", got)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if userCalls["Bearer tok-a"] != 1 || userCalls["Bearer tok-b"] != 1 {
+		t.Errorf("GET /user calls = %v, want exactly one per token", userCalls)
 	}
 }
 
@@ -2475,6 +2579,40 @@ func newIssuePollHarness(t *testing.T, provider, extra, issuesJSON, localIssuesJ
 	return o, rec, statePath
 }
 
+// TestImportUpstreamIssueListsOnlyIssues: the dedup scan must pass type=issues
+// so local PRs (whose body copies the issue marker line) can never be recorded
+// as the imported issue index.
+func TestImportUpstreamIssueListsOnlyIssues(t *testing.T) {
+	var listQuery url.Values
+	gitea := httptest.NewServer(giteaVersionHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/issues":
+			listQuery = r.URL.Query()
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/o/r/labels":
+			_, _ = w.Write([]byte(`[{"id": 101, "name": "` + labelAIAuto + `"}, {"id": 102, "name": "` + labelAIUpstreamPR + `"}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/o/r/issues":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id": 7, "index": 7, "number": 7}`))
+		default:
+			t.Errorf("unexpected gitea request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(gitea.Close)
+	o := newTestOrchestratorWithGitea(t, gitea.URL)
+	o.cfg.UpstreamsStateFile = filepath.Join(t.TempDir(), "upstream-state.json")
+	client, err := codegitea.NewClient(gitea.URL, codegitea.SetToken("tok"))
+	if err != nil {
+		t.Fatalf("gitea client: %v", err)
+	}
+	o.importUpstreamIssue(context.Background(), client, "o", "r", upstreamIssueRef{Number: 37, Title: "feat: X", Body: "ext body"})
+	if got := listQuery.Get("type"); got != "issues" {
+		t.Errorf("issue list type = %q, want %q", got, "issues")
+	}
+}
+
 const oneExternalIssue = `[{"number": 37, "title": "feat: X", "body": "ext body", "html_url": "https://github.com/o/r/issues/37"}]`
 
 // TestPollUpstreamIssuesDisabledByDefault: without "import_assigned": true the
@@ -2591,6 +2729,51 @@ func TestPollUpstreamIssuesDedup(t *testing.T) {
 	}
 	if st["import:o/r#37"].ImportedGiteaIssue != 9 {
 		t.Errorf("marker scan must restore state, got %+v, want ImportedGiteaIssue 9", st["import:o/r#37"])
+	}
+}
+
+// TestPollUpstreamIssuesForeignLinkDoesNotBlockImport: a local issue that merely
+// links to another repository's issue (same number) is not an import of it — the
+// dedup scan keys on the exact "Upstream issue: #<N>" line only.
+func TestPollUpstreamIssuesForeignLinkDoesNotBlockImport(t *testing.T) {
+	local := `[{"index": 5, "number": 5, "title": "unrelated", "body": "see https://github.com/other/repo/issues/37 for context"}]`
+	o, rec, statePath := newIssuePollHarness(t, "github", `, "import_assigned": true`, oneExternalIssue, local, nil)
+	o.pollUpstreamIssues(context.Background())
+
+	created := rec.createdList()
+	if len(created) != 1 {
+		t.Fatalf("created issues = %d, want 1 (a foreign link must not block the import): %v", len(created), created)
+	}
+	if !strings.Contains(created[0].Body, "Upstream issue: #37") {
+		t.Errorf("created body must carry the marker:\n%s", created[0].Body)
+	}
+	st, err := loadUpstreamState(statePath)
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	if st["import:o/r#37"].ImportedGiteaIssue != 7 {
+		t.Errorf("state import:o/r#37 = %+v, want ImportedGiteaIssue 7", st["import:o/r#37"])
+	}
+}
+
+// TestHasImportedUpstreamIssueMarker: only a whole-line marker counts; prose
+// mentions, other numbers and an empty extNum never match.
+func TestHasImportedUpstreamIssueMarker(t *testing.T) {
+	for _, tc := range []struct {
+		body, extNum string
+		want         bool
+	}{
+		{"Upstream issue: #37\nbody", "37", true},
+		{"  upstream issue : 37  \n", "37", true},
+		{"UPSTREAM ISSUE: #37", "37", true},
+		{"see https://github.com/other/repo/issues/37", "37", false},
+		{"Upstream issue: #38", "37", false},
+		{"text Upstream issue: #37 inline", "37", false},
+		{"Upstream issue: #37", "", false},
+	} {
+		if got := hasImportedUpstreamIssueMarker(tc.body, tc.extNum); got != tc.want {
+			t.Errorf("hasImportedUpstreamIssueMarker(%q, %q) = %v, want %v", tc.body, tc.extNum, got, tc.want)
+		}
 	}
 }
 

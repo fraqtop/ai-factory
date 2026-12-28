@@ -123,19 +123,27 @@ func (o *orchestrator) reindexMain(ctx context.Context, owner, repo string) {
 }
 
 // findOpenPullRequest returns the index of the open pull request whose head ref
-// is branch, or 0 when none exists. A list failure is returned as an error so
-// callers can decide between failing and proceeding.
+// is branch, or 0 when none exists. Pages through all open PRs (50 per page) so
+// a match beyond the first page is still found. A list failure is returned as an
+// error so callers can decide between failing and proceeding.
 func findOpenPullRequest(client *codegitea.Client, owner, repo, branch string) (int64, error) {
-	prs, _, err := client.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{State: codegitea.StateOpen})
-	if err != nil {
-		return 0, fmt.Errorf("list open pull requests: %w", err)
-	}
-	for _, pr := range prs {
-		if pr != nil && pr.Head.Ref == branch {
-			return pr.Index, nil
+	for page := 1; ; page++ {
+		prs, _, err := client.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{
+			State:       codegitea.StateOpen,
+			ListOptions: codegitea.ListOptions{Page: page, PageSize: 50},
+		})
+		if err != nil {
+			return 0, fmt.Errorf("list open pull requests: %w", err)
+		}
+		for _, pr := range prs {
+			if pr != nil && pr.Head != nil && pr.Head.Ref == branch {
+				return pr.Index, nil
+			}
+		}
+		if len(prs) < 50 {
+			return 0, nil
 		}
 	}
-	return 0, nil
 }
 
 // ---- issue dependencies ----

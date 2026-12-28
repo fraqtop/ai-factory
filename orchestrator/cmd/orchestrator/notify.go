@@ -298,18 +298,27 @@ func (o *orchestrator) buildIdleMessage(ctx context.Context, snap sessionSnapsho
 		if !ok || owner == "" || repo == "" {
 			continue
 		}
-		// Open PRs waiting for human review.
-		prs, _, perr := client.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{State: codegitea.StateOpen})
-		if perr == nil {
-			nums := make([]int64, 0)
+		// Open PRs waiting for human review (paged, 50 per page).
+		nums := make([]int64, 0)
+		for page := 1; ; page++ {
+			prs, _, perr := client.ListRepoPullRequests(owner, repo, codegitea.ListPullRequestsOptions{
+				State:       codegitea.StateOpen,
+				ListOptions: codegitea.ListOptions{Page: page, PageSize: 50},
+			})
+			if perr != nil {
+				break
+			}
 			for _, pr := range prs {
 				if prHasLabel(pr.Labels, labelReadyHuman) {
 					nums = append(nums, pr.Index)
 				}
 			}
-			if len(nums) > 0 {
-				fmt.Fprintf(&b, "\n🔍 PR %s ждут ревью\n", formatIssueRefs(nums))
+			if len(prs) < 50 {
+				break
 			}
+		}
+		if len(nums) > 0 {
+			fmt.Fprintf(&b, "\n🔍 PR %s ждут ревью\n", formatIssueRefs(nums))
 		}
 		// Issues still blocked by open dependencies.
 		blocked, berr := listBlockedIssues(checkCtx, o.cfg, owner, repo)
