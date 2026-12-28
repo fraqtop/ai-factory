@@ -23,7 +23,7 @@
 #   ./deploy.sh
 #
 # Переопределение настроек:
-#   HOST_IP=10.0.0.5 GO_VERSION=1.27.3 OLLAMA_MODEL=bge-m3 HUMAN_REVIEWER=fraq ./deploy.sh
+#   HOST_IP=10.0.0.5 GO_VERSION=1.27.3 OLLAMA_MODEL=bge-m3 HUMAN_REVIEWER=alice ./deploy.sh
 
 set -euo pipefail
 
@@ -48,6 +48,18 @@ POSTGRES_PASSWORD="factory_secret_password"
 log()  { printf '\n=== %s ===\n' "$*"; }
 warn() { printf 'ПРЕДУПРЕЖДЕНИЕ: %s\n' "$*" >&2; }
 die()  { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
+
+# upsert_env <file> <key> <value> — обновляет значение ключа в env-файле
+# (sed с "|" как разделителем), дописывает ключ, если его нет. Остальные
+# строки файла (секреты, комментарии) не трогаются — идемпотентно.
+upsert_env() {
+  local file="$1" key="$2" value="$3"
+  if grep -q "^${key}=" "$file" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${value}|" "$file"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$file"
+  fi
+}
 
 # --- 0. Проверки окружения ----------------------------------------------------
 log "Проверка окружения"
@@ -189,33 +201,32 @@ EOF
 fi
 chmod 600 "$ROOT/.env" 2>/dev/null || true
 
-# --- 8. Подстановка IP хоста в docker-compose.yml и prometheus.yml ---------------------
-log "Подстановка IP хоста ($HOST_IP)"
-sed -i -E "s|(GITEA_INSTANCE_URL=http://)[^:]+:3000|\1${HOST_IP}:3000|" "$ROOT/docker-compose.yml"
-sed -i -E "s|targets: \['[^']+(:8090)'\]|targets: ['${HOST_IP}\1']|" "$ROOT/prometheus.yml"
+# --- 8. Хост-специфичные значения docker-compose в .env ----------------------------
+# docker-compose.yml читает .env нативно (интерполяция ${VAR:-default}): машинно-
+# специфичные значения живут только в gitignored .env, трекаемые файлы не правятся.
+log "Хост-специфичные значения в .env (HOST_IP=$HOST_IP)"
+upsert_env "$ROOT/.env" GITEA_ROOT_URL "http://${HOST_IP}:3000/"
+upsert_env "$ROOT/.env" GITEA_INSTANCE_URL "http://${HOST_IP}:3000"
 # Gitea 1.28+ пропускает webhook только на хосты из ALLOWED_HOST_LIST. LAN-адреса
 # вида 10.x туда не входят — добавляем конкретный IP хоста.
-sed -i -E "s|GITEA__security__ALLOWED_HOST_LIST=.*|GITEA__security__ALLOWED_HOST_LIST=172.17.0.0/16,192.168.0.0/16,${HOST_IP}/32|" "$ROOT/docker-compose.yml"
+upsert_env "$ROOT/.env" GITEA_ALLOWED_HOST_LIST "172.17.0.0/16,192.168.0.0/16,${HOST_IP}/32"
+# Имя runner: не перезаписываем, если уже задано (compose-дефолт — factory-runner).
+grep -q '^GITEA_RUNNER_NAME=' "$ROOT/.env" || upsert_env "$ROOT/.env" GITEA_RUNNER_NAME "factory-runner"
 echo "Готово."
 
 # --- 9. orchestrator.env ------------------------------------------------------------------
 log "orchestrator.env"
 mkdir -p "$(dirname "$OPENCODE_DB_PATH")"
 if [ -f "$ROOT/orchestrator.env" ]; then
-  echo "orchestrator.env уже существует — не перезаписываю (проверьте GITEA_URL и заполните GITEA_TOKEN, README шаг 3)."
-  if grep -qE '^OPENCODE_DB=.+' "$ROOT/orchestrator.env"; then
-    echo "OPENCODE_DB уже задан — не трогаю."
-  else
-    {
-      echo ""
-      echo "# Отдельная SQLite-база сессий opencode для headless-агентов оркестратора:"
-      echo "# не делится с интерактивным ~/.local/share/opencode/opencode.db, поэтому"
-      echo "# фоновый opencode serve --service не подхватывает и не продолжает сессии,"
-      echo "# прерванные паузой пайплайна (см. README, раздел «База сессий opencode»)."
-      echo "OPENCODE_DB=${OPENCODE_DB_PATH}"
-    } >> "$ROOT/orchestrator.env"
-    echo "Дописан OPENCODE_DB=${OPENCODE_DB_PATH}."
-  fi
+  echo "orchestrator.env уже существует — обновляю только машинно-зависимые пути (секреты не трогаю)."
+  # Перенос репозитория/смена IP: пути и GITEA_URL должны указывать на текущее
+  # расположение, иначе юнит стартует со старым путём.
+  upsert_env "$ROOT/orchestrator.env" GITEA_URL "http://${HOST_IP}:3000"
+  upsert_env "$ROOT/orchestrator.env" INDEXER_BIN "${ROOT}/bin/indexer"
+  upsert_env "$ROOT/orchestrator.env" OPENCODE_BIN "$OPENCODE_BIN"
+  upsert_env "$ROOT/orchestrator.env" OPENCODE_DB "$OPENCODE_DB_PATH"
+  upsert_env "$ROOT/orchestrator.env" WORKSPACES_DIR "${ROOT}/workspaces"
+  echo "Проверьте GITEA_TOKEN (README шаг 3)."
 else
   WHSEC="$GITEA_WEBHOOK_SECRET"; [ -n "$WHSEC" ] || WHSEC="$(rand_hex)"
   cat > "$ROOT/orchestrator.env" <<EOF
@@ -333,11 +344,14 @@ sudo loginctl enable-linger "$USER" || warn "Не удалось включит�
 
 # --- 13. Shell-команды ai* (идемпотентно в ~/.bashrc) ------------------------------------------
 log "shell-команды: ailogs, aires-orc, aires-mcp, aires-ind, aires-all"
-if ! grep -qF "${ROOT}/ai-factory.sh" "$HOME/.bashrc" 2>/dev/null; then
+touch "$HOME/.bashrc"
+if grep -qE '^source .*ai-factory\.sh' "$HOME/.bashrc"; then
+  # Перенос репозитория: обновляем путь (мог остаться от старой машины/копии).
+  sed -i -E "s|^source .*ai-factory\.sh|source ${ROOT}/ai-factory.sh|" "$HOME/.bashrc"
+  echo "~/.bashrc: строка source обновлена на ${ROOT}/ai-factory.sh."
+else
   printf '\n# ai-factory commands (ailogs, aires-orc, aires-mcp, aires-ind, aires-all)\nsource %s/ai-factory.sh\n' "$ROOT" >> "$HOME/.bashrc"
   echo "Команды добавлены в ~/.bashrc — в новом терминале доступны сразу (или: source ~/.bashrc)."
-else
-  echo "~/.bashrc уже подключает ai-factory.sh — не трогаю."
 fi
 
 # --- 14. Минимальный opencode.json (только если отсутствует) ---------------------------------------
@@ -406,7 +420,7 @@ case "$GW_ANS" in
     if [ ! -f "$ROOT/deploy/llm-gateway/config.local.json" ]; then
       cp "$ROOT/deploy/llm-gateway/config.example.json" "$ROOT/deploy/llm-gateway/config.local.json"
       chmod 600 "$ROOT/deploy/llm-gateway/config.local.json"
-      warn "config.local.json создан из шаблона — подставьте реальные порты вместо <PORT> и повторите ailgw-deploy."
+      warn "config.local.json создан из шаблона — подставьте реальные адреса вместо REPLACE_ME (host llama-swap/omlx) и повторите ailgw-deploy."
     fi
     if [ ! -f "$ROOT/deploy/llm-gateway/.env" ]; then
       cp "$ROOT/deploy/llm-gateway/env.example" "$ROOT/deploy/llm-gateway/.env"

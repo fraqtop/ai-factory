@@ -3,4 +3,4 @@ Description=Update sing-box VLESS subscription
 
 [Service]
 Type=oneshot
-ExecStart=/home/fraq/projects/ai-factory/scripts/update-sing-box-sub.sh
+ExecStart=__REPO_ROOT__/scripts/update-sing-box-sub.sh

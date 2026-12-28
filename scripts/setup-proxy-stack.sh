@@ -70,11 +70,15 @@ if [[ ! -f /etc/llm-gateway/env ]]; then
   echo "Fill API keys in /etc/llm-gateway/env and restart llm-gateway"
 fi
 
-cp "$REPO_ROOT/deploy/sing-box/sing-box.service" \
-   "$REPO_ROOT/deploy/sing-box/sing-box-update.service" \
-   "$REPO_ROOT/deploy/sing-box/sing-box-update.timer" \
-   "$REPO_ROOT/deploy/llm-gateway/llm-gateway.service" \
-   /etc/systemd/system/
+# Юнеты с путями к репозиторию содержат плейсхолдер __REPO_ROOT__ — рендерим
+# его в актуальный путь репозитория перед установкой.
+render_unit() { sed "s|__REPO_ROOT__|$REPO_ROOT|" "$1"; }
+for unit in "$REPO_ROOT/deploy/sing-box/sing-box.service" \
+            "$REPO_ROOT/deploy/sing-box/sing-box-update.service" \
+            "$REPO_ROOT/deploy/sing-box/sing-box-update.timer" \
+            "$REPO_ROOT/deploy/llm-gateway/llm-gateway.service"; do
+  render_unit "$unit" > "/etc/systemd/system/$(basename "$unit")"
+done
 systemctl daemon-reload
 
 SING_BOX_BIN="$SING_BOX_BIN" "$REPO_ROOT/scripts/update-sing-box-sub.sh"

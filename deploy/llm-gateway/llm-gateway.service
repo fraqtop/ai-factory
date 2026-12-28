@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/llm-gateway/env
-ExecStart=/home/fraq/projects/ai-factory/bin/llm-gateway -config /etc/llm-gateway/config.json
+ExecStart=__REPO_ROOT__/bin/llm-gateway -config /etc/llm-gateway/config.json
 Restart=on-failure
 RestartSec=3
 

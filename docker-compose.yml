@@ -24,11 +24,13 @@ services:
       - USER_UID=1000
       - USER_GID=1000
       - GITEA__database__DB_TYPE=sqlite3
-      - GITEA__server__ROOT_URL=http://localhost:3000/
+      # Хост-специфичные значения — в .env (создаёт deploy.sh); дефолты нейтральны.
+      - GITEA__server__ROOT_URL=${GITEA_ROOT_URL:-http://localhost:3000/}
       # Gitea 28 egress policy: webhooks may only call explicitly allowed hosts.
       # Docker bridge gateway (host orchestrator on :8090) must be an explicit CIDR;
       # the old "*" pattern is rejected at parse time and matches nothing.
-      - GITEA__security__ALLOWED_HOST_LIST=172.17.0.0/16,192.168.0.0/16,192.168.137.2/32
+      # deploy.sh добавляет сюда конкретный IP хоста через GITEA_ALLOWED_HOST_LIST.
+      - GITEA__security__ALLOWED_HOST_LIST=${GITEA_ALLOWED_HOST_LIST:-172.17.0.0/16,192.168.0.0/16}
     ports:
       - "3000:3000"
       - "2222:22"
@@ -43,13 +45,15 @@ services:
     container_name: factory-runner
     restart: always
     environment:
-      - GITEA_INSTANCE_URL=http://192.168.137.2:3000
+      - GITEA_INSTANCE_URL=${GITEA_INSTANCE_URL:-http://host.docker.internal:3000}
       - GITEA_RUNNER_REGISTRATION_TOKEN=${GITEA_RUNNER_REGISTRATION_TOKEN}
-      - GITEA_RUNNER_NAME=node3-ubuntu-runner
+      - GITEA_RUNNER_NAME=${GITEA_RUNNER_NAME:-factory-runner}
       - CONFIG_FILE=/data/config.yaml
     volumes:
       - ./runner-data:/data
       - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     deploy:
       resources:
         limits:
@@ -63,6 +67,8 @@ services:
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prom-data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       # Приём метрик по HTTP POST /api/v1/write из внешних k3d-кластеров.

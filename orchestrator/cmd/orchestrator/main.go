@@ -30,9 +30,6 @@ import (
 
 const (
 	defaultListenAddr     = ":8090"
-	defaultIndexerBin     = "/home/fraq/projects/ai-factory/bin/indexer"
-	defaultOpenCodeBin    = "/home/fraq/.opencode/bin/opencode"
-	defaultWorkspacesDir  = "/home/fraq/projects/ai-factory/workspaces"
 	defaultHumanReviewer  = "fraq"
 	defaultMaxReviewLoops = 4
 
@@ -312,6 +309,38 @@ type config struct {
 	LLMGatewayURL string
 }
 
+// defaultIndexerBin is the default indexer path: <repo>/bin/indexer, derived from
+// the orchestrator executable location (deploy.sh builds both as <repo>/bin/*).
+// INDEXER_BIN overrides; empty when the location can't be derived.
+func defaultIndexerBin() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(exe), "indexer")
+}
+
+// defaultWorkspacesDir is the default workspaces directory: <repo>/workspaces
+// (parent of the bin directory). WORKSPACES_DIR overrides; empty when the
+// location can't be derived.
+func defaultWorkspacesDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(filepath.Dir(exe)), "workspaces")
+}
+
+// defaultOpenCodeBin is the default opencode binary path: ~/.opencode/bin/opencode
+// (the installer default). OPENCODE_BIN overrides.
+func defaultOpenCodeBin() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".opencode", "bin", "opencode")
+}
+
 func loadConfig() config {
 	maxLoops := getEnvInt("MAX_REVIEW_LOOPS", defaultMaxReviewLoops)
 	if maxLoops < 1 {
@@ -330,15 +359,15 @@ func loadConfig() config {
 		agentTimeoutMin = defaultAgentTimeoutMinutes
 	}
 	idleNotifyMin := getEnvInt("IDLE_NOTIFY_MINUTES", 0)
-	workspacesDir := getEnv("WORKSPACES_DIR", defaultWorkspacesDir)
+	workspacesDir := getEnv("WORKSPACES_DIR", defaultWorkspacesDir())
 	return config{
 		ListenAddr:         getEnv("LISTEN_ADDR", defaultListenAddr),
 		GiteaURL:           getEnv("GITEA_URL", ""),
 		GiteaToken:         getEnv("GITEA_TOKEN", ""),
 		GiteaWebhookSecret: getEnv("GITEA_WEBHOOK_SECRET", ""),
 		HumanReviewer:      getEnv("HUMAN_REVIEWER", defaultHumanReviewer),
-		IndexerBin:         getEnv("INDEXER_BIN", defaultIndexerBin),
-		OpenCodeBin:        getEnv("OPENCODE_BIN", defaultOpenCodeBin),
+		IndexerBin:         getEnv("INDEXER_BIN", defaultIndexerBin()),
+		OpenCodeBin:        getEnv("OPENCODE_BIN", defaultOpenCodeBin()),
 		ScoutAgent:         getEnv("SCOUT_AGENT", defaultScoutAgent),
 		ArchitectAgent:     getEnv("ARCHITECT_AGENT", defaultArchitectAgent),
 		ReviewerAgent:      getEnv("REVIEWER_AGENT", defaultReviewerAgent),
