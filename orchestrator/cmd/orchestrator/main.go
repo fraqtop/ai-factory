@@ -57,9 +57,9 @@ const (
 	// other node, so it gets its own agent name instead of the generic fallback.
 	defaultReviewerFallbackAgent = "reviewer-fallback"
 
-	// defaultArchitectFallbackAgent is the RTX-hosted architect fallback, the
-	// counterpart of the reviewer fallback: named explicitly so node and color
-	// mappings treat it as a first-class role instead of an unknown one.
+	// defaultArchitectFallbackAgent is the fallback agent for the architect
+	// stage: it maps to the architect sampling role and shares its ANSI log
+	// color, so it is treated as a first-class role instead of an unknown one.
 	defaultArchitectFallbackAgent = "architect-fallback"
 
 	// Coder escalation ladder (agent roles, not model names): the first two
@@ -288,10 +288,10 @@ type config struct {
 	TelegramRelaySecret string
 	IdleNotifyTimeout   time.Duration
 
-	// Node-switch notifications (Mac/RTX). NodeNotifyDefault is the state the
-	// daemon starts with when the flag file is absent; NodeNotifyFlagFile is
-	// the on-disk marker written by POST /notify/nodes/off and removed by
-	// POST /notify/nodes/on, so the toggle survives restarts.
+	// Task-event Telegram notifications. NodeNotifyDefault is the initial state
+	// used when the flag file is absent; NodeNotifyFlagFile is the on-disk marker
+	// written by POST /notify/nodes/off and removed by POST /notify/nodes/on, so
+	// the toggle survives restarts.
 	NodeNotifyDefault  bool
 	NodeNotifyFlagFile string
 
@@ -730,7 +730,7 @@ type orchestrator struct {
 	upstreamOwnerMu    sync.Mutex
 	upstreamOwnerCache map[string]string
 
-	// nodeNotifyEnabled gates the Mac/RTX node-switch notifications. It is
+	// nodeNotifyEnabled gates the task-event Telegram notifications. It is
 	// toggled at runtime by POST /notify/nodes/{on,off} and persisted through
 	// cfg.NodeNotifyFlagFile so the choice survives restarts.
 	nodeNotifyEnabled atomic.Bool
