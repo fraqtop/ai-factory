@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
@@ -65,7 +66,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	embedder := codesearch.NewEmbedder(*ollamaURL, &http.Client{Timeout: 5 * time.Minute})
+	// Short search query embedding: unlike the batch indexer, a stuck Ollama
+	// call should fail fast rather than hang the MCP tool for minutes.
+	embedder := codesearch.NewEmbedder(*ollamaURL, &http.Client{Timeout: 30 * time.Second})
 	s := server.NewMCPServer("code-search", "1.0.0")
 	tool := mcp.NewTool("search_codebase",
 		mcp.WithDescription("Семантический поиск по фрагментам кода в базе code_chunks. Принимает запрос на русском или английском, эмбеддит его через bge-m3 и возвращает наиболее релевантные фрагменты с оценкой сходства."),
@@ -79,7 +82,11 @@ func main() {
 			return mcp.NewToolResultError(fmt.Sprintf("missing or invalid \"query\": %v", err)), nil
 		}
 		repo := request.GetString("repo", "")
-		limit := codesearch.ClampLimit(int(request.GetFloat("limit", codesearch.DefaultLimit)))
+		rawLimit := request.GetFloat("limit", codesearch.DefaultLimit)
+		if math.IsNaN(rawLimit) || math.IsInf(rawLimit, 0) {
+			rawLimit = codesearch.DefaultLimit
+		}
+		limit := codesearch.ClampLimit(int(rawLimit))
 		// Best-effort query expansion via the cloud fast role; on any failure the
 		// original query is used unchanged (fail-open).
 		query = fastllm.ExpandQuery(ctx, *llmGatewayURL, query)

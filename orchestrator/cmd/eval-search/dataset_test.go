@@ -97,6 +97,11 @@ func TestDatasetValidate(t *testing.T) {
 			wantErr: "must be repository-relative",
 		},
 		{
+			name:    "backslash expected file",
+			mutate:  func(d *Dataset) { d.Tasks[0].ExpectedFiles = []string{`svc\a.go`} },
+			wantErr: "contains a backslash",
+		},
+		{
 			name:    "unclean expected file",
 			mutate:  func(d *Dataset) { d.Tasks[0].ExpectedFiles = []string{"./a.go"} },
 			wantErr: "is not clean",

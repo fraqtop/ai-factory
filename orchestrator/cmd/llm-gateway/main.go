@@ -1130,7 +1130,7 @@ func main() {
 		log.Printf("warning: proxy_url is empty — targets with use_proxy=true will go direct")
 	}
 
-	srv := &http.Server{Addr: cfg.Listen, Handler: gw}
+	srv := &http.Server{Addr: cfg.Listen, Handler: gw, ReadHeaderTimeout: 30 * time.Second}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

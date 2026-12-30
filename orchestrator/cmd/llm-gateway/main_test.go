@@ -2036,6 +2036,28 @@ func TestLoadConfigExampleCanonical(t *testing.T) {
 			t.Errorf("%s max_body_bytes = %d, want 34000", name, got)
 		}
 	}
+	for _, name := range []string{"groq-gpt-oss-120b", "groq-gpt-oss-20b"} {
+		if _, ok := cfg.Targets[name]; !ok {
+			t.Errorf("target %s missing", name)
+		}
+		inFast := false
+		for _, tgt := range cfg.Roles["fast"] {
+			if tgt.Name == name {
+				inFast = true
+				break
+			}
+		}
+		if !inFast {
+			t.Errorf("role fast missing %s", name)
+		}
+		for _, role := range []string{"scout", "fallback", "architect", "reviewer"} {
+			for _, tgt := range cfg.Roles[role] {
+				if tgt.Name == name {
+					t.Errorf("role %s must not contain %s (no tool calling)", role, name)
+				}
+			}
+		}
+	}
 	if got := cfg.Targets["groq-qwen3-8-27b"].MaxCompletionTokensCap; got != 16384 {
 		t.Errorf("groq-qwen3-8-27b max_completion_tokens_cap = %d, want 16384", got)
 	}

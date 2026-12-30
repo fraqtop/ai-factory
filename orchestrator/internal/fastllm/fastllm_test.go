@@ -76,6 +76,18 @@ func TestCallDeltaFallback(t *testing.T) {
 	}
 }
 
+func TestCallLargeResponseBodyDecodes(t *testing.T) {
+	// A valid response larger than MaxRequestBodyBytes (the request-side cap)
+	// but under the 128 KiB response cap must still decode.
+	content := strings.Repeat("x", fastllm.MaxRequestBodyBytes+1000)
+	srv := jsonResponse(t, http.StatusOK, `{"choices":[{"message":{"content":"`+content+`"}}]}`)
+	defer srv.Close()
+	got, ok := fastllm.Call(context.Background(), srv.URL, "sys", "prompt")
+	if !ok || got != content {
+		t.Fatalf("Call(large response) = (len %d, %v), want len %d and true", len(got), ok, len(content))
+	}
+}
+
 func TestCallSendsFastRoleNoToolsLowTemp(t *testing.T) {
 	var (
 		gotModel    string

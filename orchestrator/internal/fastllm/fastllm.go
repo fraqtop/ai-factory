@@ -25,8 +25,14 @@ var Timeout = 8 * time.Second
 
 const (
 	// MaxRequestBodyBytes caps the JSON request body so Groq's ~34000-byte
-	// prompt+completion limit is never hit.
+	// prompt+completion limit is never hit. It guards only the outgoing
+	// request; responses get their own, larger cap (maxResponseBodyBytes).
 	MaxRequestBodyBytes = 34000
+
+	// maxResponseBodyBytes caps the JSON response body read from the gateway.
+	// It is separate from MaxRequestBodyBytes so a legitimate large answer is
+	// not truncated by the request-side guard.
+	maxResponseBodyBytes = 128 << 10
 
 	// Temperature is pinned low for cheap, deterministic tasks.
 	Temperature = 0.1
@@ -147,7 +153,7 @@ func Call(ctx context.Context, gatewayURL, system, prompt string) (text string, 
 			} `json:"delta"`
 		} `json:"choices"`
 	}
-	if err := json.UnmarshalRead(io.LimitReader(resp.Body, MaxRequestBodyBytes), &out); err != nil {
+	if err := json.UnmarshalRead(io.LimitReader(resp.Body, maxResponseBodyBytes), &out); err != nil {
 		return DeterministicDefault, false
 	}
 

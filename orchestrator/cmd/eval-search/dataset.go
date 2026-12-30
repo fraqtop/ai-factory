@@ -77,6 +77,9 @@ func (d Dataset) Validate() error {
 			if path.IsAbs(file) {
 				return fmt.Errorf("task %q: expected file path %q must be repository-relative", id, file)
 			}
+			if strings.Contains(file, "\\") {
+				return fmt.Errorf("task %q: expected file path %q contains a backslash", id, file)
+			}
 			if path.Clean(file) != file {
 				return fmt.Errorf("task %q: expected file path %q is not clean", id, file)
 			}
