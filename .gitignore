@@ -14,9 +14,12 @@ grafana-data/
 prom-data/
 runner-data/
 
-# === Дашборды Grafana: в гите только ai-factory.json, всё остальное — локальное ===
+# === Дашборды Grafana: папки = подкаталоги на хосте (foldersFromFilesStructure);
+# в гите только дашборды фабрики из подкаталога "AI Factory", остальное — локальное ===
 observability/grafana/provisioning/dashboards/json/*
-!observability/grafana/provisioning/dashboards/json/ai-factory.json
+!observability/grafana/provisioning/dashboards/json/AI Factory/
+observability/grafana/provisioning/dashboards/json/AI Factory/*
+!observability/grafana/provisioning/dashboards/json/AI Factory/ai-factory.json
 
 # === Рабочие копии репозиториев агентов ===
 workspaces/
