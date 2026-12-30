@@ -1,0 +1,26 @@
+{
+  "output": {
+    "filePath": "repomix-output.xml",
+    "style": "xml"
+  },
+  "ignore": {
+    "useGitignore": true,
+    "useDefaultPatterns": true,
+    "customPatterns": [
+      "pgdata",
+      "pgdata/**",
+      "gitea-data",
+      "gitea-data/**",
+      "grafana-data",
+      "grafana-data/**",
+      "prom-data",
+      "prom-data/**",
+      "runner-data",
+      "runner-data/**",
+      "workspaces",
+      "workspaces/**",
+      ".git",
+      ".git/**"
+    ]
+  }
+}
