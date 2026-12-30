@@ -42,8 +42,10 @@ install_sing_box
 
 if [[ -n "${SUDO_USER:-}" ]]; then
   # su - запускает login shell со своим окружением, поэтому /usr/local/go/bin
-  # нужно добавить внутри команды, а не префиксом к su.
-  su - "$SUDO_USER" -c "export PATH=\"\$PATH:/usr/local/go/bin\"; cd '$REPO_ROOT/orchestrator' && go build -o ../bin/llm-gateway ./cmd/llm-gateway"
+  # нужно добавить внутри команды, а не префиксом к su. Путь экранируем через
+  # printf %q: одинарные кавычки ломают команду на путях с ', " или $.
+  orch_dir="$(printf '%q' "$REPO_ROOT/orchestrator")"
+  su - "$SUDO_USER" -c "export PATH=\"\$PATH:/usr/local/go/bin\"; cd ${orch_dir} && go build -o ../bin/llm-gateway ./cmd/llm-gateway"
 else
   (cd "$REPO_ROOT/orchestrator" && go build -o ../bin/llm-gateway ./cmd/llm-gateway)
 fi

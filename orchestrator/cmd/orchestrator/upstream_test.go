@@ -1589,6 +1589,12 @@ func TestLookupUpstreamPRGitHubMergedAt(t *testing.T) {
 		{"open",
 			`[{"number": 9, "html_url": "https://github.com/o/r/pull/9", "state": "open", "head": {"ref": "export/issue-7"}}]`,
 			"open", 9},
+		{"base.ref mismatch is ignored",
+			`[
+				{"number": 10, "html_url": "https://github.com/o/r/pull/10", "state": "closed", "head": {"ref": "export/issue-7"}, "base": {"ref": "release"}},
+				{"number": 11, "html_url": "https://github.com/o/r/pull/11", "state": "open", "head": {"ref": "export/issue-7"}, "base": {"ref": "main"}}
+			]`,
+			"open", 11},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

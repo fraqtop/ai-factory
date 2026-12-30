@@ -151,6 +151,13 @@ wspath="$(get_param "$query" path || true)"
 wsHost="$(get_param "$query" host || true)"
 serviceName="$(get_param "$query" serviceName || true)"
 
+# reality без pbk невалиден: public_key обязан быть непустым — падаем сразу,
+# не дожидаясь сборки tls-блока (в том числе при --dry-run).
+if [[ "$security" == "reality" && -z "$pbk" ]]; then
+  echo "invalid vless URL: missing pbk for security=reality" >&2
+  exit 1
+fi
+
 # tls: security=tls — enabled/server_name/alpn/utls, без reality;
 # security=reality — дополнительно tls.reality; security=none — блок tls не добавляем.
 tls_json="null"

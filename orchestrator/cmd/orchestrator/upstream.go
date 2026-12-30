@@ -1152,12 +1152,18 @@ func lookupUpstreamPR(ctx context.Context, client *http.Client, s upstreamRepoSe
 			Head     struct {
 				Ref string `json:"ref"`
 			} `json:"head"`
+			Base struct {
+				Ref string `json:"ref"`
+			} `json:"base"`
 		}
 		if err := json.UnmarshalRead(bytes.NewReader(data), &pulls); err != nil {
 			return upstreamPRInfo{}, fmt.Errorf("decode pull requests: %w", err)
 		}
 		for _, p := range pulls {
-			if p.Head.Ref == head && p.Link != "" {
+			// base.ref is a client-side defense-in-depth check on top of the
+			// server-side base filter; a missing base.ref (test fixtures or
+			// proxies) matches any base.
+			if p.Head.Ref == head && (p.Base.Ref == "" || p.Base.Ref == base) && p.Link != "" {
 				state := "open"
 				if p.State == "closed" && (p.Merged || (p.MergedAt != nil && strings.TrimSpace(*p.MergedAt) != "")) {
 					state = "merged"
