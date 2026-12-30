@@ -961,21 +961,27 @@ func (o *orchestrator) finalize(ctx context.Context, client *codegitea.Client, o
 // An optional subject overrides the default "feat: <title> (#N)" squash/PR title
 // with the Conventional Commit subject resolved in finalize. A delivery failure
 // is comment + warn only — the local task is complete and must never fail
-// because of it.
-func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, issueBody string, subject ...string) {
+// because of it. Returns (pushed, failed): pushed reports that the work landed
+// upstream (the 🚚 comment/notification was sent); failed reports a delivery
+// error (the ⚠️ comment was already posted on the issue). (false, false) means
+// nothing was delivered and nothing failed — the upstream base already carries
+// the work (issue #61: the deferred delivery path comments this case itself) or
+// delivery is not configured for the repo.
+func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *codegitea.Client, export exportTarget, owner, repo string, index int64, branch, title, issueBody string, subject ...string) (pushed bool, failed bool) {
 	if !export.delivers() {
-		return
+		return false, false
 	}
-	link, pushed, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, issueBody, subject...)
+	link, delivered, err := o.deliverToUpstream(ctx, export, owner, repo, index, branch, title, issueBody, subject...)
 	if err != nil {
 		slog.Warn("upstream delivery failed", "owner", owner, "repo", repo, "issue", index, "error", err)
 		commentIssue(client, owner, repo, index, fmt.Sprintf("⚠️ Не удалось доставить задачу в апстрим: %v", err))
-		return
+		return false, true
 	}
-	if !pushed {
+	if !delivered {
 		// Upstream already carries the work: deliverToUpstream warned already.
-		return
+		return false, false
 	}
+	pushed = true
 	if export.mode == exportPR {
 		commentIssue(client, owner, repo, index, fmt.Sprintf("🚚 Задача доставлена в апстрим, Pull Request: %s", link))
 		// Async on reindexWg (joined at shutdown), never gated by
@@ -995,10 +1001,11 @@ func (o *orchestrator) deliverUpstreamAndNotify(ctx context.Context, client *cod
 				}
 			})
 		}
-		return
+		return true, false
 	}
 	commentIssue(client, owner, repo, index,
 		fmt.Sprintf("🚚 Задача доставлена в апстрим (push в %s).", export.settings.baseBranch()))
+	return true, false
 }
 
 // getLastIndexedSHA returns the origin/main SHA recorded for owner/repo at the
