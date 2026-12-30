@@ -370,16 +370,23 @@ func TestDeliverToUpstreamPRGitHub(t *testing.T) {
 // repo as a single squash commit over the fresh upstream base, with a clean PR
 // body (no agent sections), the PR link commented on the Gitea issue and the
 // temporary workspace removed. An issue-level ai-local-only blocks delivery.
+// Issue #61: when the upstream base already carries the work the click must
+// still leave an explanatory comment (no PR, no failure warning), and a failed
+// delivery must not post the "already contains" comment.
 func TestDeliverReadyPRToUpstream(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		issueLabels  string
-		wantDelivery bool
-		noBranch     bool // the ai/issue-42 branch was deleted on origin
+		name            string
+		issueLabels     string
+		wantDelivery    bool
+		noBranch        bool // the ai/issue-42 branch was deleted on origin
+		upstreamHasWork bool // the upstream base already carries the task commit
+		apiDown         bool // api_base points at an unreachable server
 	}{
-		{"delivers", `[{"id":13,"name":"ai-upstream-pr"}]`, true, false},
-		{"ai-local-only blocks", `[{"id":14,"name":"ai-local-only"}]`, false, false},
-		{"missing branch blocks", `[{"id":13,"name":"ai-upstream-pr"}]`, false, true},
+		{"delivers", `[{"id":13,"name":"ai-upstream-pr"}]`, true, false, false, false},
+		{"ai-local-only blocks", `[{"id":14,"name":"ai-local-only"}]`, false, false, false, false},
+		{"missing branch blocks", `[{"id":13,"name":"ai-upstream-pr"}]`, false, true, false, false},
+		{"already in upstream base", `[{"id":13,"name":"ai-upstream-pr"}]`, false, false, true, false},
+		{"api down", `[{"id":13,"name":"ai-upstream-pr"}]`, false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -422,6 +429,11 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 			useed := filepath.Join(root, "seed-upstream")
 			runTestGit(t, root, "clone", "--single-branch", "-b", "main", bare, useed)
 			runTestGit(t, useed, "push", upstream, "refs/heads/main:refs/heads/main")
+			if tc.upstreamHasWork {
+				// Fast-forward the upstream base onto the task commit: the
+				// deferred delivery must find nothing left to push.
+				runTestGit(t, seed, "push", upstream, "ai/issue-42:refs/heads/main")
+			}
 
 			t.Setenv("UPSTREAM_TEST_TOKEN", "gh-secret-token")
 			var prBodies []string
@@ -446,6 +458,15 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 			}))
 			defer gh.Close()
 
+			apiBase := gh.URL
+			if tc.apiDown {
+				// A closed test server: connections are refused, so PR creation
+				// fails deterministically after the export branch was pushed.
+				dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+				apiBase = dead.URL
+				dead.Close()
+			}
+
 			// Fake Gitea API and the git dumb protocol on one server: /api/v1/*
 			// is the fake, everything else serves the file tree.
 			fg := newFakeGitea()
@@ -466,7 +487,7 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 				WorkspacesDir: workspaces,
 				UpstreamsFile: writeUpstreamsFile(t, fmt.Sprintf(
 					`{"f/r": {"provider": "github", "url": %q, "default_export": "none", "api_base": %q, "token_env": "UPSTREAM_TEST_TOKEN"}}`,
-					upstream, gh.URL)),
+					upstream, apiBase)),
 			}}
 
 			o.deliverReadyPRToUpstream(context.Background(), "f", "r", 42, 7)
@@ -501,24 +522,49 @@ func TestDeliverReadyPRToUpstream(t *testing.T) {
 					t.Errorf("issue comments = %v, want the PR link", fg.comments[42])
 				}
 			} else {
-				if exportExists {
-					t.Error("export branch must not exist: delivery was blocked")
-				}
-				if len(prBodies) != 0 {
-					t.Errorf("PR creations = %d, want 0 (delivery blocked)", len(prBodies))
-				}
-				var skipComment string
+				var allComments string
 				for _, c := range fg.comments[42] {
-					skipComment += c + "\n"
+					allComments += c + "\n"
 				}
 				switch {
-				case tc.noBranch:
-					if !strings.Contains(skipComment, "ai/issue-42") || !strings.Contains(skipComment, "origin") {
-						t.Errorf("comments = %q, want a note about the missing origin/ai/issue-42 branch", skipComment)
+				case tc.apiDown:
+					// The export branch push succeeded but PR creation failed:
+					// only the ⚠️ delivery-failure warning, never "already contains".
+					if !strings.Contains(allComments, "Не удалось доставить") {
+						t.Errorf("comments = %q, want the delivery-failure warning", allComments)
+					}
+					if strings.Contains(allComments, "уже содержит") {
+						t.Errorf("comments = %q, must not claim the upstream base already contains the work", allComments)
+					}
+					if strings.Contains(allComments, "🚚") {
+						t.Errorf("comments = %q, must not contain a delivery link comment", allComments)
+					}
+					if len(prBodies) != 0 {
+						t.Errorf("PR creations = %d, want 0 (api unreachable)", len(prBodies))
 					}
 				default:
-					if !strings.Contains(skipComment, labelAILocalOnly) {
-						t.Errorf("comments = %q, want a note that %s blocked the delivery", skipComment, labelAILocalOnly)
+					if exportExists {
+						t.Error("export branch must not exist: delivery was blocked")
+					}
+					if len(prBodies) != 0 {
+						t.Errorf("PR creations = %d, want 0 (delivery blocked)", len(prBodies))
+					}
+					switch {
+					case tc.upstreamHasWork:
+						if !strings.Contains(allComments, "уже содержит") || !strings.Contains(allComments, "main") {
+							t.Errorf("comments = %q, want a note that the upstream base (main) already contains the work", allComments)
+						}
+						if strings.Contains(allComments, "Не удалось доставить") {
+							t.Errorf("comments = %q, must not contain the delivery-failure warning", allComments)
+						}
+					case tc.noBranch:
+						if !strings.Contains(allComments, "ai/issue-42") || !strings.Contains(allComments, "origin") {
+							t.Errorf("comments = %q, want a note about the missing origin/ai/issue-42 branch", allComments)
+						}
+					default:
+						if !strings.Contains(allComments, labelAILocalOnly) {
+							t.Errorf("comments = %q, want a note that %s blocked the delivery", allComments, labelAILocalOnly)
+						}
 					}
 				}
 			}

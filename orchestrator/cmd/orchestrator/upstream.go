@@ -233,8 +233,16 @@ func (o *orchestrator) deliverReadyPRToUpstream(ctx context.Context, owner, repo
 
 	slog.Info("deferred export: delivering ready PR to upstream",
 		"owner", owner, "repo", repo, "issue", issueIndex, "pr", prIndex, "branch", branch, "workspace", ws)
-	o.deliverUpstreamAndNotify(ctx, client, target, owner, repo, issueIndex,
+	pushed, failed := o.deliverUpstreamAndNotify(ctx, client, target, owner, repo, issueIndex,
 		branch, issue.Title, issue.Body)
+	if !pushed && !failed {
+		// Issue #61: the upstream base already carries the work (an earlier
+		// run pushed it): tell the human instead of leaving the click looking
+		// ignored. A failed delivery has its own ⚠️ comment already posted.
+		commentIssue(client, owner, repo, issueIndex, fmt.Sprintf(
+			"ℹ️ Ветка апстрима (%s) уже содержит эти изменения — новый Pull Request не создавался.",
+			target.settings.baseBranch()))
+	}
 }
 
 // loadUpstreamReposFile reads the upstreams JSON file ({"owner/repo":{...}},
