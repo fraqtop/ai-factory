@@ -99,7 +99,7 @@ services:
   tempo:
     image: grafana/tempo:2.7.2
     container_name: factory-tempo
-    restart: always
+    restart: no
     # Строгий бюджет RAM Ноды 3 (см. PLAN.md).
     mem_limit: 256m
     ports:
